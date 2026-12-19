@@ -13,3 +13,6 @@ authors = [{name = "LgcY-v2"}]
 
 [project.scripts]
 dpapi-vault = "dpapi_vault:main"
+
+[tool.setuptools]
+py-modules = ["dpapi_vault"]
