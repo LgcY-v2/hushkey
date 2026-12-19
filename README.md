@@ -28,7 +28,7 @@
 
 </div>
 
-`win-dpapi-agent-vault` is a single-file, 315-line Python standard library vault backed directly by Win32 Data Protection API (`CryptProtectData` and `CryptUnprotectData` in `crypt32.dll`). Secrets seal to your current Windows user profile with application entropy and atomic disk writes. AI coding agents, shell tools, and UI dashboards only ever see masked metadata (`configured: true`, `hint: "****abcd"`), while plaintext resolves strictly in-process or directly into a child process environment through `dpapi-vault exec`.
+`win-dpapi-agent-vault` is a single-file Python standard library vault backed directly by Win32 Data Protection API (`CryptProtectData` and `CryptUnprotectData` in `crypt32.dll`). Secrets seal to your current Windows user profile with application entropy, lockfile-serialized updates, and fsynced atomic disk writes. AI coding agents, shell tools, and UI dashboards only ever see masked metadata (`configured: true`, `hint: "****abcd"`), while plaintext resolves strictly in-process or directly into a child process environment through `dpapi-vault exec`.
 
 ## Threat Model Comparison
 
@@ -39,8 +39,10 @@
 | Terminal history and chat logs | `set KEY=...` or `echo` leaks into history and transcripts | `dpapi-vault set` reads via `getpass` (no echo) or `--stdin`; `exec` injects into child RAM |
 | Accidental `git add .` | Live credentials pushed to remote repositories | Ciphertext cannot decrypt on another machine or Windows user account |
 | Headless agent / MCP execution | Keychain wrappers can trigger modal OS prompts | `CRYPTPROTECT_UI_FORBIDDEN` (`0x1`) guarantees zero modal dialogs or focus steal |
-| Mid-write crash or power loss | Truncated or partially written config file | Atomic `tempfile.mkstemp` + `os.replace` with temporary file cleanup on error |
-| Runtime supply chain | External keyring or crypto wheels | 0 third-party packages; 315 lines of auditable Python 3.10+ stdlib (`ctypes`) |
+| Mid-write crash, corruption, or concurrent writers | Truncated config file or silent overwrite | Lockfile-serialized read-modify-write, `os.fsync` + atomic `os.replace`, and fail-closed JSON/schema checks (never wipes a corrupt vault) |
+| Runtime supply chain | External keyring or crypto wheels | 0 third-party packages; single-file auditable Python 3.10+ stdlib (`ctypes`) |
+
+> **Scope note:** DPAPI prevents *accidental* secret exposure (`.env` files, agent `grep`/file reads, git commits, shell history, cross-user access). Because DPAPI binds to your Windows user SID, any process or agent with shell access under the same Windows user can still invoke `dpapi-vault exec` or `AgentVault().resolve()`. Restrict untrusted agents to `dpapi-vault list` or narrow wrappers rather than treating DPAPI as a same-user sandbox.
 
 ## Architecture
 
@@ -110,7 +112,8 @@ Every boundary in `dpapi_vault.py` maps directly to Win32 and Python standard li
 | Application entropy separation | Every seal and unseal call passes `DEFAULT_ENTROPY = b"win-dpapi-agent-vault-v1"` (customizable per `AgentVault` instance), isolating vault blobs from generic DPAPI payloads. |
 | Headless focus safety | Both Win32 calls pass `CRYPTPROTECT_UI_FORBIDDEN = 0x1`, preventing interactive Windows credential prompts during background agent runs. |
 | Deterministic Win32 heap cleanup | `kernel32.LocalFree` runs inside `finally` blocks for both returned buffers (`out_blob.pbData`) and optional description pointers (`desc`). |
-| Atomic file persistence | Writes target a sibling `.vault-*.tmp` file via `tempfile.mkstemp` and commit with `os.replace`, unlinking the temporary file on error. |
+| Atomic, fail-closed persistence | Writes serialize via a sibling `.lock` file (`msvcrt.locking`), flush and `os.fsync` a sibling `.vault-*.tmp` file via `tempfile.mkstemp`, and commit with `os.replace`. Corrupt or unreadable vault files raise `VaultError` instead of being silently overwritten. |
+| Reliable Win32 error reporting | `crypt32.dll` and `kernel32.dll` load with `WinDLL(..., use_last_error=True)` and read `ctypes.get_last_error()` so failed DPAPI calls report the true Win32 error code. |
 | Input validation and masking | Key IDs must match 1 to 64 lowercase characters from `[a-z0-9_.-]` (blocking path traversal such as `../bad key!`). Secrets are capped at 4,096 characters. Masked hints show only the final 4 characters (`****abcd`) at length 10 or above, and `****` otherwise. |
 
 Scope boundary: DPAPI protects secrets at rest, in version control, in agent tool outputs, and across Windows user accounts. Any process running under the same Windows user account with permission to execute Python can still invoke `vault.resolve()` or `dpapi-vault exec` by design; keep untrusted agent sandboxes restricted to `dpapi-vault list` and narrow wrapper commands.
@@ -123,14 +126,19 @@ Run the built-in `unittest` suite on Windows:
 python -m unittest test_dpapi_vault.py -v
 ```
 
-Expected output (verified on Windows 11 with Python 3.13.3):
+Expected output (verified on Windows 11):
 
 ```text
-test_exec_injects_secret_into_child_process (test_dpapi_vault.AgentVaultTest) ... ok
-test_invalid_key_id_rejected (test_dpapi_vault.AgentVaultTest) ... ok
-test_roundtrip_and_zero_plaintext_in_listing (test_dpapi_vault.AgentVaultTest) ... ok
+test_cli_returns_clean_error_without_traceback (test_dpapi_vault.AgentVaultTest.test_cli_returns_clean_error_without_traceback) ... ok
+test_concurrent_sets_preserve_all_keys (test_dpapi_vault.AgentVaultTest.test_concurrent_sets_preserve_all_keys) ... ok
+test_corrupt_vault_fails_closed_without_overwriting (test_dpapi_vault.AgentVaultTest.test_corrupt_vault_fails_closed_without_overwriting) ... ok
+test_exec_injects_secret_into_child_process (test_dpapi_vault.AgentVaultTest.test_exec_injects_secret_into_child_process) ... ok
+test_invalid_key_id_rejected (test_dpapi_vault.AgentVaultTest.test_invalid_key_id_rejected) ... ok
+test_invalid_schema_fails_closed (test_dpapi_vault.AgentVaultTest.test_invalid_schema_fails_closed) ... ok
+test_roundtrip_and_zero_plaintext_in_listing (test_dpapi_vault.AgentVaultTest.test_roundtrip_and_zero_plaintext_in_listing) ... ok
+test_wrong_entropy_reports_nonzero_win32_error (test_dpapi_vault.AgentVaultTest.test_wrong_entropy_reports_nonzero_win32_error) ... ok
 
-Ran 3 tests in 0.061s
+Ran 8 tests in 0.275s
 
 OK
 ```
