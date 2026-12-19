@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+*.dpapi.json
+.pytest_cache/
