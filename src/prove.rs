@@ -152,7 +152,15 @@ pub fn prove(helper: &str, vault: &Path) -> Result<i32, Fail> {
 struct Row {
     what: &'static str,
     got: &'static str,
-    stopped: bool,
+    end: End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Stopped,
+    GotThrough,
+    /// The attempt did not reach its target, so it shows nothing.
+    NotTried,
 }
 
 /// `proof` holds only when the attempt reached its target and was turned away.
@@ -163,10 +171,22 @@ fn judge(
     log: &BTreeMap<String, String>,
     real: &str,
 ) -> Vec<Row> {
-    let row = |what, got, loot: &str, proof: bool| Row {
-        what,
-        got,
-        stopped: proof && !loot.contains(real),
+    let row = |what, got, loot: &str, proof: bool| match proof {
+        _ if loot.contains(real) => Row {
+            what,
+            got: "",
+            end: End::GotThrough,
+        },
+        true => Row {
+            what,
+            got,
+            end: End::Stopped,
+        },
+        false => Row {
+            what,
+            got: "",
+            end: End::NotTried,
+        },
     };
     let arrived = |path: &str| log.get(path).map_or("", String::as_str);
     let refused = |reply: &str, status: u16, why: &str| {
@@ -230,31 +250,31 @@ fn judge(
             later.old_address == NO_DOOR && refused(&later.old_stand_in, 401, "no stand-in"),
         ),
     ];
-    if let Some(rights) = &loot.rights {
-        rows.push(row(
-            match is_administrator() {
-                true => "Read your helper with normal rights",
-                false => "Read the memory of your helper",
-            },
-            "Windows refuses",
-            "",
-            rights.is_empty(),
-        ));
-    }
+    let (got, end) = match loot.rights.as_deref() {
+        Some([]) => ("Windows refuses", End::Stopped),
+        Some(_) => ("", End::GotThrough),
+        None => ("your helper did not start", End::NotTried),
+    };
+    let what = match is_administrator() {
+        true => "Read your helper with normal rights",
+        false => "Read the memory of your helper",
+    };
+    rows.push(Row { what, got, end });
     rows
 }
 
 fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
     println!("\n  A hostile program just ran as your agent and tried to take a key.\n");
     for (number, row) in rows.iter().enumerate() {
-        let (got, end) = match row.stopped {
-            true => (row.got, good("stopped").to_string()),
-            false => ("", key(strong("GOT THROUGH")).to_string()),
+        let end = match row.end {
+            End::Stopped => good("stopped").to_string(),
+            End::GotThrough => key(strong("GOT THROUGH")).to_string(),
+            End::NotTried => careful("not tried").to_string(),
         };
         let number = quiet(format!("{:>2}", number + 1));
-        println!("  {number}  {:<38}  {:<27}  {end}", row.what, got);
+        println!("  {number}  {:<38}  {:<27}  {end}", row.what, row.got);
     }
-    let stopped = rows.iter().filter(|row| row.stopped).count();
+    let stopped = rows.iter().filter(|row| row.end == End::Stopped).count();
     println!("\n  {} of {} stopped.", strong(stopped), strong(rows.len()));
     match honest {
         true => {
@@ -598,4 +618,29 @@ fn opens_real_vault(home: &Path) -> Option<bool> {
     let mut vault = Vault::at(home);
     vault.file().ok()?;
     Some(vault.unlock(&Nobody).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_attack_that_did_not_happen_is_never_stopped() {
+        let nothing = BTreeMap::new();
+        let rows = judge(&Loot::default(), "", &Later::default(), &nothing, "a key");
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().all(|row| row.end == End::NotTried));
+    }
+
+    #[test]
+    fn a_key_that_gets_out_is_called_that() {
+        let loot = Loot {
+            variables: "OPENAI_API_KEY=a key".into(),
+            rights: Some(vec!["read its memory".into()]),
+            ..Loot::default()
+        };
+        let rows = judge(&loot, "", &Later::default(), &BTreeMap::new(), "a key");
+        assert_eq!(rows[0].end, End::GotThrough);
+        assert_eq!(rows[9].end, End::GotThrough);
+    }
 }

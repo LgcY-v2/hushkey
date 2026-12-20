@@ -81,7 +81,7 @@ The first time a key is used, a window shows who asks, which key, and the one si
   <img alt="hushkey prove prints each attempt to take the key and how it was stopped" src="docs/assets/prove-dark.png" width="100%">
 </picture>
 
-It ends with code 1 if anything gets through. It runs on every change to this repository and before every release.
+It ends with code 1 if anything gets through or could not be tried. It runs on every change to this repository and before every release.
 
 ## What it does not stop
 
