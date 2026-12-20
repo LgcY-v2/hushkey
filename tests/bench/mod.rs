@@ -632,7 +632,11 @@ async fn one(step: Value) -> Value {
         return Value::Null;
     }
     if let Some(file) = step["wait_for"].as_str() {
-        while !Path::new(file).exists() {
+        // A test that has failed never writes the file, and must still end.
+        for _ in 0..3000 {
+            if Path::new(file).exists() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         return Value::Null;
