@@ -1615,6 +1615,22 @@ fn an_address_with_two_secrets_is_named_and_one_without_is_not() {
         alone,
         Some((Kind::HandedOver(judge::Reason::InsideAddress), 1))
     );
+    // Also if no rule knows the key. A database has users with long names.
+    let unknown = random(&["A1b2C3d4E5"], 30);
+    for (address, left) in [
+        ("https://KEY:x@x.test/a", "https://hushkey:REPO:x@x.test/a"),
+        (
+            "git+https://KEY:X@x.test/a",
+            "git+https://hushkey:REPO:X@x.test/a",
+        ),
+        (
+            "postgres://KEY:x@db/app",
+            "postgres://KEY:hushkey:REPO@db/app",
+        ),
+    ] {
+        let line = |address: &str| format!("REPO={}\n", address.replace("KEY", &unknown));
+        assert_eq!(moved(ENV, &line(address)).3, line(left));
+    }
     for name in ["apiKey", "x-access-token", "client_secret", "authtoken"] {
         assert!(first(format!("URL=https://x.test/a?{name}={value}\n")).is_some());
     }
@@ -1989,6 +2005,29 @@ fn a_backup_that_cannot_change_is_counted() {
     assert_eq!((copies.len(), &*copies[0].1[0]), (1, "DB_PASSWORD"));
 }
 
+/// Someone took the key out of the settings. The backup from before still has it.
+#[test]
+fn a_key_that_only_a_backup_has_is_found() {
+    let fake = Fake::new();
+    let (key, newer) = (random(&["gh", "p_"], 36), random(&["gh", "p_"], 36));
+    let settings = |key: &str| {
+        format!(
+            r#"{{"mcpServers":{{"a":{{"type":"http","url":"https://x.test","headers":{{"Authorization":"Bearer {key}"}}}}}},"history":["{key}"]}}"#
+        )
+    };
+    let path = fake.write(".claude/backups/.claude.json.backup.17", &settings(&key));
+    let mut safe = Memory::default();
+    let moved = move_all(&fake, &mut safe);
+    assert_eq!((moved.files, moved.servers), (1, 0));
+    assert_eq!(read(&path), settings("hushkey:GITHUB_TOKEN"));
+    assert!(undo(&mut safe, |_| ()).unwrap().unwrap().is_all());
+    assert_eq!(read(&path), settings(&key));
+
+    fake.write(".claude.json", &settings(&newer));
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert_eq!(found.keys(), [key.as_str(), newer.as_str()].into());
+}
+
 #[test]
 fn undo_tells_the_references_of_a_changed_backup_apart() {
     let fake = Fake::new();
@@ -2077,6 +2116,100 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
     assert_eq!(undone.stay.len(), 1);
     let restored = format!("DB_PASSWORD=Abcdef123 # moved\nRENAMED={reference} # kept\n");
     assert_eq!(read(&path), restored);
+}
+
+/// Every way to drop, comment out, rename, annotate, and turn around the lines of some
+/// files. The key never goes into a line that had a reference before the move, and
+/// undo names what stays.
+#[test]
+fn undo_writes_a_key_only_where_the_move_took_one() {
+    let edited = |line: &str, edit: &str| {
+        let (name, value) = line.split_once('=').unwrap();
+        Some(match edit {
+            "drop" => return None,
+            "same" => line.to_owned(),
+            "comment" => format!("#{line}"),
+            "note" => format!("{name}={} # new", value.split(" #").next().unwrap()),
+            other => format!("{other}={value}"),
+        })
+    };
+    let edits = [
+        "drop",
+        "same",
+        "comment",
+        "note",
+        "OLD",
+        "ALIAS",
+        "DB_PASSWORD",
+        "NEW",
+    ];
+    let (mut tried, mut wrong) = (0, Vec::new());
+    // The last line of each is the one that moves.
+    for old in [
+        "OLD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
+        "OLD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
+        "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
+        "OLD=hushkey:DB_PASSWORD\nALIAS=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
+        "OLD=hushkey:DB_PASSWORD # kept\nALIAS=hushkey:DB_PASSWORD # too\nDB_PASSWORD=Abcdef123 # moved\n",
+        "OLD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=hushkey:DB_PASSWORD # too\nDB_PASSWORD=Abcdef123 # moved\n",
+    ] {
+        let (_fake, mut safe, _, after) = moved(ENV, old);
+        let change = safe.last_change().unwrap().unwrap();
+        let keys = safe.give_back().unwrap();
+        let after: Vec<&str> = after.lines().collect();
+        let last = after.len() - 1;
+        for n in 0..edits.len().pow(after.len() as u32) {
+            let edit = |at: usize| edits[n / edits.len().pow(at as u32) % edits.len()];
+            let lines = after.iter().enumerate();
+            let mut now: Vec<(usize, String)> = lines
+                .filter_map(|(at, line)| Some((at, edited(line, edit(at))?)))
+                .collect();
+            for _ in 0..2 {
+                now.reverse();
+                let text: String = now.iter().map(|(_, line)| format!("{line}\n")).collect();
+                let (undone, stay) = change.files[0].restored(&text, &keys).unwrap();
+                let count = |line: &str| now.iter().filter(|(_, now)| now == line).count();
+                // One that looks just like a line after the move cannot be told from it.
+                let looks_like = |line: &str, known: &[&str]| {
+                    let then = known.iter().filter(|known| **known == line).count();
+                    (1..=then).contains(&count(line))
+                };
+                let are_all_there = after[..last].iter().all(|line| looks_like(line, &after));
+                let name = |line: &str| line.split('=').next().unwrap().to_owned();
+                // Names come first: where a name still stands as often as before, the
+                // reference under it is taken for the one it had.
+                let keeps_its_name = |old: &str| {
+                    let then = after.iter().filter(|line| name(line) == name(old)).count();
+                    now.iter()
+                        .filter(|(_, line)| name(line) == name(old))
+                        .count()
+                        >= then
+                };
+                let is_back = undone.contains("Abcdef123");
+                for ((at, line), undone) in now.iter().zip(undone.lines()) {
+                    let is_earlier = looks_like(line, &after[..last]);
+                    let is_ours = looks_like(line, &after[last..])
+                        || are_all_there && !is_earlier
+                        || keeps_its_name(after[*at]);
+                    if *at != last && !is_ours && line != undone {
+                        wrong.push(format!("a key in {line}, in\n{text}"));
+                    }
+                    let is_told = line != undone || !stay.is_empty() || is_back || is_earlier;
+                    if *at == last && !is_told {
+                        wrong.push(format!("not a word about {line}, in\n{text}"));
+                    }
+                }
+                tried += 1;
+            }
+        }
+    }
+    assert_eq!(tried, 2 * (3 * 64 + 3 * 512));
+    assert!(
+        wrong.is_empty(),
+        "{}:\n{}",
+        wrong.len(),
+        wrong[..6.min(wrong.len())].join("\n")
+    );
 }
 
 /// Only its first line would move, and the key would stay.

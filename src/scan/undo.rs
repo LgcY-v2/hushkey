@@ -199,35 +199,33 @@ impl ChangedFile {
 
     /// Who wrote a reference that stands in the file now. `all` are all of them.
     fn whose(&self, this: &Reference, all: &[&Reference]) -> Whose {
-        let in_field = |other: &&Reference| other.is_in_field_of(this);
+        let in_field = |one: &Reference| {
+            let is_in_it = |other: &&Reference| other.is_in_field_of(one);
+            let earlier = self.earlier.iter().filter(is_in_it).count();
+            let ours = self.ours.iter().filter(is_in_it).count();
+            (earlier, ours, all.iter().copied().filter(is_in_it).count())
+        };
+        // One that is gone can be this one, with another note or another name.
+        let is_gone = |one: &Reference| {
+            let (earlier, ours, now) = in_field(one);
+            let is_fewer = one.is_in_field_of(this) || now < earlier + ours;
+            one.key == this.key && !all.contains(&one) && is_fewer
+        };
+        let (earlier, ours, now) = in_field(this);
+        if ours == 0 && now <= earlier {
+            let is_as_before = self.earlier.contains(this);
+            return match !is_as_before && self.ours.iter().any(is_gone) {
+                true => Whose::Unclear,
+                false => Whose::Earlier,
+            };
+        }
         let in_line = |other: &&Reference| other.is_in_line_of(this);
-        let earlier: Vec<_> = self.earlier.iter().filter(in_field).collect();
+        let before = self.earlier.iter().filter(in_line).count();
         let written = self.ours.iter().filter(in_line).count();
         let lines = all.iter().copied().filter(in_line).count();
-        if earlier.is_empty() {
-            // One that is gone from its own field can have been renamed to this one.
-            let is_gone = |one: &Reference| {
-                let in_its_field = |other: &&Reference| other.is_in_field_of(one);
-                let then = self.earlier.iter().chain(&self.ours).filter(in_its_field);
-                let now = all.iter().copied().filter(in_its_field);
-                one.key == this.key && !all.contains(&one) && now.count() < then.count()
-            };
-            let is_as_written = self.ours.contains(this) && lines <= written;
-            return match !is_as_written && self.earlier.iter().any(is_gone) {
-                true => Whose::Unclear,
-                false => Whose::Ours,
-            };
-        }
-        let now = all.iter().copied().filter(in_field).count();
-        if !self.ours.iter().any(|ours| in_field(&ours)) && now <= earlier.len() {
-            return Whose::Earlier;
-        }
-        let is_one_missing = !earlier.iter().all(|earlier| all.contains(earlier));
-        let before = self.earlier.iter().filter(in_line).count();
         match (before, written) {
-            // More of this line than the move wrote. An earlier one that is missing in
-            // its own line can be among them.
-            (0, _) if lines > written && is_one_missing => Whose::Unclear,
+            // The move did not write this line, or not so many of it.
+            (0, _) if lines > written && self.earlier.iter().any(is_gone) => Whose::Unclear,
             (0, _) => Whose::Ours,
             (_, 0) if lines <= before => Whose::Earlier,
             // Lines that are the same. With one more or less, nothing says which is which.
@@ -241,7 +239,11 @@ impl ChangedFile {
     ///
     /// A file that is as the move left it gets its old bytes. In any other, the
     /// references of this move become keys, wherever they stand by now.
-    fn restored(&self, now: &str, keys: &Keys) -> Result<(Zeroizing<String>, Vec<String>), Fail> {
+    pub(super) fn restored(
+        &self,
+        now: &str,
+        keys: &Keys,
+    ) -> Result<(Zeroizing<String>, Vec<String>), Fail> {
         if fingerprint(now) == self.after
             && let Some(text) = self.old_bytes(now, keys)?
         {

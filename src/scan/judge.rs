@@ -315,8 +315,8 @@ fn key_start(value: &str) -> usize {
 }
 
 /// `scheme://user:password@host`: where the password stands, and the user if that is
-/// the key of a known service, as in `https://ghp_...@github.com`. `moved` are the
-/// references in this value, and each brings a colon of its own.
+/// a key, as in `https://ghp_...@github.com`. `moved` are the references in this value,
+/// and each brings a colon of its own.
 fn secrets_in_sign_in(value: &str, moved: &[Range<usize>]) -> Vec<Range<usize>> {
     let Some(start) = value.find("://").map(|at| at + 3) else {
         return Vec::new();
@@ -330,13 +330,17 @@ fn secrets_in_sign_in(value: &str, moved: &[Range<usize>]) -> Vec<Range<usize>> 
     let colon = value[behind..end].find(':').map_or(end, |at| behind + at);
     let (user, password) = (start..colon, end.min(colon + 1)..end);
 
-    let is_key = |user: &str| looks_random(user) && providers::find("", user).is_some();
+    // What services on the web want as the password when the user is the key.
+    let is_fixed = ["x", "X", "x-oauth-basic"].contains(&&value[password.clone()]);
+    let is_web = ["http", "https"]
+        .iter()
+        .any(|web| value[..start - 3].ends_with(web));
+    let is_known = |user: &str| is_web && is_fixed || providers::find("", user).is_some();
+    let is_key = |user: &str| looks_random(user) && is_known(user);
     let user = is_key(&value[user.clone()]).then_some(user);
     let is_user_secret = name.is_some() || user.is_some();
     let is_secret = |password: &str| {
-        // What services want there when the user is the key.
-        let is_fixed = is_user_secret && ["x", "X", "x-oauth-basic"].contains(&password);
-        !password.is_empty() && !is_fixed && !is_placeholder(password)
+        !password.is_empty() && !(is_user_secret && is_fixed) && !is_placeholder(password)
     };
     let password = is_secret(&value[password.clone()]).then_some(password);
     user.into_iter().chain(password).collect()

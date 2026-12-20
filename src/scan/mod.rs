@@ -576,7 +576,7 @@ impl Scan {
         self.places.push(place);
     }
 
-    /// Looks in a backup for the keys that were found in the real files.
+    /// Looks in a backup for the keys of the real files, and for those that only it has.
     fn copy(&mut self, pc: &Pc, path: PathBuf) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -585,8 +585,26 @@ impl Scan {
                 return;
             }
         };
+        let label = format!("Claude Code backup  {}", pc.short(&path));
+        let text = Zeroizing::new(text);
+        // What the settings would show if they were still like this.
+        let mut old = Scan::default();
+        let source = Source::File {
+            path: path.clone(),
+            format: Format::Json,
+        };
+        if let Ok(reading) = source.reading(&text) {
+            let place = Place::new(
+                Group::Agents,
+                label.clone(),
+                source,
+                text.to_string(),
+                reading,
+            );
+            old.place(place, Some("Claude Code"), &[]);
+        }
         let mut known = BTreeMap::new();
-        for found in self.places.iter().flat_map(|p| &p.found) {
+        for found in self.places.iter().chain(&old.places).flat_map(|p| &p.found) {
             known.entry(found.secret.as_str()).or_insert(found);
         }
         // `12345678` can stand there as a number, and a reference cannot.
@@ -618,8 +636,6 @@ impl Scan {
             end = f.at.end;
             true
         });
-        let label = format!("Claude Code backup  {}", pc.short(&path));
-        let text = Zeroizing::new(text);
         if found.is_empty() {
             self.others.push((label, text));
             return;

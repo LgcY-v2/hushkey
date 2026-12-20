@@ -47,7 +47,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "list",
-        "hushkey list\n\n  Your keys, how they begin and end, where each one may go, and which ones\n  programs get as they are.",
+        "hushkey list\n\n  Your keys, masked, with where each one may go and which ones programs get as they\n  are.",
     ),
     (
         "prove",
