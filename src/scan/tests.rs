@@ -382,7 +382,7 @@ fn show() {
         1,
     )
     .unwrap();
-    report::print_moved(&moved, found.keys().len(), 0);
+    report::print_moved(&moved, &[], found.keys().len(), 0);
 }
 
 fn one_key(fake: &Fake) -> (PathBuf, String) {

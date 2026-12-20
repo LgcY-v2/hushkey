@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -78,17 +78,13 @@ pub(super) fn scan_at(
     let before = found.keys().len();
     let moved = move_keys(&found, safe, chosen, now)?;
     let after = scan(pc, folder);
-    for (path, why) in &after.unread {
-        if !found.unread.iter().any(|(p, _)| p == path) {
-            println!(
-                "  {} {}: {why}",
-                careful("Could not be read:"),
-                path.display()
-            );
-        }
-    }
     let copied: BTreeSet<_> = moved.copies.values().flatten().collect();
-    print_moved(&moved, before, after.keys().len() + copied.len());
+    print_moved(
+        &moved,
+        &after.unread,
+        before,
+        after.keys().len() + copied.len(),
+    );
     Ok(i32::from(
         incomplete
             || !after.unread.is_empty()
@@ -224,7 +220,12 @@ fn describe(kind: &Kind) -> String {
     }
 }
 
-pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
+pub(super) fn print_moved(
+    moved: &Moved,
+    unread: &[(PathBuf, String)],
+    before: usize,
+    after: usize,
+) {
     println!();
     for place in &moved.skipped {
         println!("  {} {place}", careful("Not moved:"));
@@ -250,6 +251,14 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         );
     }
     println!("  undo             hushkey undo\n");
+
+    for (path, why) in unread {
+        let path = path.display();
+        println!("  {} {path}: {why}", careful("May still hold a key:"));
+    }
+    if !unread.is_empty() {
+        println!();
+    }
 
     for (place, names) in &moved.copies {
         let names: Vec<_> = names.iter().map(String::as_str).collect();
