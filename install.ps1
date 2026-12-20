@@ -27,8 +27,8 @@
     }
 
     # One that Windows blocks stops here, with the old version still in place.
-    $version = try { & $new --version } catch { Write-Host "  $_" }
-    if (-not $version) {
+    $version = try { & $new --version } catch { Write-Host "  $($_.Exception.InnerException.Message)" }
+    if (-not $version -or $LASTEXITCODE -ne 0) {
         Remove-Item $new
         throw 'The new version does not start on this PC. Nothing was changed.'
     }
