@@ -27,7 +27,7 @@ pub(super) fn scan_at(
     let start = Instant::now();
     let found = scan(pc, folder);
     print_found(&found, start.elapsed());
-    let incomplete = !found.unread.is_empty();
+    let incomplete = found.is_incomplete();
 
     let movable = found.names_where(|kind| matches!(kind, Kind::StandIn { .. } | Kind::NoSite));
     let movable = movable.len();
@@ -70,7 +70,7 @@ pub(super) fn scan_at(
     let chosen = |kind: &Kind| match kind {
         Kind::StandIn { .. } | Kind::NoSite => keys_too,
         Kind::HandedOver(_) => real_too,
-        Kind::SignsIn(_) | Kind::SentBy(_) => false,
+        Kind::SignsIn(_) | Kind::SentBy(_) | Kind::Stuck(_) => false,
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let before = found.keys().len();
@@ -82,7 +82,7 @@ pub(super) fn scan_at(
     print_moved(&moved, &after.unread, before, left.len());
     Ok(i32::from(
         incomplete
-            || !after.unread.is_empty()
+            || after.is_incomplete()
             || !moved.skipped.is_empty()
             || !moved.unfinished.is_empty(),
     ))
@@ -124,7 +124,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
             quiet("Looked in this folder, your agents' settings, and your Windows variables.")
         );
     } else {
-        let places: usize = found.places.iter().map(|p| p.found.len()).sum();
+        let places: usize = found.places.iter().map(|p| p.rows().len()).sum();
         let many = count(places, "place", "places");
         let (what, them) = match keys {
             1 => ("key in plain text", "it"),
@@ -161,7 +161,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
             if group != Group::Windows {
                 println!("  {}", place.label);
             }
-            for f in &place.found {
+            for f in place.rows() {
                 let masked = mask(&f.secret);
                 let again = if seen.insert(f.secret.as_str()) {
                     ""
@@ -212,6 +212,7 @@ fn describe(kind: &Kind) -> String {
         }
         Kind::SignsIn(agent) => quiet(format!("{agent} signs in with it, stays")).to_string(),
         Kind::SentBy(app) => quiet(format!("{app} sends it itself, stays")).to_string(),
+        Kind::Stuck(why) => careful(format!("{why}, stays")).to_string(),
     }
 }
 

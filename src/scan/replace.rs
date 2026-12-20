@@ -81,7 +81,7 @@ fn file(
             return Ok(false);
         }
         if names(path)? > 1 {
-            let why = "it has a second name in another folder (a hard link). Delete one of the two";
+            let why = "it has a second name in another folder (a hard link). Delete the other name";
             return Err(why.into());
         }
         stage(&next, |output| output.write_all(new.as_bytes()))?;

@@ -87,6 +87,7 @@ fn drafts<'a>(
     moved: &mut Moved,
 ) -> Result<Vec<Draft<'a>>, Fail> {
     let all = || scan.places.iter().flat_map(|place| &place.found);
+    let chosen = |kind: &Kind| !matches!(kind, Kind::Stuck(_)) && chosen(kind);
     let declined: BTreeSet<&str> = all()
         .filter(|found| !chosen(&found.kind))
         .map(|found| found.secret.as_str())

@@ -667,7 +667,7 @@ fn undo_ends_whatever_someone_did_to_the_file() {
         ),
         with(
             r#"{"mcpServers":{"a":{"command":"hushkey","args":["run","--with","B","node"]}}}"#,
-            "in front of a",
+            "",
         ),
         with(
             r#"{"mcpServers":{"a":{"command":"hushkey","args":"run"}}}"#,
@@ -1231,16 +1231,12 @@ fn a_key_in_an_unusual_spelling_is_named() {
         "# PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n# MIIE\n# -----END PRIVATE KEY-----\"\n";
     fake.write("code/.env", note);
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
-    assert!(found.places.is_empty());
-    let why: Vec<_> = found.unread.iter().map(|(_, why)| why.as_str()).collect();
-    assert!(
-        why.iter().any(|why| why.starts_with("a > DB_PASSWORD")),
-        "{why:?}"
-    );
-    assert!(
-        why.iter().any(|why| why.starts_with("# PRIVATE_KEY")),
-        "{why:?}"
-    );
+    let all = found.places.iter().flat_map(|place| &place.found);
+    let stuck = all.filter(|found| matches!(found.kind, Kind::Stuck(_)));
+    let stuck: BTreeSet<_> = stuck.map(|found| found.shown.as_str()).collect();
+    assert_eq!(stuck, ["# PRIVATE_KEY", "a > DB_PASSWORD"].into());
+    assert!(found.is_incomplete());
+    move_all(&fake, &mut Memory::default());
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
 }
 
@@ -1269,7 +1265,7 @@ fn the_undo_after_a_failure_still_names_what_stays() {
         match case {
             0 => safe.keys.retain(|(name, ..)| name != "OPENAI_API_KEY"),
             1 => {
-                let other = text.replace(r#""run", "#, r#""run", "--with", "OTHER", "#);
+                let other = text.replace(r#""run", "#, r#""run" /* c */, "#);
                 std::fs::write(&path, other).unwrap();
             }
             _ => {
@@ -1326,6 +1322,8 @@ fn a_server_that_keeps_hushkey_without_a_reason_is_named() {
     for (old, new, name) in [
         (r#""a":"#, r#""search":"#, "in front of search"),
         (r#""run", "#, r#""run" /* c */, "#, "in front of a"),
+        // It has a key that no file names.
+        (r#""run", "#, r#""run", "--with", "OTHER", "#, ""),
     ] {
         let fake = Fake::new();
         let path = fake.write("code/.mcp.json", &text);
@@ -1334,8 +1332,18 @@ fn a_server_that_keeps_hushkey_without_a_reason_is_named() {
         let moved = std::fs::read_to_string(&path).unwrap().replace(old, new);
         std::fs::write(&path, &moved).unwrap();
         let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
-        assert_eq!(undone.stay.len(), 1, "{:?}", undone.stay);
-        assert!(undone.stay[0].contains(name), "{:?}", undone.stay);
+        let stay: Vec<_> = undone
+            .stay
+            .iter()
+            .filter(|line| line.contains(name))
+            .collect();
+        assert_eq!(
+            stay.len(),
+            usize::from(!name.is_empty()),
+            "{:?}",
+            undone.stay
+        );
+        assert_eq!(stay.len(), undone.stay.len(), "{:?}", undone.stay);
         let now = std::fs::read_to_string(&path).unwrap();
         assert_eq!(now, moved.replace("hushkey:OPENAI_API_KEY", &key));
     }
@@ -1448,22 +1456,29 @@ fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
     }
 }
 
+#[test]
+fn a_password_that_stands_twice_in_a_line_is_shown_once() {
+    let fake = Fake::new();
+    let url = "postgres://u:Abcd1234@db/app?password=Abcd1234";
+    fake.write(ENV, &format!("DATABASE_URL={url}\nOTHER_URL={url}\n"));
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert_eq!(found.places[0].found.len(), 4);
+    assert_eq!(found.places[0].rows().len(), 2);
+}
+
 /// Undo could not write these bytes again, or nothing can stand in front of the
 /// server.
 #[test]
 fn what_undo_could_not_put_back_is_named_and_not_moved() {
     let url = r#"{"env":{"DATABASE_URL":"postgres://u:Abcd1234@db/app?password=\u0041bcd1234"}}"#;
     let args = r#"{"servers":{"a":{"command":"x","args":"y","env":{"DB_PASSWORD":"Abcd1234"}}}}"#;
-    for (text, why) in [(url, "in a spelling"), (args, "args are not a list")] {
+    for (text, why) in [(url, "written in a way"), (args, "are not a list")] {
         let fake = Fake::new();
         let path = fake.write(JSON, text);
         let found = scan(&fake.pc, &fake.pc.home.join("code"));
-        let mut unread = found.unread.iter();
-        assert!(
-            unread.any(|(_, line)| line.contains(why)),
-            "{:?}",
-            found.unread
-        );
+        let kind = &found.places[0].found[0].kind;
+        assert!(matches!(kind, Kind::Stuck(line) if line.contains(why)));
+        assert!(found.is_incomplete());
         move_all(&fake, &mut Memory::default());
         assert_eq!(read(&path), text);
     }
@@ -1475,6 +1490,8 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
     let json = r#"{"env":{"DB_PASSWORD":"Abcdef123"},"history":["hushkey:DB_PASSWORD"]}"#;
     let toml = "[mcp_servers.a.env]\nDB_PASSWORD=\"Abcdef123\"\nOTHER_PASSWORD=\"Zyxw98765\"\n";
     let url = "DATABASE_URL=postgres://hushkey:Abcdef123@db/app\n";
+    let projects = r#"{"projects":{"a":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}},"b":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"Abcdef123"}}}},"c":{}}}"#;
+    let third = r#""c":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}}"#;
     let cases = [
         // Another order.
         (
@@ -1507,6 +1524,18 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
             toml.replace("\"Abcdef123\"", "\"\"\"猫hushkey:DB_PASSWORD\"\"\"")
                 .replace("Zyxw98765", "hushkey:OTHER_PASSWORD"),
             toml.replace("\"Abcdef123\"", "\"\"\"猫Abcdef123\"\"\""),
+        ),
+        // A third project got a copy of the server. The first had its reference before.
+        (
+            JSON,
+            projects,
+            projects
+                .replace("Abcdef123", "hushkey:DB_PASSWORD")
+                .replace("\"c\":{}", third),
+            projects.replace(
+                "\"c\":{}",
+                &third.replace("hushkey:DB_PASSWORD", "Abcdef123"),
+            ),
         ),
         // A user with our name.
         (
@@ -1568,7 +1597,7 @@ fn undo_waits_for_a_broken_file_and_for_a_second_name() {
     std::fs::write(&path, now).unwrap();
     let second = fake.pc.home.join("other.txt");
     std::fs::hard_link(&path, &second).unwrap();
-    assert!(waiting(&mut safe)[0].1.contains("Delete one of the two"));
+    assert!(waiting(&mut safe)[0].1.contains("Delete the other name"));
     std::fs::remove_file(&second).unwrap();
     assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     assert_eq!(read(&path), old);
@@ -1649,8 +1678,9 @@ fn tells_passwords_from_paths_sizes_and_examples() {
     let (keys, others) = (
         "OTHER_PASSWORD=$7Bk!f2Yp8\nDATABASE_URL=postgres://u:%40abc12@localhost\n\
          MY_PASSWORD=Abctodo77&55\n'QUOTED_PASSWORD'=Abcdef123\n\
-         KEY_PASSWORD=/9jQ2+xR7k\nA_PASSWORD=äb:c12345\n",
-        "DB_PASSWORD=/run/secrets/db\nPRIVATE_KEY=C:\\config\\my.pem\nPASSWORD_LEN=24\n\
+         KEY_PASSWORD=/9jQ2+xR7k\nA_PASSWORD=äb:c12345\n\
+         VAULT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780\n",
+        "TENCENT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780\nDB_PASSWORD=/run/secrets/db\nPRIVATE_KEY=C:\\config\\my.pem\nPASSWORD_LEN=24\n\
          B_PASSWORD=$OTHER\nC_PASSWORD=%OTHER%\nD_PASSWORD={{ secret }}\nE_PASSWORD=$(cat x)\n\
          F_PASSWORD=<password>\nG_PASSWORD=put-your-password-here\nH_PASSWORD=~/key\n\
          AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
@@ -1667,7 +1697,8 @@ fn tells_passwords_from_paths_sizes_and_examples() {
             "MY_PASSWORD",
             "QUOTED_PASSWORD",
             "KEY_PASSWORD",
-            "A_PASSWORD"
+            "A_PASSWORD",
+            "VAULT_SECRET_ID"
         ]
     );
 }

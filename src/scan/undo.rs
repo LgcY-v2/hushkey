@@ -257,8 +257,7 @@ impl ChangedFile {
             if has_new_name || self.wrapped.contains(&server.path) {
                 let name = server.name();
                 stay.push(format!(
-                    "hushkey run in front of {name}, which needs no key from it now. \
-                     Take it away there"
+                    "hushkey run in front of {name}. Take it away there if {name} needs no key"
                 ));
             }
         }

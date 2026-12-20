@@ -24,6 +24,8 @@ pub enum Kind {
     /// This app sends it to a server itself, and nothing can stand in front of
     /// an app that is started from the desktop. So it stays.
     SentBy(&'static str),
+    /// Undo could not write it back, or nothing can stand in front of its server.
+    Stuck(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,7 +184,7 @@ pub fn rule(name: &str, kind: &Kind) -> Rule {
     let standing = match kind {
         Kind::StandIn { provider, hosts } => return provider.rule_for(name, hosts.clone()),
         Kind::HandedOver(_) => Standing::HandedOver,
-        Kind::NoSite | Kind::SignsIn(_) | Kind::SentBy(_) => Standing::NoSite,
+        Kind::NoSite | Kind::SignsIn(_) | Kind::SentBy(_) | Kind::Stuck(_) => Standing::NoSite,
     };
     Rule {
         env: name.to_owned(),
@@ -230,6 +232,11 @@ fn names_a_secret(name: &str) -> bool {
         "ENABLED",
     ];
     let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    // HashiCorp Vault calls a password so. Elsewhere, it is the name of a secret.
+    if words.ends_with(&["SECRET", "ID"]) && ["VAULT", "APPROLE"].iter().any(|w| words.contains(w))
+    {
+        return true;
+    }
     let secret = words.iter().rposition(|word| SECRETS.contains(word));
     secret.is_some_and(|at| !words[at..].iter().any(|word| ABOUT_IT.contains(word)))
 }

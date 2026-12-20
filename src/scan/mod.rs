@@ -115,6 +115,17 @@ pub struct Place {
     reading: Reading,
 }
 
+impl Place {
+    /// One for each line. An address can hold its password twice.
+    fn rows(&self) -> Vec<&Found> {
+        let mut seen = BTreeSet::new();
+        let found = self.found.iter();
+        found
+            .filter(|f| seen.insert((f.shown.as_str(), f.secret.as_str())))
+            .collect()
+    }
+}
+
 pub struct Found {
     /// What a person reads: the server and the variable.
     pub shown: String,
@@ -487,15 +498,15 @@ impl Scan {
             let places = all_places(&slot.value, at).into_iter();
             let places: Option<Vec<_>> = places.map(|at| slot.place(&text, &at)).collect();
             let has_odd_args = slot.server.is_some_and(|n| reading.servers[n].has_odd_args);
-            let Some(places) = places.filter(|_| !has_odd_args) else {
-                let why = match has_odd_args {
-                    true => "belongs to a server whose args are not a list",
-                    false => "is a key in a spelling that Hushkey cannot move",
-                };
-                let path = source.to_string().into();
-                self.unread.push((path, format!("{shown} {why}")));
-                continue;
+            let (places, kind) = match places {
+                _ if has_odd_args => (None, Kind::Stuck("the args of its server are not a list")),
+                None => (
+                    None,
+                    Kind::Stuck("written in a way that Hushkey cannot move"),
+                ),
+                places => (places, kind),
             };
+            let places = places.unwrap_or_else(|| vec![slot.at.clone()]);
             for at in places {
                 found.push(Found {
                     shown: shown.clone(),
@@ -580,6 +591,12 @@ impl Scan {
     pub fn keys(&self) -> BTreeSet<&str> {
         let found = self.places.iter().flat_map(|p| &p.found);
         found.map(|f| f.secret.as_str()).collect()
+    }
+
+    /// Whether a place could not be read, or has a key that only the person can move.
+    pub fn is_incomplete(&self) -> bool {
+        let mut found = self.places.iter().flat_map(|p| &p.found);
+        !self.unread.is_empty() || found.any(|f| matches!(f.kind, Kind::Stuck(_)))
     }
 
     /// One name for each different key.

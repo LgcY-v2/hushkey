@@ -141,10 +141,15 @@ impl Server {
         self.path.last().map_or("", String::as_str)
     }
 
-    /// Whether it starts through `hushkey run` without a reason.
+    /// Whether it starts through `hushkey run` and names no key, also not after
+    /// `--with`.
     pub fn is_wrapped_for_nothing(&self) -> bool {
-        let command = self.command.as_ref();
-        command.is_some_and(Command::is_wrapped) && !self.reads_the_vault
+        let command = self.command.as_ref().filter(|command| command.is_wrapped());
+        let has_option = |command: &Command| {
+            let option = command.args.as_ref().and_then(|args| args.all.get(1));
+            option.is_some_and(|(option, _)| option.starts_with("--with"))
+        };
+        command.is_some_and(|command| !has_option(command)) && !self.reads_the_vault
     }
 }
 
@@ -315,7 +320,9 @@ fn quoted(text: &str, start: usize) -> Option<Range<usize>> {
 fn assignment(line: &str, is_note: bool) -> Option<(&str, usize)> {
     let mark = line.find(['=', ':'])?;
     let (left, right) = (&line[..mark], &line[mark + 1..]);
-    if line[mark..].starts_with(':') && (is_note || !right.starts_with([' ', '\t'])) {
+    let blank = [' ', '\t'];
+    let is_pair = !is_note && !left.ends_with(blank) && right.starts_with(blank);
+    if line[mark..].starts_with(':') && !is_pair {
         return None;
     }
     let name = match left.trim().split_once([' ', '\t']) {
@@ -552,7 +559,7 @@ mod tests {
     #[test]
     fn reads_env_files_the_way_dotenv_does() {
         let text = "\u{feff}# A=no\r\nA=one\r\nexport B = \"two # 2\" # note\r\nC='3'\r\nD=four # note\r\n\
-                    E=\r\nF=\"line\r\nnext\"\r\nnot a line\r\nG=seven";
+                    E=\r\nF=\"line\r\nnext\"\r\nnot a line\r\nno : \"pair\r\nG=seven\r\nH: 8";
         let reading = env(text);
         assert_eq!(
             pairs(&reading),
@@ -563,7 +570,8 @@ mod tests {
                 ("D", "four"),
                 ("E", ""),
                 ("F", "line\r\nnext"),
-                ("G", "seven")
+                ("G", "seven"),
+                ("H", "8")
             ]
         );
         assert!(reading.slots.iter().all(|s| text[s.at.clone()] == s.value));
