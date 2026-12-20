@@ -250,3 +250,38 @@ fn does_not_take_ordinary_values_for_keys() {
         .collect();
     assert!(names.is_empty(), "{names:?}");
 }
+
+/// Prints what a person sees: `cargo test show -- --ignored --nocapture`.
+#[test]
+#[ignore = "shows the report"]
+fn show() {
+    let fake = Fake::new();
+    let k = |start: &[&str], n| random(start, n);
+    let stripe = k(&["sk", "_live_"], 40);
+    account::tests::create(
+        &fake.pc.variables,
+        &[("TAVILY_API_KEY", &k(&["tv", "ly-"], 32))],
+    );
+    fake.write("code/api/.env", &format!("ANTHROPIC_API_KEY={}\nOPENAI_API_KEY={}\nDATABASE_URL=postgres://shop:{}@db.internal:5432/shop\n", k(&["sk", "-ant-api03-"], 60), k(&["sk", "-proj-"], 40), k(&[], 20)));
+    fake.write(
+        "code/storefront/.env",
+        &format!(
+            "OPENAI_API_KEY={}\nSTRIPE_SECRET_KEY={stripe}\nNEXT_PUBLIC_KEY=a\nMAP_KEY={}\n",
+            k(&["sk", "-proj-"], 40),
+            k(&[], 30)
+        ),
+    );
+    fake.write("code/storefront/.mcp.json", &format!("{{\"mcpServers\":{{\"stripe\":{{\"command\":\"npx\",\"args\":[\"-y\",\"@stripe/mcp\"],\"env\":{{\"STRIPE_SECRET_KEY\":\"{stripe}\"}}}}}}}}"));
+    fake.write(".claude.json", &format!("{{\"mcpServers\":{{\"github\":{{\"url\":\"https://x.test\",\"headers\":{{\"Authorization\":\"Bearer {}\"}}}}}}}}", k(&["gh", "p_"], 36)));
+    let start = std::time::Instant::now();
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    report::print_found(&found, start.elapsed());
+    let moved = move_keys(
+        &found,
+        &mut Memory::default(),
+        |k| !matches!(k, Kind::SignsIn(_)),
+        1,
+    )
+    .unwrap();
+    report::print_moved(&moved, found.keys().len(), 0);
+}

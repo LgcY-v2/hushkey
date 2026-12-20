@@ -9,7 +9,7 @@ mod scan;
 mod socket;
 mod swap;
 mod vault;
-mod window;
+pub mod window;
 mod words;
 
 use std::path::{Path, PathBuf};
@@ -44,6 +44,7 @@ fn setting(name: &str) -> Result<String, Fail> {
 fn command(args: &[String]) -> Result<i32, Fail> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["window"] => return Ok(window::serve()),
         ["--version"] => println!("hushkey {}", env!("CARGO_PKG_VERSION")),
         ["run", rest @ ..] => {
             let split = rest

@@ -311,6 +311,7 @@ dependencies = [
  "tower-service",
  "webpki-root-certs",
  "windows",
+ "windows-numerics",
  "windows-sys 0.61.2",
  "zeroize",
 ]

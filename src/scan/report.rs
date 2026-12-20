@@ -94,7 +94,7 @@ fn ask(question: &str, note: &str, enter_means_yes: bool) -> Result<bool, Fail> 
     })
 }
 
-fn print_found(found: &Scan, took: Duration) {
+pub(super) fn print_found(found: &Scan, took: Duration) {
     let keys = found.keys().len();
     let time = quiet(format!("{:.2} s", took.as_secs_f64())).to_string();
     println!();
@@ -191,7 +191,7 @@ fn describe(kind: &Kind) -> String {
     }
 }
 
-fn print_moved(moved: &Moved, before: usize, after: usize) {
+pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
     println!();
     for file in &moved.skipped {
         println!(
