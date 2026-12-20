@@ -31,15 +31,23 @@ pub struct Command {
     pub text: String,
     /// The command with its quotes.
     at: Range<usize>,
-    /// Between the brackets of the arguments, and whether any stand there.
-    args: Option<(Range<usize>, bool)>,
+    args: Option<Args>,
     syntax: Syntax,
+}
+
+#[derive(Debug)]
+struct Args {
+    /// The end of what stands between the brackets.
+    end: usize,
+    /// Each argument with its quotes. Anything but text counts as empty.
+    all: Vec<(String, Range<usize>)>,
 }
 
 #[derive(Debug)]
 enum Syntax {
     Json,
-    Table(String),
+    /// A line of its own: what stands before `command`, where the line ends, and how.
+    Table(String, usize, &'static str),
     Inline,
 }
 
@@ -47,6 +55,12 @@ enum Syntax {
 pub struct Reading {
     pub slots: Vec<Slot>,
     pub servers: Vec<Server>,
+}
+
+impl Reading {
+    pub fn server(&self, slot: &Slot) -> Option<&str> {
+        slot.server.map(|number| self.servers[number].name.as_str())
+    }
 }
 
 pub type Edit = (Range<usize>, String);
@@ -62,23 +76,37 @@ impl Command {
     pub fn wrap(&self) -> Vec<Edit> {
         let old = quote(&self.text);
         let mut edits = vec![(self.at.clone(), quote(Self::WRAP))];
-        match &self.args {
-            Some((inside, more)) => {
-                let comma = if *more { ", " } else { "" };
-                let at = inside.start;
-                edits.push((at..at, format!("\"run\", {old}{comma}")));
+        let end = self.at.end;
+        let (at, text) = match (&self.args, &self.syntax) {
+            (Some(args), _) => match args.all.first() {
+                Some((_, first)) => (first.start, format!("\"run\", {old}, ")),
+                None => (args.end, format!("\"run\", {old}")),
+            },
+            (None, Syntax::Json) => (end, format!(", \"args\": [\"run\", {old}]")),
+            (None, Syntax::Inline) => (end, format!(", args = [\"run\", {old}]")),
+            (None, Syntax::Table(before, end, line)) => {
+                (*end, format!("{line}{before}args = [\"run\", {old}]"))
             }
-            None => {
-                let args = format!("[\"run\", {old}]");
-                let text = match self.syntax {
-                    Syntax::Json => format!(", \"args\": {args}"),
-                    Syntax::Table(ref prefix) => format!("\n{prefix}args = {args}"),
-                    Syntax::Inline => format!(", args = {args}"),
-                };
-                edits.push((self.at.end..self.at.end, text));
-            }
-        }
+        };
+        edits.push((at..at, text));
         edits
+    }
+
+    /// Takes `hushkey run` away again, however the file is laid out by now.
+    pub fn unwrap(&self) -> Option<Vec<Edit>> {
+        let args = self.args.as_ref()?;
+        let [(run, first), (command, _), rest @ ..] = &args.all[..] else {
+            return None;
+        };
+        // An option of `run` would stand where the command is expected.
+        if !self.is_wrapped() || run != "run" || command.is_empty() || command.starts_with('-') {
+            return None;
+        }
+        let end = rest.first().map_or(args.end, |(_, next)| next.start);
+        Some(vec![
+            (self.at.clone(), quote(command)),
+            (first.start..end, String::new()),
+        ])
     }
 }
 
@@ -118,7 +146,8 @@ pub fn env(text: &str) -> Reading {
     let mut slots = Vec::new();
     let mut at = usize::from(text.starts_with('\u{feff}')) * 3;
     while at < text.len() {
-        let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
+        // Readers of these files also accept the line ending of old Macs.
+        let end = text[at..].find(['\n', '\r']).map_or(text.len(), |n| at + n);
         let mut next = end + 1;
         if let Some((name, start)) = assignment(&text[at..end]) {
             let start = at + start;
@@ -165,24 +194,27 @@ fn assignment(line: &str) -> Option<(&str, usize)> {
 /// The settings of Claude Code, Claude Desktop, Cursor, VS Code, and Gemini:
 /// every server list in the file and the variables at its top.
 pub fn json(text: &str) -> Result<Reading, Fail> {
+    // Windows editors put a mark in front. The parser refuses it, and a space is as long.
+    let spaces = text.replacen('\u{feff}', "   ", usize::from(text.starts_with('\u{feff}')));
+    let text = spaces.as_str();
     let parsed = jsonc_parser::parse_to_ast(text, &Default::default(), &Default::default())?;
     let mut reading = Reading::default();
     if let Some(Json::Object(root)) = &parsed.value {
         if let Some(env) = root.get_object("env") {
             json_texts(text, env, None, &mut reading.slots);
         }
-        json_servers(text, root, &mut reading);
+        json_servers(text, root, &mut reading)?;
     }
     Ok(reading)
 }
 
-fn json_servers(text: &str, object: &Object, reading: &mut Reading) {
+fn json_servers(text: &str, object: &Object, reading: &mut Reading) -> Result<(), Fail> {
     for property in &object.properties {
         let Json::Object(inner) = &property.value else {
             continue;
         };
         if !matches!(property.name.as_str(), "mcpServers" | "servers") {
-            json_servers(text, inner, reading);
+            json_servers(text, inner, reading)?;
             continue;
         }
         for server in &inner.properties {
@@ -191,16 +223,16 @@ fn json_servers(text: &str, object: &Object, reading: &mut Reading) {
             };
             let number = Some(reading.servers.len());
             let args = settings.get_array("args");
+            if args.is_none() && settings.get("args").is_some() {
+                let name = server.name.as_str();
+                return Err(format!("The \"args\" of {name} are not a list.").into());
+            }
             let command = settings.get_string("command").map(|command| Command {
                 text: command.value.to_string(),
                 at: command.range.start..command.range.end,
-                args: args.map(|a| {
-                    let inside = a.range.start + 1..a.range.end - 1;
-                    let first = a.elements.first().map(|v| json_range(v).start);
-                    (
-                        first.unwrap_or(inside.start)..inside.end,
-                        !a.elements.is_empty(),
-                    )
+                args: args.map(|a| Args {
+                    end: a.range.end - 1,
+                    all: a.elements.iter().map(json_arg).collect(),
                 }),
                 syntax: Syntax::Json,
             });
@@ -218,12 +250,14 @@ fn json_servers(text: &str, object: &Object, reading: &mut Reading) {
             });
         }
     }
+    Ok(())
 }
 
-fn json_range(value: &Json) -> Range<usize> {
+fn json_arg(value: &Json) -> (String, Range<usize>) {
     use jsonc_parser::common::Ranged;
+    let text = value.as_string_lit().map(|text| text.value.to_string());
     let range = value.range();
-    range.start..range.end
+    (text.unwrap_or_default(), range.start..range.end)
 }
 
 fn json_texts(text: &str, object: &Object, server: Option<usize>, slots: &mut Vec<Slot>) {
@@ -277,20 +311,27 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
             Some(Command {
                 text: command.as_str()?.to_owned(),
                 at: command.span()?,
-                args: args.and_then(|a| {
-                    let list = a.span()?;
-                    let first = a.get(0).and_then(Toml::span);
-                    let start = first.map_or(list.start + 1, |f| f.start);
-                    Some((start..list.end - 1, !a.is_empty()))
-                }),
+                args: match args {
+                    Some(args) => Some(Args {
+                        end: args.span()?.end - 1,
+                        all: args.iter().map(toml_arg).collect::<Option<_>>()?,
+                    }),
+                    None => None,
+                },
                 syntax: if inline {
                     Syntax::Inline
                 } else {
                     // In a dotted assignment, args must have the same parent
                     // as command. Preserve the actual spelling and quotes.
                     let start = settings.key("command")?.span()?.start;
-                    let prefix = text[..start].rsplit('\n').next()?;
-                    Syntax::Table(prefix.to_owned())
+                    let before = text[..start].rsplit('\n').next()?;
+                    let end = command.span()?.end;
+                    let line = text[end..].split('\n').next()?;
+                    let (line, ending) = match line.strip_suffix('\r') {
+                        Some(line) => (line, "\r\n"),
+                        None => (line, "\n"),
+                    };
+                    Syntax::Table(before.to_owned(), end + line.len(), ending)
                 },
             })
         });
@@ -311,6 +352,10 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
         });
     }
     Ok(reading)
+}
+
+fn toml_arg(value: &Toml) -> Option<(String, Range<usize>)> {
+    Some((value.as_str().unwrap_or_default().to_owned(), value.span()?))
 }
 
 fn toml_slot(text: &str, name: &str, value: &Toml, server: Option<usize>, slots: &mut Vec<Slot>) {
@@ -414,6 +459,67 @@ mod tests {
             wrapped,
             "[mcp_servers.a]\ncommand = \"hushkey\"\nargs = [\"run\", \"tool\"]\n"
         );
+    }
+
+    #[test]
+    fn unwrapping_gives_back_the_command_and_its_arguments() {
+        type Read = fn(&str) -> Result<Reading, Fail>;
+        let files: [(&str, &str, Read); 4] = [
+            (
+                r#"{"servers":{"a":{"command":"hushkey","args":["run", "npx",]}}}"#,
+                r#"{"servers":{"a":{"command":"npx","args":[]}}}"#,
+                json,
+            ),
+            (
+                "{\"servers\":{\"a\":{\"command\":\"hushkey\",\"args\":[\n  \"run\",\n  \"npx\",\n  \"-y\"\n]}}}",
+                "{\"servers\":{\"a\":{\"command\":\"npx\",\"args\":[\n  \"-y\"\n]}}}",
+                json,
+            ),
+            (
+                "[mcp_servers.a]\r\ncommand = 'hushkey' # why\r\nargs = ['run', 'npx']\r\n",
+                "[mcp_servers.a]\r\ncommand = \"npx\" # why\r\nargs = []\r\n",
+                toml,
+            ),
+            // An option of `run`, which no move writes.
+            (
+                r#"{"servers":{"a":{"command":"hushkey","args":["run", "--with", "A", "npx"]}}}"#,
+                "",
+                json,
+            ),
+        ];
+        for (text, old, read) in files {
+            let reading = read(text).unwrap();
+            let edits = reading.servers[0].command.as_ref().unwrap().unwrap();
+            let text = edits.map(|edits| apply(text, edits).unwrap());
+            assert_eq!(text.unwrap_or_default(), old);
+        }
+    }
+
+    #[test]
+    fn a_new_line_goes_below_the_comment_and_ends_like_the_others() {
+        let text = "[mcp_servers.a]\r\ncommand = \"tool\" # why\r\n";
+        let reading = toml(text).unwrap();
+        let command = reading.servers[0].command.as_ref().unwrap();
+        assert_eq!(
+            apply(text, command.wrap()).unwrap(),
+            "[mcp_servers.a]\r\ncommand = \"hushkey\" # why\r\nargs = [\"run\", \"tool\"]\r\n"
+        );
+    }
+
+    #[test]
+    fn reads_what_old_and_windows_editors_write() {
+        assert_eq!(
+            pairs(&env("A=1\rB=2\rC=3")),
+            [("A", "1"), ("B", "2"), ("C", "3")]
+        );
+        // Both common readers go on after a quote that is never closed.
+        assert_eq!(pairs(&env("A=\"open\nB=2\n")), [("B", "2")]);
+        let text = "\u{feff}{\"env\":{\"A\":\"1\"}}";
+        let reading = json(text).unwrap();
+        assert_eq!(pairs(&reading), [("A", "1")]);
+        assert_eq!(&text[reading.slots[0].at.clone()], "1");
+        let odd = r#"{"mcpServers":{"a":{"command":"npx","args":"oops"}}}"#;
+        assert!(json(odd).unwrap_err().to_string().contains("not a list"));
     }
 
     #[test]

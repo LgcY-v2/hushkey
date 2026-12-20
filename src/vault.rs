@@ -160,6 +160,15 @@ pub struct Change {
     pub details: String,
 }
 
+/// The names of a version 1 vault, by what became of them.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Imported {
+    pub moved: Vec<String>,
+    pub without_site: Vec<String>,
+    /// The name stands for another key here. That one stays.
+    pub conflicts: Vec<String>,
+}
+
 impl Change {
     /// Identifies this exact revision of the sealed record, including scan's random move ID.
     pub fn id(&self) -> String {
@@ -565,7 +574,7 @@ impl Vault {
         old: &Path,
         rule: impl Fn(&str, &str) -> Option<Rule>,
         person: &dyn Person,
-    ) -> Result<(Vec<String>, Vec<String>), Fail> {
+    ) -> Result<Imported, Fail> {
         #[derive(Deserialize)]
         struct V1 {
             schema: u32,
@@ -583,14 +592,13 @@ impl Vault {
         if old.schema != 1 {
             return Err(format!("{at} is not a version 1 vault.").into());
         }
-        let (mut moved, mut without_site) = (Vec::new(), Vec::new());
-        let mut conflicts = Vec::new();
+        let mut imported = Imported::default();
         for (name, entry) in old.secrets {
             let raw = unprotect(&B64.decode(&entry.blob_b64)?, V1_ENTROPY)?;
             let file = self.file()?;
             if let Some(entry) = file.keys.get(&name) {
                 if entry.own_lock.is_some() || *self.value(&file, &name)? != *raw {
-                    conflicts.push(name);
+                    imported.conflicts.push(name);
                 }
                 continue;
             }
@@ -603,14 +611,11 @@ impl Vault {
             let standing = known.standing;
             self.add(&name, secret, known, None, person)?;
             match standing {
-                Standing::NoSite => without_site.push(name),
-                _ => moved.push(name),
+                Standing::NoSite => imported.without_site.push(name),
+                _ => imported.moved.push(name),
             }
         }
-        if !conflicts.is_empty() {
-            return Err(format!("Import incomplete. These names are already in use: {}. Both copies were kept. The originals are in {at}.", conflicts.join(", ")).into());
-        }
-        Ok((moved, without_site))
+        Ok(imported)
     }
 }
 
@@ -1102,14 +1107,13 @@ mod tests {
         let mut vault = Vault::at(&home.0);
         vault.create(&person).unwrap();
         let known = |_: &str, value: &str| value.starts_with("sk-").then(rule);
-        let (moved, without_site) = vault.import(&old, known, &person).unwrap();
-        assert_eq!(
-            (&*moved, &*without_site),
-            (&["openai".into()][..], &["mystery".into()][..])
-        );
+        let imported = vault.import(&old, known, &person).unwrap();
+        assert_eq!(imported.moved, ["openai"]);
+        assert_eq!(imported.without_site, ["mystery"]);
         assert_eq!(*vault.open("openai", "", &person).unwrap(), KEY);
         assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
-        assert_eq!(vault.import(&old, known, &person).unwrap().0.len(), 0);
+        let again = vault.import(&old, known, &person).unwrap();
+        assert!(again.moved.is_empty() && again.conflicts.is_empty());
     }
 
     #[test]
@@ -1154,11 +1158,8 @@ mod tests {
         .unwrap();
         let person = NoHello(true);
         vault.add(NAME, KEY, rule(), None, &person).unwrap();
-        let error = vault
-            .import(&old, |_, _| Some(rule()), &person)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(NAME));
+        let imported = vault.import(&old, |_, _| Some(rule()), &person).unwrap();
+        assert_eq!(imported.conflicts, [NAME]);
         assert_eq!(*vault.open(NAME, "", &person).unwrap(), KEY);
     }
 }

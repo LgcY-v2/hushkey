@@ -23,7 +23,7 @@ use crate::harden::{self, AccessList};
 use crate::roads::Roads;
 use crate::session::{Opened, RunOrder, Session};
 use crate::start;
-use crate::vault::{Change, Fail, Rule, Standing, check_name, random_text};
+use crate::vault::{Change, Fail, Imported, Rule, Standing, check_name, random_text};
 
 /// What a helper is made of. The real one and the one `prove` builds in memory
 /// differ only here.
@@ -76,7 +76,7 @@ pub enum Order {
     },
     /// Read the stored values back without giving any keys to the caller.
     Verify {
-        keys: std::collections::BTreeMap<String, Option<String>>,
+        keys: std::collections::BTreeMap<String, String>,
     },
     /// Copies a version 1 vault.
     Import {
@@ -100,10 +100,7 @@ pub enum Reply {
     Secret(Zeroizing<String>),
     Secrets(Vec<(String, Zeroizing<String>)>),
     Change(Option<Change>),
-    Imported {
-        moved: Vec<String>,
-        without_site: Vec<String>,
-    },
+    Imported(Imported),
     Done,
     /// The person said no.
     No(String),
@@ -329,7 +326,9 @@ impl Office {
         let person = &*desk.person;
         let closed = || Fail::from("Nothing was changed, because the window was closed.");
         let _editing = match order {
-            Order::Add { .. } | Order::Forget { .. } => Some(crate::scan::exclusive(&self.pipe)?),
+            Order::Add { .. } | Order::Forget { .. } | Order::Import { .. } => {
+                Some(crate::scan::exclusive(&self.pipe)?)
+            }
             _ => None,
         };
         let mut vault = lock(&desk.vault);
@@ -417,14 +416,9 @@ impl Office {
             }
             Order::Verify { keys } => {
                 vault.unlock(person)?;
-                let stored = vault.file()?.keys;
                 for (name, digest) in keys {
-                    if !stored.contains_key(&name) {
-                        return Err(format!("{name} is missing from the vault.").into());
-                    }
-                    let Some(digest) = digest else { continue };
                     let value = vault.open(&name, "Check the move", person)?;
-                    if crate::scan::fingerprint(&value) != digest {
+                    if crate::scan::fingerprint(&*value) != digest {
                         return Err(format!("{name} changed during the move.").into());
                     }
                 }
@@ -437,11 +431,7 @@ impl Office {
             }
             Order::Import { old } => {
                 vault.create(person)?;
-                let (moved, without_site) = vault.import(&old, self.rule, person)?;
-                Reply::Imported {
-                    moved,
-                    without_site,
-                }
+                Reply::Imported(vault.import(&old, self.rule, person)?)
             }
             Order::UseHello => {
                 vault.use_hello(person)?;

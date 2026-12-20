@@ -10,7 +10,7 @@ use memchr::memmem;
 
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
-use crate::scan::{Format, Pc, account};
+use crate::scan::{Format, Pc, account, is_open_key};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{REFERENCE, names_in, replace_names};
 use crate::vault::Fail;
@@ -71,6 +71,9 @@ pub fn run(
     let mut plan = Plan::new(&Pc::this()?, name, &folder, args, std::env::vars())?;
     for line in &plan.unread {
         eprintln!("hushkey: {line}");
+    }
+    for variable in &plan.open {
+        eprintln!("hushkey: {variable} in this terminal is a real key, and {name} gets it.");
     }
     plan.names.extend(with.iter().cloned());
     plan.leave_sign_in(name, with);
@@ -182,6 +185,8 @@ struct Plan {
     signs_in: BTreeSet<String>,
     /// Files that Windows did not let us read. They may name a key.
     unread: Vec<String>,
+    /// Variables of this terminal that are real keys.
+    open: BTreeSet<String>,
 }
 
 impl Plan {
@@ -225,13 +230,20 @@ impl Plan {
         // the real key under that name. What Windows says now comes first.
         let account = account::read(&pc.variables)?;
         let account = account.into_iter().map(|(v, value)| (v.name, value));
-        for (name, value) in account.chain(env).filter(|(_, v)| v.contains(REFERENCE)) {
-            add(&value);
-            found.insert(name, BTreeSet::from([value]));
+        let mut open = BTreeSet::new();
+        for (name, value) in account.chain(env) {
+            if value.contains(REFERENCE) {
+                add(&value);
+                found.insert(name, BTreeSet::from([value]));
+            } else if is_open_key(&name, &value) {
+                open.insert(name);
+            }
         }
         found.retain(|_, values| values.len() == 1);
         let only = |(name, values): (_, BTreeSet<_>)| Some((name, values.into_iter().next()?));
         plan.variables = found.into_iter().filter_map(only).collect();
+        open.retain(|name| !plan.variables.contains_key(name));
+        plan.open = open;
         Ok(plan)
     }
 
@@ -462,7 +474,12 @@ mod tests {
             variables: key.clone(),
             ..project.pc()
         };
-        let old = [("TAVILY_API_KEY", "tvly-the-real-one"), ("PLAIN", "y")];
+        let unknown = format!("sk-{}-{}", "proj", random_text(40).unwrap());
+        let old = [
+            ("TAVILY_API_KEY", "tvly-the-real-one"),
+            ("OPENAI_API_KEY", &unknown),
+            ("PLAIN", "y"),
+        ];
         let env = old.map(|(n, v)| (n.to_owned(), v.to_owned())).into_iter();
         let plan = Plan::new(&pc, "test", &project.0, &[], env);
         remove(&key);
@@ -470,6 +487,8 @@ mod tests {
         assert_eq!(plan.variables["TAVILY_API_KEY"], reference);
         assert_eq!(plan.names, BTreeSet::from(["TAVILY_API_KEY".into()]));
         assert!(!plan.variables.contains_key("PLAIN"));
+        // Hushkey does not know this one, so it can only say so.
+        assert_eq!(plan.open, BTreeSet::from(["OPENAI_API_KEY".into()]));
     }
 
     #[test]

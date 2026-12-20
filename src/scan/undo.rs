@@ -1,226 +1,291 @@
-//! Record the inverse at the time we know exactly what we changed.
-//! The record contains references, never the values they replaced.
+//! Puts keys back where a move took them out. The record of a move holds names,
+//! places, and fingerprints, never a key.
 
 use super::*;
+use crate::swap::{names_in, replace_names};
 use slots::{Edit, apply};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Patch {
+pub struct Change {
+    pub(super) id: String,
+    /// Seconds since 1970.
+    pub at: u64,
+    pub files: Vec<ChangedFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChangedFile {
+    pub source: Source,
+    /// The moved keys and their fingerprints.
+    pub(super) keys: BTreeMap<String, String>,
+    /// Fingerprints of the whole text.
+    pub(super) before: String,
+    pub(super) after: String,
+    /// Takes the text of `after` back to the text of `before`, byte for byte.
+    inverse: Vec<Patch>,
+    /// Where the keys stood, for a file that someone changed since then.
+    fields: Vec<Field>,
+    /// MCP servers that this move put `hushkey run` in front of.
+    pub(super) wrapped: Vec<String>,
+    /// The folder beside the file that holds both versions during a write.
+    pub(super) stage: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Patch {
     at: Range<usize>,
     inserted: String,
-    /// Only wrapper edits need literal text. A reference gets its key from the vault.
+    /// What stood there. Nothing for a key, because the vault has it.
     literal: Option<String>,
 }
 
-impl Source {
-    fn path(&self) -> PathBuf {
-        match self {
-            Self::File { path, .. } => path.clone(),
-            Self::Account(v) => PathBuf::from(&v.key).join(&v.name),
-        }
-    }
-
-    fn reading(&self, text: &str) -> Result<Reading, Fail> {
-        match self {
-            Self::File { format, .. } => read(*format, text),
-            Self::Account(v) => Ok(v.reading(text)),
-        }
-    }
-
-    fn current(&self) -> Result<Zeroizing<String>, Fail> {
-        Ok(Zeroizing::new(match self {
-            Self::File { path, .. } => std::fs::read_to_string(path)?,
-            Self::Account(v) => v.current()?,
-        }))
-    }
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Field {
+    server: Option<String>,
+    name: String,
+    key: String,
 }
+
+type Keys = BTreeMap<String, Zeroizing<String>>;
 
 impl ChangedFile {
     pub(super) fn prepare(
         place: &Place,
         edits: Vec<Edit>,
         keys: BTreeMap<String, String>,
+        wrapped: Vec<String>,
     ) -> Result<(Self, Zeroizing<String>), Fail> {
-        let mut patches = vec![];
+        let mut inverse = Vec::new();
         let text = Zeroizing::new(slots::edit(
             &place.text,
             edits,
             |at, original, inserted| {
                 let literal = (!inserted.starts_with(REFERENCE)).then(|| original.to_owned());
-                patches.push(Patch {
+                inverse.push(Patch {
                     at,
                     inserted,
                     literal,
                 });
             },
         )?);
-        let source = place.source.clone();
-        let reading = source.reading(&text)?;
-        let context = context(&reading, &patches);
-        Ok((
-            Self {
-                source,
-                keys,
-                before: fingerprint(&place.text),
-                after: fingerprint(&text),
-                edits: patches,
-                context,
-                stage: vault::random_text(26)?,
-            },
-            text,
-        ))
+        let reading = place.source.reading(&text)?;
+        let field = |patch: &Patch| {
+            let inside = |s: &&Slot| s.at.start <= patch.at.start && patch.at.end <= s.at.end;
+            let slot = reading.slots.iter().find(inside)?;
+            Some(Field {
+                server: reading.server(slot).map(String::from),
+                name: slot.name.clone(),
+                key: patch.inserted.strip_prefix(REFERENCE)?.to_owned(),
+            })
+        };
+        let moved = inverse.iter().filter(|patch| patch.literal.is_none());
+        let fields = moved.map(field).collect::<Option<_>>();
+        let file = Self {
+            source: place.source.clone(),
+            keys,
+            before: fingerprint(&*place.text),
+            after: fingerprint(&*text),
+            fields: fields.ok_or("a key would stand where nobody reads it")?,
+            inverse,
+            wrapped,
+            stage: vault::random_text(26)?,
+        };
+        Ok((file, text))
     }
 
-    pub(super) fn needs_undo(&self) -> bool {
-        self.source
-            .current()
-            .is_ok_and(|text| fingerprint(&text) == self.after)
-            || replace::pending(&self.source, &self.stage)
-    }
-
-    fn restore(
+    /// The text of `now` with the keys back in it. Names the keys that cannot go back.
+    fn restored(
         &self,
-        keys: &BTreeMap<String, Zeroizing<String>>,
-        out: &mut Undone,
-        checkpoint: impl FnOnce(String, String) -> Result<(), Fail>,
-    ) -> Result<(), Fail> {
-        let path = self.source.path();
-        replace::resume(self)?;
-        let now = self.source.current()?;
-        let hash = fingerprint(&now);
-        if hash == self.before {
-            out.same += 1;
-            return Ok(());
-        }
-        let newer = hash != self.after;
-        if newer {
-            let reading = self.source.reading(&now)?;
-            if self.context.is_empty() || context(&reading, &self.edits) != self.context {
-                return Err("The original fields changed.".into());
-            }
-        }
-        let mut edits = vec![];
-        for patch in &self.edits {
-            if now.get(patch.at.clone()) != Some(patch.inserted.as_str()) {
-                return Err("Field changed.".into());
-            }
-            let original = match &patch.literal {
-                Some(text) => text.clone(),
-                None => {
-                    let name = patch
-                        .inserted
-                        .strip_prefix(REFERENCE)
-                        .ok_or("Invalid reference.")?;
-                    let key = keys
-                        .get(name)
-                        .filter(|v| self.keys.get(name) == Some(&fingerprint(v)));
-                    let Some(key) = key else {
-                        out.gone.insert(name.to_owned());
-                        return Err("A key was forgotten or changed.".into());
-                    };
-                    key.to_string()
-                }
+        now: &str,
+        keys: &Keys,
+        stay: &mut Vec<String>,
+    ) -> Result<Zeroizing<String>, Fail> {
+        let real = |name: &str| {
+            let same =
+                |key: &&Zeroizing<String>| self.keys.get(name) == Some(&fingerprint(&***key));
+            keys.get(name).filter(same).map(|key| key.to_string())
+        };
+        let all_there = self.keys.keys().all(|name| real(name).is_some());
+        let edits = if all_there && fingerprint(now) == self.after {
+            let old = |patch: &Patch| match &patch.literal {
+                Some(text) => Some(text.clone()),
+                None => real(patch.inserted.strip_prefix(REFERENCE)?),
             };
-            edits.push((patch.at.clone(), original));
-        }
-        let text = Zeroizing::new(apply(&now, edits)?);
-        self.source.reading(&text)?;
-        if !newer && fingerprint(&text) != self.before {
-            return Err("Original bytes did not match.".into());
-        }
-        // A retry after a lost acknowledgement must also recognize a restored
-        // file with unrelated edits. Seal its exact target before writing.
-        if newer {
-            checkpoint(hash, fingerprint(&text))?;
-        }
-        if !write(&self.source, &self.stage, &now, &text, || Ok(()))? {
-            return Err("Changed during undo.".into());
-        }
-        if newer {
-            out.newer.push(path);
+            let edits = self.inverse.iter().map(|p| Some((p.at.clone(), old(p)?)));
+            edits
+                .collect::<Option<_>>()
+                .ok_or("The record is damaged.")?
         } else {
-            out.same += 1;
+            self.edits_for(now, real, stay)?
+        };
+        let text = Zeroizing::new(apply(now, edits)?);
+        self.source.reading(&text)?;
+        Ok(text)
+    }
+
+    /// The edits for a file that looks different by now. A key goes back to the
+    /// same variable of the same server, wherever that stands.
+    fn edits_for(
+        &self,
+        now: &str,
+        real: impl Fn(&str) -> Option<String>,
+        stay: &mut Vec<String>,
+    ) -> Result<Vec<Edit>, Fail> {
+        let reading = self.source.reading(now)?;
+        let mut expected: BTreeMap<&Field, usize> = BTreeMap::new();
+        for field in &self.fields {
+            *expected.entry(field).or_default() += 1;
         }
-        Ok(())
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut done = BTreeSet::new();
+        for (field, count) in expected {
+            let name = &field.key;
+            let slots = reading.slots.iter().filter(|slot| {
+                slot.name == field.name && reading.server(slot) == field.server.as_deref()
+            });
+            let found: Vec<_> = slots.flat_map(|slot| references(slot, name)).collect();
+            // One of them is the person's own, and nothing says which.
+            if found.len() > count {
+                return Err(format!("{REFERENCE}{name} stands in it more than once").into());
+            }
+            match real(name) {
+                _ if found.is_empty() => continue,
+                Some(key) => edits.extend(found.into_iter().map(|at| (at, key.clone()))),
+                None => stay.push(format!(
+                    "{REFERENCE}{name}, because the key was deleted or replaced"
+                )),
+            }
+            done.insert(name.as_str());
+        }
+        for name in names_in(now) {
+            if self.keys.contains_key(name) && done.insert(name) {
+                stay.push(format!("{REFERENCE}{name}, because someone moved it"));
+            }
+        }
+        // A server that still reads from the vault needs `hushkey run`.
+        for (number, server) in reading.servers.iter().enumerate() {
+            let command = server.command.as_ref().filter(|c| c.is_wrapped());
+            let (true, Some(command)) = (self.wrapped.contains(&server.name), command) else {
+                continue;
+            };
+            let mut slots = reading.slots.iter().filter(|s| s.server == Some(number));
+            let reads_on = slots.any(|slot| {
+                let names = names_in(&slot.value);
+                let back = edits
+                    .iter()
+                    .filter(|(at, _)| slot.at.start <= at.start && at.end <= slot.at.end);
+                names.len() > back.count()
+            });
+            if !reads_on {
+                let changed = || format!("the start of {} was changed", server.name);
+                edits.extend(command.unwrap().ok_or_else(changed)?);
+            }
+        }
+        Ok(edits)
+    }
+
+    /// Whether the file may still hold what this move wrote. Not knowing is a yes.
+    pub(super) fn needs_undo(&self) -> bool {
+        let holds_it = match self.source.current() {
+            Ok(Some(text)) => fingerprint(&*text) != self.before,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        holds_it || replace::pending(&self.source, &self.stage)
     }
 }
 
-/// A different file can contain the same reference at the same offset. Require
-/// the original variable, server and whole field. Backups have no fields, so
-/// only the exact moved version is eligible for automatic undo.
-fn context(reading: &Reading, edits: &[Patch]) -> String {
-    let mut fields = Vec::new();
-    for patch in edits.iter().filter(|p| p.literal.is_none()) {
-        let Some(slot) = reading
-            .slots
-            .iter()
-            .find(|s| s.at.start <= patch.at.start && s.at.end >= patch.at.end)
-        else {
-            return String::new();
-        };
-        // An identical assignment inserted above the old one could have
-        // taken its exact offset. Only a unique field identifies the edit.
-        if reading
-            .slots
-            .iter()
-            .filter(|s| {
-                s.server == slot.server
-                    && s.name == slot.name
-                    && (!s.name.is_empty() || s.value == slot.value)
-            })
-            .count()
-            != 1
-        {
-            return String::new();
+/// Where `hushkey:name` stands in a file, inside this value.
+fn references(slot: &Slot, name: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    replace_names(&slot.value, |at| {
+        if slot.value[at.clone()] == *name {
+            let start = slot.at.start + at.start - REFERENCE.len();
+            found.push(start..slot.at.start + at.end);
         }
-        let server = slot.server.map(|i| &reading.servers[i].name);
-        fields.push((server, &slot.name, &slot.value, slot.at.start));
-    }
-    let servers: Vec<_> = reading
-        .servers
-        .iter()
-        .map(|s| (&s.name, s.command.as_ref().map(|c| &c.text)))
-        .collect();
-    fingerprint(&format!("{servers:?}{fields:?}"))
+        None
+    });
+    found
 }
 
 #[derive(Default)]
 pub struct Undone {
+    /// Files that are exactly as before.
     pub same: usize,
-    pub newer: Vec<PathBuf>,
-    pub missing: Vec<PathBuf>,
-    pub gone: BTreeSet<String>,
+    /// Files with the keys back in and everything else as it was found.
+    pub newer: Vec<String>,
+    /// References that this undo leaves in a file for good, and why.
+    pub stay: Vec<String>,
+    /// Files that wait for the next undo, and why.
+    pub waiting: Vec<(String, String)>,
 }
 
 pub fn undo(safe: &mut dyn Safe) -> Result<Option<Undone>, Fail> {
     let _guard = safe.pipe().map(exclusive).transpose()?;
-    let Some(change) = safe.last_change()? else {
+    let Some(mut change) = safe.last_change()? else {
         return Ok(None);
     };
     let keys = safe.give_back()?.into_iter().collect();
     let mut out = Undone::default();
-    let mut journal = change.clone();
-    let mut pending = Vec::new();
-    for (index, file) in change.files.iter().enumerate() {
-        let result = file.restore(&keys, &mut out, |after, before| {
-            let mut revised = journal.clone();
-            revised.files[index].before = before;
-            revised.files[index].after = after;
-            safe.finish(&journal, &revised)?;
-            journal = revised;
-            Ok(())
-        });
-        if result.is_err() {
-            out.missing.push(file.source.path());
-            pending.push(journal.files[index].clone());
+    let mut waiting = Vec::new();
+    for index in 0..change.files.len() {
+        if let Err(why) = put_back(index, &mut change, &keys, safe, &mut out) {
+            let file = change.files[index].clone();
+            out.waiting.push((file.source.to_string(), why.to_string()));
+            waiting.push(file);
         }
     }
-    if pending.len() != journal.files.len() {
+    if waiting.is_empty() || waiting.len() < change.files.len() {
         let remaining = Change {
-            files: pending,
-            ..journal.clone()
+            files: waiting,
+            ..change.clone()
         };
-        safe.finish(&journal, &remaining)?;
+        safe.finish(&change, &remaining)?;
     }
     Ok(Some(out))
+}
+
+fn put_back(
+    index: usize,
+    change: &mut Change,
+    keys: &Keys,
+    safe: &mut dyn Safe,
+    out: &mut Undone,
+) -> Result<(), Fail> {
+    let file = &change.files[index];
+    replace::resume(file)?;
+    let Some(now) = file.source.current()? else {
+        return Ok(());
+    };
+    let found = fingerprint(&*now);
+    if found == file.before {
+        out.same += 1;
+        return Ok(());
+    }
+    let mut stay = Vec::new();
+    let text = file.restored(&now, keys, &mut stay)?;
+    let (label, target) = (file.source.to_string(), fingerprint(&*text));
+    let is_same = target == file.before;
+    if target != found {
+        // If the terminal closes after the write, the next undo has to know this
+        // text as restored. So the vault hears of it first.
+        if !is_same {
+            let mut sealed = change.clone();
+            sealed.files[index].before = target;
+            sealed.files[index].after = found;
+            safe.finish(change, &sealed)?;
+            *change = sealed;
+        }
+        let file = &change.files[index];
+        if !write(&file.source, &file.stage, &now, &text, || Ok(()))? {
+            return Err("it changed just now".into());
+        }
+        match is_same {
+            true => out.same += 1,
+            false => out.newer.push(label.clone()),
+        }
+    }
+    let stay = stay.into_iter().map(|line| format!("{label}  {line}"));
+    out.stay.extend(stay);
+    Ok(())
 }

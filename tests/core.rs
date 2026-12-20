@@ -1538,7 +1538,7 @@ fn forgetting_a_key_during_a_move_is_refused() {
         assert!(
             result
                 .err()
-                .is_some_and(|e| e.to_string().contains("in progress"))
+                .is_some_and(|e| e.to_string().contains("Another hushkey command"))
         );
         true
     };

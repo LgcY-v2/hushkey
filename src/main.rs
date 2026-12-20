@@ -12,7 +12,7 @@ use hushkey::providers;
 use hushkey::roads::Roads;
 use hushkey::run::{NotAllowed, run};
 use hushkey::scan::{InVault, report};
-use hushkey::vault::{Entry, Fail, File, Rule, Standing};
+use hushkey::vault::{Entry, Fail, File, Imported, Rule, Standing};
 use hushkey::words::{careful, good, key, quiet, someone_is_there, strong};
 use hushkey::{hello, prove, start, window};
 
@@ -194,10 +194,11 @@ fn import_old_vault() -> Result<(), Fail> {
         return Ok(());
     }
     let reply = tell(Order::Import { old: old.clone() })?;
-    if let Reply::Imported {
+    if let Reply::Imported(Imported {
         moved,
         without_site,
-    } = reply
+        conflicts,
+    }) = reply
     {
         std::fs::write(done, "")?;
         let all = moved.len() + without_site.len();
@@ -208,6 +209,13 @@ fn import_old_vault() -> Result<(), Fail> {
         if !without_site.is_empty() {
             let names = without_site.join(", ");
             println!("  {} {names}", careful("They need a site before use:"));
+        }
+        if !conflicts.is_empty() {
+            let names = conflicts.join(", ");
+            println!(
+                "  {} {names}",
+                careful("Only in the old file, because the name was taken:")
+            );
         }
     }
     Ok(())

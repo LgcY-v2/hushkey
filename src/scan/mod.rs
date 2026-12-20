@@ -2,196 +2,29 @@
 
 pub(crate) mod account;
 mod judge;
+mod moving;
 mod replace;
 pub mod report;
+mod safe;
 pub mod slots;
 mod undo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::helper::{self, Order, Reply};
-use crate::run::NotAllowed;
+use crate::swap::REFERENCE;
 use crate::vault::{self, Fail, Rule};
-pub use judge::Kind;
+pub use judge::{Kind, is_open_key};
+pub use moving::{Moved, move_keys};
 use replace::write;
-use slots::Reading;
-use undo::Patch;
-pub use undo::{Undone, undo};
-
-/// What stands in a file instead of a key.
-pub const REFERENCE: &str = "hushkey:";
-
-/// The vault as `scan` and `undo` see it.
-pub trait Safe {
-    /// The same pipe identifies the vault to all clients. Tests own their stores.
-    fn pipe(&self) -> Option<&str> {
-        None
-    }
-    fn verify(&mut self, keys: BTreeMap<String, Option<String>>) -> Result<(), Fail>;
-    /// Stores a key and returns its name. A value that is already there keeps
-    /// its name; a new value under a taken name gets a suffix.
-    fn put(&mut self, key: NewKey) -> Result<String, Fail>;
-    /// Seals the list of files before any of them is written.
-    fn remember(&mut self, change: &Change) -> Result<(), Fail>;
-    fn last_change(&mut self) -> Result<Option<Change>, Fail>;
-    /// Asks the person, then returns the real keys of the last change.
-    fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail>;
-    fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail>;
-}
-
-/// The vault behind the helper that listens on this pipe.
-pub struct InVault(pub String);
-
-// One scan/undo across clients, including the time spent writing local files.
-// Closing the client (even by force) releases the last handle automatically.
-pub(crate) fn exclusive(pipe: &str) -> Result<OwnedHandle, Fail> {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = format!("Global\\Hushkey-move-{}", fingerprint(pipe))
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // SAFETY: name is terminated. The handle is used for its lifetime only.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if handle.is_null() {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: read immediately on the same thread, before any other Win32 call.
-    let busy = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    // SAFETY: CreateMutex returned one owned, non-null handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    if busy {
-        return Err(
-            "Another move, undo or key change is in progress. Try again when it finishes.".into(),
-        );
-    }
-    Ok(handle)
-}
-
-impl Safe for InVault {
-    fn pipe(&self) -> Option<&str> {
-        Some(&self.0)
-    }
-    fn verify(&mut self, keys: BTreeMap<String, Option<String>>) -> Result<(), Fail> {
-        match self.ask(Order::Verify { keys })? {
-            Reply::Done => Ok(()),
-            _ => Err(unknown()),
-        }
-    }
-
-    fn put(&mut self, key: NewKey) -> Result<String, Fail> {
-        let order = Order::Put {
-            name: key.name,
-            value: key.value,
-            rule: key.rule,
-            provider: key.provider,
-        };
-        match self.ask(order)? {
-            Reply::Name(name) => Ok(name),
-            _ => Err(unknown()),
-        }
-    }
-
-    fn remember(&mut self, change: &Change) -> Result<(), Fail> {
-        let change = change.record()?;
-        match self.ask(Order::Remember { change })? {
-            Reply::Done => Ok(()),
-            _ => Err(unknown()),
-        }
-    }
-
-    fn last_change(&mut self) -> Result<Option<Change>, Fail> {
-        match self.ask(Order::LastChange)? {
-            Reply::Change(None) => Ok(None),
-            Reply::Change(Some(change)) => {
-                let message = "This undo record predates exact edit tracking or is unreadable. The files and record were left alone.";
-                Ok(Some(
-                    serde_json::from_str(&change.details).map_err(|_| message)?,
-                ))
-            }
-            _ => Err(unknown()),
-        }
-    }
-
-    fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail> {
-        match self.ask(Order::GiveBack)? {
-            Reply::Secrets(keys) => Ok(keys),
-            _ => Err(unknown()),
-        }
-    }
-
-    fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail> {
-        let id = previous.record()?.id();
-        let remaining = (!remaining.files.is_empty())
-            .then(|| remaining.record())
-            .transpose()?;
-        match self.ask(Order::PutBack { id, remaining })? {
-            Reply::Done => Ok(()),
-            _ => Err(unknown()),
-        }
-    }
-}
-
-impl Change {
-    fn record(&self) -> Result<vault::Change, Fail> {
-        let paths = self.files.iter().map(|file| match &file.source {
-            Source::File { path, .. } => path.display().to_string(),
-            Source::Account(v) => format!("Windows variable {}", v.name),
-        });
-        let names: BTreeSet<_> = self.files.iter().flat_map(|f| f.keys.keys()).collect();
-        Ok(vault::Change {
-            names: names.into_iter().cloned().collect(),
-            files: paths.collect(),
-            details: serde_json::to_string(self)?,
-        })
-    }
-}
-
-impl InVault {
-    fn ask(&self, order: Order) -> Result<Reply, Fail> {
-        match helper::ask(&self.0, order)? {
-            Reply::No(text) => Err(NotAllowed { code: 77, text }.into()),
-            Reply::NoAnswer(text) => Err(NotAllowed { code: 75, text }.into()),
-            reply => Ok(reply),
-        }
-    }
-}
-
-fn unknown() -> Fail {
-    helper::UNKNOWN_ANSWER.into()
-}
-
-pub struct NewKey {
-    pub name: String,
-    pub value: Zeroizing<String>,
-    pub rule: Rule,
-    pub provider: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Change {
-    id: String,
-    /// Seconds since 1970.
-    pub at: u64,
-    pub files: Vec<ChangedFile>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ChangedFile {
-    pub source: Source,
-    keys: BTreeMap<String, String>,
-    before: String,
-    after: String,
-    edits: Vec<Patch>,
-    context: String,
-    stage: String,
-}
+pub(crate) use safe::exclusive;
+pub use safe::{InVault, NewKey, Safe};
+use slots::{Reading, Slot};
+pub use undo::{Change, ChangedFile, Undone, undo};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -203,6 +36,46 @@ pub enum Source {
     /// The variables Windows gives to every program of this user, by the
     /// registry key that holds them.
     Account(account::Variable),
+}
+
+impl Source {
+    fn reading(&self, text: &str) -> Result<Reading, Fail> {
+        match self {
+            Self::File { format, .. } => read(*format, text),
+            Self::Account(variable) => Ok(variable.reading(text)),
+        }
+    }
+
+    /// The text as it is now. None if the file or variable was deleted.
+    fn current(&self) -> Result<Option<Zeroizing<String>>, Fail> {
+        let text = match self {
+            Self::Account(variable) => variable.current()?,
+            Self::File { path, .. } => match std::fs::read_to_string(path) {
+                Ok(text) => Some(text),
+                // A drive that is not connected is only out of reach.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && path.ancestors().last().is_some_and(Path::exists) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            },
+        };
+        Ok(text.map(Zeroizing::new))
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { path, .. } => {
+                let path = path.display().to_string();
+                f.write_str(path.strip_prefix(r"\\?\").unwrap_or(&path))
+            }
+            Self::Account(variable) => write!(f, "Windows variable {}", variable.name),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -310,11 +183,10 @@ impl Pc {
         mut visit: impl FnMut(Option<&str>, PathBuf, Format, Reading, String),
     ) -> Vec<(PathBuf, String)> {
         let mut unread = vec![];
-        let mut files = BTreeMap::new();
+        let mut paths = Vec::new();
         for folder in folders {
-            for (path, format) in project_files(folder, program.is_none(), &mut unread) {
-                files.insert(path, (None, format));
-            }
+            let files = project_files(folder, program.is_none(), &mut unread);
+            paths.extend(files.into_iter().map(|(path, format)| (None, path, format)));
         }
         let program = program.map(|p| Path::new(p).file_stem().unwrap_or_default());
         for (agent, path, format) in self.agents() {
@@ -327,14 +199,21 @@ impl Pc {
                 continue;
             }
             match path.try_exists() {
-                Ok(true) => {
-                    files.insert(path, (Some(agent), format));
-                }
+                Ok(true) => paths.push((Some(agent), path, format)),
                 Ok(false) => {}
                 Err(error) => unread.push((path, error.to_string())),
             }
         }
-        for (path, (agent, format)) in files {
+        // One file can be reached by several names. The agent's entry comes last
+        // and stays, because it says what the file is for.
+        let mut files = BTreeMap::new();
+        for (agent, path, format) in paths {
+            match path.canonicalize() {
+                Ok(real) => drop(files.insert(real, (agent, path, format))),
+                Err(error) => unread.push((path, error.to_string())),
+            }
+        }
+        for (agent, path, format) in files.into_values() {
             match read_file(&path, format) {
                 Ok((reading, text)) => visit(agent, path, format, reading, text),
                 Err(error) => unread.push((path, error.to_string())),
@@ -369,7 +248,13 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
                         .to_string(),
                 ),
             };
-            scan.place(group, label, Source::File { path, format }, text, reading);
+            // A link keeps pointing where it points. The file behind it changes.
+            let path = match path.is_symlink() {
+                true => path.canonicalize().unwrap_or(path),
+                false => path,
+            };
+            let source = Source::File { path, format };
+            scan.place(group, label, source, text, reading, agent);
         },
     );
     match account::read(&pc.variables) {
@@ -377,13 +262,8 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
             for (variable, text) in values {
                 let label = format!("Windows variable {}", variable.name);
                 let reading = variable.reading(&text);
-                scan.place(
-                    Group::Windows,
-                    label,
-                    Source::Account(variable),
-                    text,
-                    reading,
-                );
+                let source = Source::Account(variable);
+                scan.place(Group::Windows, label, source, text, reading, Some(""));
             }
         }
         Err(error) => scan
@@ -486,14 +366,13 @@ fn project_files(
                 {
                     pending.push(entry.path());
                 }
-            } else if kind.is_file() {
+            } else if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
                 let format = match name.as_str() {
                     ".mcp.json" => Some(Format::Json),
                     ".env" => Some(Format::Env),
                     n if n.starts_with(".env.") => {
-                        let sample = ["example", "sample", "template", "dist"];
-                        (!sample.contains(&n.rsplit('.').next().unwrap_or_default()))
-                            .then_some(Format::Env)
+                        let no_key = ["example", "sample", "template", "dist", "swp"];
+                        (!n.split('.').any(|part| no_key.contains(&part))).then_some(Format::Env)
                     }
                     _ => SETTINGS
                         .iter()
@@ -520,7 +399,16 @@ fn read(format: Format, text: &str) -> Result<Reading, Fail> {
         Format::Env => Ok(slots::env(text)),
         Format::Json => slots::json(text),
         Format::Toml => slots::toml(text),
-        Format::Copy => Ok(Reading::default()),
+        // The places of keys in a backup are found by their text.
+        Format::Copy => Ok(Reading {
+            slots: vec![Slot {
+                server: None,
+                name: String::new(),
+                value: text.to_owned(),
+                at: 0..text.len(),
+            }],
+            servers: Vec::new(),
+        }),
     }
 }
 
@@ -532,17 +420,21 @@ impl Scan {
         source: Source,
         text: String,
         reading: Reading,
+        agent: Option<&str>,
     ) {
-        let agent = match (&source, group) {
-            (Source::File { .. }, Group::Folder) => None,
-            (Source::File { .. }, _) => label.split("  ").next(),
-            (Source::Account(_), _) => Some(""),
+        let app = match &source {
+            Source::File { path, .. } => judge::desktop_app(path, agent),
+            Source::Account(_) => None,
         };
         let mut found = Vec::new();
         for slot in &reading.slots {
             let beside = reading.slots.iter().filter(|s| s.server == slot.server);
             let (at, kind) = match judge::judge(slot, beside, agent) {
-                judge::Verdict::Key(at, kind) => (at, kind),
+                judge::Verdict::Key(at, kind) => {
+                    let server = slot.server.map(|n| &reading.servers[n]);
+                    let is_remote = server.is_some_and(|server| server.command.is_none());
+                    (at, app.filter(|_| is_remote).map_or(kind, Kind::SentBy))
+                }
                 judge::Verdict::Public => {
                     self.public += 1;
                     continue;
@@ -580,7 +472,8 @@ impl Scan {
         }
     }
 
-    /// Looks in a backup for the keys that were found in the real files.
+    /// Looks in a backup for the keys that were found in the real files. Part of
+    /// a longer word is something else.
     fn copy(&mut self, pc: &Pc, path: PathBuf) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -596,7 +489,12 @@ impl Scan {
         let mut found: Vec<Found> = known
             .iter()
             .flat_map(|(secret, first)| {
-                text.match_indices(secret).map(|(at, _)| Found {
+                let whole = |at: usize| {
+                    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+                    !text[..at].ends_with(part) && !text[at + secret.len()..].starts_with(part)
+                };
+                let found = text.match_indices(secret).filter(move |(at, _)| whole(*at));
+                found.map(|(at, _)| Found {
                     shown: first.name.clone(),
                     name: first.name.clone(),
                     secret: first.secret.clone(),
@@ -644,164 +542,9 @@ impl Scan {
     }
 }
 
-pub struct Moved {
-    pub files: usize,
-    /// MCP servers that now start through `hushkey run`.
-    pub servers: usize,
-    pub names: BTreeMap<String, Kind>,
-    /// Files that changed while `scan` waited. They still hold their keys.
-    pub skipped: Vec<String>,
-}
-
-/// Stores the chosen keys, seals the list of files, and then rewrites them.
-/// A crash at any point leaves either the key in its file or a list that
-/// `undo` can use.
-pub fn move_keys(
-    scan: &Scan,
-    safe: &mut dyn Safe,
-    chosen: impl Fn(&Kind) -> bool,
-    now: u64,
-) -> Result<Moved, Fail> {
-    let _guard = safe.pipe().map(exclusive).transpose()?;
-    let mut change = Change {
-        id: vault::random_text(26)?,
-        at: now,
-        files: Vec::new(),
-    };
-    let mut writes = Vec::new();
-    let mut names = BTreeMap::new();
-    let mut stored: Vec<(&str, Rule, String)> = vec![];
-    let mut skipped = Vec::new();
-    // A raw backup has no field names. A shared value there is ambiguous
-    // when the person accepted one use and declined another.
-    // Scan appends the backups after all the original fields.
-    let mut declined = BTreeSet::new();
-    for place in &scan.places {
-        let copy = matches!(
-            place.source,
-            Source::File {
-                format: Format::Copy,
-                ..
-            }
-        );
-        let mut edits = vec![];
-        let mut keys = BTreeMap::new();
-        let mut servers = BTreeSet::new();
-        for found in &place.found {
-            if !chosen(&found.kind) {
-                declined.insert(found.secret.as_str());
-                continue;
-            }
-            if copy && declined.contains(found.secret.as_str()) {
-                continue;
-            }
-            let rule = judge::rule(&found.name, &found.kind);
-            let name = if let Some((_, _, name)) = stored
-                .iter()
-                .find(|(value, r, _)| *value == found.secret.as_str() && *r == rule)
-            {
-                name.clone()
-            } else {
-                let name = safe.put(NewKey {
-                    name: found.name.clone(),
-                    value: found.secret.clone(),
-                    rule: rule.clone(),
-                    provider: found.kind.provider().map(|p| p.name.clone()),
-                })?;
-                stored.push((&found.secret, rule, name.clone()));
-                name
-            };
-            edits.push((found.at.clone(), format!("{REFERENCE}{name}")));
-            keys.insert(name.clone(), fingerprint(&found.secret));
-            names.insert(name, found.kind.clone());
-            servers.extend(found.server);
-        }
-        if edits.is_empty() {
-            continue;
-        }
-        let commands = servers.iter().filter_map(|n| {
-            let command = place.reading.servers[*n].command.as_ref();
-            command.filter(|command| !command.is_wrapped())
-        });
-        let mut wrapped = 0;
-        for command in commands {
-            edits.extend(command.wrap());
-            wrapped += 1;
-        }
-        match ChangedFile::prepare(place, edits, keys) {
-            Ok((file, text)) => {
-                change.files.push(file);
-                writes.push((place, text, wrapped));
-            }
-            Err(_) => skipped.push(format!("{} could not be rewritten safely", place.label)),
-        }
-    }
-    let (mut written, mut started) = (0, 0);
-    if !writes.is_empty() {
-        safe.remember(&change)?;
-        let mut kept = change.clone();
-        let mut pending = Vec::new();
-        for (file, (place, text, wrapped)) in kept.files.drain(..).zip(&writes) {
-            let result = write(&file.source, &file.stage, &place.text, text, || {
-                // Only moved keys belong to undo. Verify the other references
-                // in the same file too, without opening their values.
-                let mut expected = BTreeMap::new();
-                let mut check = |value: &str| {
-                    for name in crate::swap::names_in(value) {
-                        expected.insert(name.to_owned(), None);
-                    }
-                };
-                if matches!(
-                    file.source,
-                    Source::File {
-                        format: Format::Copy,
-                        ..
-                    }
-                ) {
-                    check(text);
-                } else {
-                    for slot in &place.reading.slots {
-                        check(&slot.value);
-                    }
-                }
-                expected.extend(file.keys.iter().map(|(k, v)| (k.clone(), Some(v.clone()))));
-                safe.verify(expected)
-            });
-            match result {
-                Ok(true) => {
-                    written += 1;
-                    started += wrapped;
-                    pending.push(file);
-                }
-                Ok(false) => {
-                    skipped.push(format!("{} changed. Kept the newer version", place.label))
-                }
-                Err(error) => {
-                    skipped.push(format!("{} ({error})", place.label));
-                    // A failed rollback is still undoable. Never drop that record.
-                    if file.needs_undo() {
-                        pending.push(file);
-                    }
-                }
-            }
-        }
-        kept.files = pending;
-        if kept.files.len() != change.files.len() {
-            safe.finish(&change, &kept)?;
-        }
-        names.retain(|name, _| kept.files.iter().any(|file| file.keys.contains_key(name)));
-    }
-    Ok(Moved {
-        files: written,
-        servers: started,
-        names,
-        skipped,
-    })
-}
-
-pub(crate) fn fingerprint(text: &str) -> String {
+pub(crate) fn fingerprint(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
-    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes.as_ref());
     hash.as_ref().iter().fold(String::new(), |mut hex, byte| {
         write!(hex, "{byte:02x}").expect("writing to a string");
         hex

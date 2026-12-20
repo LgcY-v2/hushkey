@@ -1,6 +1,7 @@
 //! Decides whether a value is a key and what can be done with it.
 
 use std::ops::Range;
+use std::path::Path;
 
 use super::REFERENCE;
 use super::slots::Slot;
@@ -20,6 +21,9 @@ pub enum Kind {
     NoSite,
     /// An agent signs in with it, so it stays.
     SignsIn(&'static str),
+    /// This app sends it to a server itself, and nothing can stand in front of
+    /// an app that is started from the desktop. So it stays.
+    SentBy(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,7 +130,34 @@ pub fn judge<'a>(
     Verdict::Nothing
 }
 
-/// The name a key gets in the vault.
+/// Whether a variable of this terminal is a key that a stand-in could replace.
+pub fn is_open_key(name: &str, value: &str) -> bool {
+    let slot = Slot {
+        server: None,
+        name: name.to_owned(),
+        value: value.to_owned(),
+        at: 0..value.len(),
+    };
+    // An agent's own sign-in is for the agent.
+    let verdict = judge(&slot, std::iter::empty(), Some(""));
+    matches!(verdict, Verdict::Key(_, Kind::StandIn { .. }))
+}
+
+/// The app, if it runs without Hushkey and reads this file.
+pub fn desktop_app(path: &Path, agent: Option<&str>) -> Option<&'static str> {
+    let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
+    let is = |name: &str| folder.eq_ignore_ascii_case(name);
+    ["Claude Desktop", "Cursor", "VS Code", "Windsurf"]
+        .into_iter()
+        .find(|app| match *app {
+            app if agent == Some(app) => true,
+            "Cursor" => is(".cursor"),
+            "VS Code" => is(".vscode"),
+            _ => false,
+        })
+}
+
+/// The name a key gets in the vault. It leaves room for a number behind it.
 pub fn name(slot: &Slot, kind: &Kind) -> String {
     let variable = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let usable = slot.name.chars().all(variable) && !slot.name.is_empty();
@@ -134,7 +165,7 @@ pub fn name(slot: &Slot, kind: &Kind) -> String {
         Some(provider) if !usable || slot.name.eq_ignore_ascii_case("authorization") => {
             provider.vars[0].clone()
         }
-        _ if usable => slot.name.clone(),
+        _ if usable => slot.name.chars().take(90).collect(),
         _ => "KEY".to_owned(),
     }
 }
@@ -143,7 +174,7 @@ pub fn rule(name: &str, kind: &Kind) -> Rule {
     let standing = match kind {
         Kind::StandIn { provider, hosts } => return provider.rule_for(name, hosts.clone()),
         Kind::HandedOver(_) => Standing::HandedOver,
-        Kind::NoSite | Kind::SignsIn(_) => Standing::NoSite,
+        Kind::NoSite | Kind::SignsIn(_) | Kind::SentBy(_) => Standing::NoSite,
     };
     Rule {
         env: name.to_owned(),

@@ -7,7 +7,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, INVALID_HANDLE_VALUE, LPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
 use windows_sys::Win32::System::Registry::{
@@ -45,16 +45,15 @@ impl Variable {
         }
     }
 
-    pub fn current(&self) -> Result<String, Fail> {
-        self.get(&open(&self.key, KEY_READ)?)
+    /// The value now. None if the variable was deleted.
+    pub fn current(&self) -> Result<Option<String>, Fail> {
+        let now = self.get(&open(&self.key, KEY_READ)?)?;
+        Ok(now.map(|(_, value)| value))
     }
 
-    fn get(&self, key: &Key) -> Result<String, Fail> {
-        variables(&self.key, key)?
-            .into_iter()
-            .find(|(var, _)| var == self)
-            .map(|(_, value)| value)
-            .ok_or_else(|| format!("{} was renamed, removed or changed type.", self.name).into())
+    fn get(&self, key: &Key) -> Result<Option<(Self, String)>, Fail> {
+        let mut all = variables(&self.key, key)?.into_iter();
+        Ok(all.find(|(variable, _)| variable.name == self.name))
     }
 
     /// The comparison and update share a registry transaction. A competing write
@@ -87,11 +86,11 @@ impl Variable {
             )
         })?;
         let key = Key(handle);
-        if self.get(&key)? != old {
+        let Some((now, _)) = self.get(&key)?.filter(|(_, value)| value == old) else {
             return Ok(false);
-        }
+        };
         let mut data = wide(new);
-        if !self.terminator {
+        if !now.terminator {
             data.pop();
         }
         // SAFETY: size is in bytes and the variable name is terminated.
@@ -100,7 +99,7 @@ impl Variable {
                 key.0,
                 wide(&self.name).as_ptr(),
                 0,
-                self.kind,
+                now.kind,
                 data.as_ptr().cast(),
                 (data.len() * 2) as u32,
             )
@@ -166,10 +165,11 @@ fn tell_explorer() {
 
 fn variables(key: &str, open: &Key) -> Result<Vec<(Variable, String)>, Fail> {
     let mut found = Vec::new();
-    for index in 0.. {
-        // The limits Windows sets: 16383 letters for a name, 32767 for a variable.
-        let mut name = [0u16; 16384];
-        let mut data = vec![0u16; 32768];
+    // Windows allows 16383 letters for a name. A value is rarely longer than this.
+    let mut name = [0u16; 16384];
+    let mut data = vec![0u16; 32768];
+    let mut index = 0;
+    loop {
         let (mut name_size, mut size) = (name.len() as u32, (data.len() * 2) as u32);
         let mut kind = 0;
         // SAFETY: every buffer is as large as the size given with it.
@@ -188,7 +188,12 @@ fn variables(key: &str, open: &Key) -> Result<Vec<(Variable, String)>, Fail> {
         if result == ERROR_NO_MORE_ITEMS {
             break;
         }
+        if result == ERROR_MORE_DATA {
+            data.resize(data.len() * 2, 0);
+            continue;
+        }
         check(result)?;
+        index += 1;
         if kind == REG_SZ || kind == REG_EXPAND_SZ {
             let name = String::from_utf16(&name[..name_size as usize])?;
             if !size.is_multiple_of(2) {

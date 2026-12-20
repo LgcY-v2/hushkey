@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use super::judge::Reason;
-use super::{Group, Kind, Moved, Pc, Safe, Scan, move_keys, scan, undo};
+use super::{Group, Kind, Moved, Pc, Safe, Scan, Undone, move_keys, scan, undo};
 use crate::vault::Fail;
 use crate::words::{careful, count, good, key, mask, quiet, someone_is_there, strong};
 
@@ -71,7 +71,7 @@ pub(super) fn scan_at(
     let chosen = |kind: &Kind| match kind {
         Kind::StandIn { .. } | Kind::NoSite => keys_too,
         Kind::HandedOver(_) => real_too,
-        Kind::SignsIn(_) => false,
+        Kind::SignsIn(_) | Kind::SentBy(_) => false,
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let before = found.keys().len();
@@ -215,17 +215,18 @@ fn describe(kind: &Kind) -> String {
             careful("used by the program itself").to_string()
         }
         Kind::SignsIn(agent) => quiet(format!("{agent} signs in with it, stays")).to_string(),
+        Kind::SentBy(app) => quiet(format!("{app} sends it itself, stays")).to_string(),
     }
 }
 
 pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
     println!();
-    for file in &moved.skipped {
-        println!(
-            "  {} {file}. Run {} again.",
-            careful("Not moved:"),
-            strong("hushkey scan")
-        );
+    for place in &moved.skipped {
+        println!("  {} {place}", careful("Not moved:"));
+    }
+    for place in &moved.unfinished {
+        println!("  {} {place}", careful("Stopped halfway:"));
+        println!("  Run {} to finish it.", strong("hushkey undo"));
     }
     println!(
         "  plain text keys  {} -> {}",
@@ -240,6 +241,15 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         );
     }
     println!("  undo             hushkey undo\n");
+
+    if !moved.variables.is_empty() {
+        println!(
+            "  {} {}",
+            careful("Restart programs that are open, they still have the old value of:"),
+            moved.variables.join(", ")
+        );
+        println!("  {}\n", quiet("Here, hushkey run takes care of it."));
+    }
 
     let named = |test: fn(&Kind) -> bool| -> Vec<&str> {
         moved
@@ -291,37 +301,32 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
         let files = count(undone.same, "file is", "files are");
         println!("  {} {files} exactly as before.", good("Put back."));
     }
-    for path in &undone.newer {
-        println!(
-            "  {} {}",
-            good("Keys put back, newer changes kept:"),
-            path.display()
-        );
+    for place in &undone.newer {
+        println!("  {} {place}", good("Keys put back, newer changes kept:"));
     }
-    for path in &undone.missing {
-        println!(
-            "  {} {}",
-            careful("In use, missing, or changed. Left alone:"),
-            path.display()
-        );
+    for place in &undone.stay {
+        println!("  {} {place}", careful("Stays:"));
     }
-    if !undone.missing.is_empty() {
-        println!("  Look at them, then run {} again.", strong("hushkey undo"));
+    for (place, why) in &undone.waiting {
+        println!("  {} {place}  {why}", careful("Not put back:"));
     }
-    for name in &undone.gone {
-        println!(
-            "  {} {} was forgotten or replaced, so hushkey:{name} stays in its place.",
-            careful("Not put back:"),
-            key(name)
-        );
+    if !undone.waiting.is_empty() {
+        println!("  Then run {} again.", strong("hushkey undo"));
+    }
+    let Undone {
+        same,
+        newer,
+        stay,
+        waiting,
+    } = &undone;
+    if *same == 0 && newer.is_empty() && stay.is_empty() && waiting.is_empty() {
+        println!("  Nothing of that move was left to put back.");
     }
     println!(
         "  {}\n",
         quiet("The keys also stay in the vault. hushkey forget NAME removes one.")
     );
-    Ok(i32::from(
-        !(undone.missing.is_empty() && undone.gone.is_empty()),
-    ))
+    Ok(i32::from(!(stay.is_empty() && waiting.is_empty())))
 }
 
 /// Who used which key, newest last.

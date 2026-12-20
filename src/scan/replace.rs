@@ -9,7 +9,8 @@ use std::ptr::null;
 use std::time::Duration;
 use std::{fs, io};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_GENERIC_WRITE, MoveFileW, ReplaceFileW,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_GENERIC_WRITE, GetFileInformationByHandle, MoveFileW,
+    ReplaceFileW,
 };
 
 use super::{ChangedFile, Fail, Source, fingerprint};
@@ -57,6 +58,7 @@ fn stage(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io
     Ok(())
 }
 
+/// Gives `path` the text `new` if it still holds `old`. False if it does not.
 fn file(
     path: &Path,
     id: &str,
@@ -72,15 +74,15 @@ fn file(
         }
         return Err(error.into());
     }
-    let next = dir.join("new");
-    let backup = dir.join("old");
-    let mut created = false;
-    let result = (|| {
-        stage(&next, |output| output.write_all(new.as_bytes()))?;
-        created = true;
+    let (next, backup) = (dir.join("new"), dir.join("old"));
+    let exchange = || {
         if fs::read(path)? != old.as_bytes() {
             return Ok(false);
         }
+        if names(path)? > 1 {
+            return Err("it has a second name in another folder (a hard link)".into());
+        }
+        stage(&next, |output| output.write_all(new.as_bytes()))?;
         before_swap();
         swap(path, &next, &backup)?;
         if let Err(error) = verify() {
@@ -98,23 +100,41 @@ fn file(
                 Ok(result?)
             }
         }
-    })();
-    // A failed Windows replacement can leave the destination missing. Never
-    // delete either remaining copy until the original has a name again.
-    if !path.try_exists()? && backup.try_exists()? {
-        put_if_absent(&backup, path)?;
+    };
+    let result = exchange();
+    let tidy = || {
+        // A failed Windows replacement can leave the destination missing. Never
+        // delete either remaining copy until the original has a name again.
+        if !path.try_exists()? && backup.try_exists()? {
+            put_if_absent(&backup, path)?;
+        }
+        if next.try_exists()? && path.try_exists()? {
+            discard(&next, new.as_bytes())?;
+        }
+        fs::remove_dir(&dir)
+    };
+    match (result, tidy()) {
+        (Ok(false), Err(error)) => Err(error.into()),
+        (result, _) => result,
     }
-    if created && path.try_exists()? && next.try_exists()? {
-        discard(&next, new.as_bytes())?;
+}
+
+/// How many names a file has. Writing to one would take it from the others.
+fn names(path: &Path) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let file = fs::File::open(path)?;
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `about` has the size Windows expects.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut about) } == 0 {
+        return Err(io::Error::last_os_error());
     }
-    fs::remove_dir(&dir).ok();
-    result
+    Ok(about.nNumberOfLinks)
 }
 
 fn discard(path: &Path, expected: &[u8]) -> io::Result<()> {
     if !discard_if_same(path, expected)? {
         return Err(io::Error::other(format!(
-            "Newer copy kept at {}",
+            "a newer version of it is {}",
             path.display()
         )));
     }
@@ -165,7 +185,7 @@ fn restore(path: &Path, backup: &Path, expected: &[u8]) -> io::Result<()> {
     }
     if fs::read(path)? != expected {
         return Err(io::Error::other(format!(
-            "Two saves. Earlier copy kept at {}",
+            "someone saved it twice, and the other version is {}",
             backup.display()
         )));
     }
@@ -181,23 +201,30 @@ fn restore(path: &Path, backup: &Path, expected: &[u8]) -> io::Result<()> {
     discard(&displaced, expected)
 }
 
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
+/// The standard library handles long paths itself. A plain Windows call takes
+/// them only in this form.
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    let path = std::path::absolute(path)?;
+    let path = path.as_os_str().encode_wide();
+    let is_network = path.clone().take(2).eq([u16::from(b'\\'); 2]);
+    let start = if is_network { "" } else { r"\\?\" };
+    Ok(start.encode_utf16().chain(path).chain([0]).collect())
 }
 
 fn put_if_absent(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (wide(from)?, wide(to)?);
     // SAFETY: both paths are terminated. MoveFile refuses an occupied destination.
-    if unsafe { MoveFileW(wide(from).as_ptr(), wide(to).as_ptr()) } == 0 {
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
 fn swap(path: &Path, next: &Path, backup: &Path) -> io::Result<()> {
-    let (path_w, next_w, backup_w) = (wide(path), wide(next), wide(backup));
+    let (path_w, next_w, backup_w) = (wide(path)?, wide(next)?, wide(backup)?);
     for attempt in 0..=20 {
         if backup.try_exists()? {
-            return Err(io::Error::other("A displaced file is still pending."));
+            return Err(io::Error::other("an earlier write is not finished"));
         }
         // SAFETY: paths are terminated and live for the call. The backup is
         // inside a directory created exclusively for this write.
@@ -223,8 +250,8 @@ fn swap(path: &Path, next: &Path, backup: &Path) -> io::Result<()> {
     unreachable!()
 }
 
-/// A crash can happen on either side of ReplaceFile. Prefer the actual
-/// displaced bytes when the destination vanished or an editor won the race.
+/// Finishes a write that was interrupted. Afterwards the file has its name again
+/// and holds the text of `before`, of `after`, or what someone saved since.
 pub(super) fn resume(file: &ChangedFile) -> Result<(), Fail> {
     let Source::File { path, .. } = &file.source else {
         return Ok(());
@@ -233,44 +260,42 @@ pub(super) fn resume(file: &ChangedFile) -> Result<(), Fail> {
     if !dir.try_exists()? {
         return Ok(());
     }
-    let old = dir.join("old");
+    let [old, replaced, new] = ["old", "replaced", "new"].map(|name| dir.join(name));
+    if !path.try_exists()? {
+        // What the write displaced is the latest save.
+        for copy in [&old, &replaced, &new] {
+            if copy.try_exists()? {
+                put_if_absent(copy, path)?;
+                break;
+            }
+        }
+    }
+    let is_ours = |text: &[u8]| [&file.before, &file.after].contains(&&fingerprint(text));
     if old.try_exists()? {
-        if !path.try_exists()? {
-            put_if_absent(&old, path)?;
+        let (now, displaced) = (fs::read(path)?, fs::read(&old)?);
+        if !is_ours(&now) && !is_ours(&displaced) {
+            let text = format!(
+                "someone saved it twice, and the other version is {}",
+                old.display()
+            );
+            return Err(text.into());
+        }
+        if is_ours(&now) && fingerprint(&displaced) != file.after {
+            restore(path, &old, &now)?;
         } else {
-            let now = fs::read_to_string(path)?;
-            let previous = fs::read(&old)?;
-            let hash = fingerprint(&now);
-            let original = std::str::from_utf8(&previous).ok().map(fingerprint);
-            if hash == file.after {
-                restore(path, &old, now.as_bytes())?;
-            } else if hash == file.before {
-                if original.as_ref() == Some(&file.after) {
-                    discard(&old, &previous)?;
-                } else {
-                    // Interrupted undo displaced a later save.
-                    restore(path, &old, now.as_bytes())?;
-                }
-            } else {
-                return Err("Both copies changed.".into());
+            discard(&old, &displaced)?;
+        }
+    }
+    for copy in [&replaced, &new] {
+        if copy.try_exists()? {
+            let text = fs::read(copy)?;
+            if is_ours(&text) {
+                discard(copy, &text)?;
             }
         }
     }
-    for name in ["new", "replaced"] {
-        let staged = dir.join(name);
-        if staged.try_exists()? {
-            let bytes = fs::read_to_string(&staged)?;
-            let hash = fingerprint(&bytes);
-            if hash == file.after || hash == file.before {
-                if path.try_exists()? {
-                    discard(&staged, bytes.as_bytes())?;
-                } else {
-                    put_if_absent(&staged, path)?;
-                }
-            }
-        }
-    }
-    fs::remove_dir(&dir)?;
+    // Something that is not ours may lie in there. It stays.
+    fs::remove_dir(&dir).ok();
     Ok(())
 }
 
