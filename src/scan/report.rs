@@ -79,7 +79,11 @@ pub(super) fn scan_at(
     let after = scan(pc, folder);
     for (path, why) in &after.unread {
         if !found.unread.iter().any(|(p, _)| p == path) {
-            println!("  {} {}: {why}", careful("Not read:"), path.display());
+            println!(
+                "  {} {}: {why}",
+                careful("Could not be read:"),
+                path.display()
+            );
         }
     }
     print_moved(&moved, before, after.keys().len());
@@ -115,7 +119,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
     if keys == 0 && !found.unread.is_empty() {
         println!(
             "  {}  {time}",
-            careful("Scan incomplete. No keys found in the places read.")
+            careful("No keys found, but not every place could be read.")
         );
     } else if keys == 0 {
         println!("  {}  {time}", good("No keys in plain text."));
@@ -148,7 +152,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
     let groups = [
         (Group::Folder, "This folder"),
         (Group::Agents, "Agent settings"),
-        (Group::Windows, "Windows"),
+        (Group::Windows, "Your Windows variables"),
     ];
     let mut seen = std::collections::BTreeSet::new();
     for (group, title) in groups {
@@ -157,7 +161,10 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
             println!("\n  {}", quiet(title));
         }
         for place in places {
-            println!("  {}", place.label);
+            // A variable is a place and a name in one.
+            if group != Group::Windows {
+                println!("  {}", place.label);
+            }
             for f in &place.found {
                 let masked = mask(&f.secret);
                 let again = if seen.insert(f.secret.as_str()) {
@@ -180,7 +187,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
     let left = [
         (found.public, "public value", "public values"),
         (found.placeholders, "placeholder", "placeholders"),
-        (found.moved, "vault reference", "vault references"),
+        (found.moved, "key already moved", "keys already moved"),
     ];
     let left: Vec<String> = left
         .iter()
@@ -191,7 +198,11 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
         println!("  {}\n", quiet(format!("Left alone: {}.", left.join(", "))));
     }
     for (path, why) in &found.unread {
-        println!("  {} {}: {why}", careful("Not read:"), path.display());
+        println!(
+            "  {} {}: {why}",
+            careful("Could not be read:"),
+            path.display()
+        );
     }
 }
 
@@ -284,19 +295,16 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
     for path in &undone.missing {
         println!(
             "  {} {}",
-            careful("Busy, missing or changed. Left alone:"),
+            careful("In use, missing, or changed. Left alone:"),
             path.display()
         );
     }
     if !undone.missing.is_empty() {
-        println!(
-            "  Check these locations, then retry {}.",
-            strong("hushkey undo")
-        );
+        println!("  Look at them, then run {} again.", strong("hushkey undo"));
     }
     for name in &undone.gone {
         println!(
-            "  {} {} was removed or replaced. Its reference stays in place.",
+            "  {} {} was forgotten or replaced, so hushkey:{name} stays in its place.",
             careful("Not put back:"),
             key(name)
         );

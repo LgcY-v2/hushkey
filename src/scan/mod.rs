@@ -560,7 +560,7 @@ impl Scan {
             let name = judge::name(slot, &kind);
             let server = slot.server.map(|n| reading.servers[n].name.as_str());
             found.push(Found {
-                shown: server.map_or(name.clone(), |server| format!("{server} \u{203a} {name}")),
+                shown: server.map_or(name.clone(), |server| format!("{server} > {name}")),
                 name,
                 secret: Zeroizing::new(slot.value[at.clone()].to_owned()),
                 kind,
