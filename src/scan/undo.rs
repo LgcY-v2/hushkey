@@ -202,6 +202,8 @@ impl ChangedFile {
         let in_field = |other: &&Reference| other.is_in_field_of(this);
         let in_line = |other: &&Reference| other.is_in_line_of(this);
         let earlier: Vec<_> = self.earlier.iter().filter(in_field).collect();
+        let written = self.ours.iter().filter(in_line).count();
+        let lines = all.iter().copied().filter(in_line).count();
         if earlier.is_empty() {
             // One that is gone from its own field can have been renamed to this one.
             let is_gone = |one: &Reference| {
@@ -210,7 +212,7 @@ impl ChangedFile {
                 let now = all.iter().copied().filter(in_its_field);
                 one.key == this.key && !all.contains(&one) && now.count() < then.count()
             };
-            let is_as_written = self.ours.contains(this);
+            let is_as_written = self.ours.contains(this) && lines <= written;
             return match !is_as_written && self.earlier.iter().any(is_gone) {
                 true => Whose::Unclear,
                 false => Whose::Ours,
@@ -222,16 +224,14 @@ impl ChangedFile {
         }
         let is_one_missing = !earlier.iter().all(|earlier| all.contains(earlier));
         let before = self.earlier.iter().filter(in_line).count();
-        let written = self.ours.iter().filter(in_line).count();
-        let now = all.iter().copied().filter(in_line).count();
         match (before, written) {
             // More of this line than the move wrote. An earlier one that is missing in
             // its own line can be among them.
-            (0, _) if now > written && is_one_missing => Whose::Unclear,
+            (0, _) if lines > written && is_one_missing => Whose::Unclear,
             (0, _) => Whose::Ours,
-            (_, 0) if now <= before => Whose::Earlier,
+            (_, 0) if lines <= before => Whose::Earlier,
             // Lines that are the same. With one more or less, nothing says which is which.
-            _ if now != before + written => Whose::Unclear,
+            _ if lines != before + written => Whose::Unclear,
             _ if self.earlier.contains(this) => Whose::Earlier,
             _ => Whose::Ours,
         }

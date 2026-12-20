@@ -2,6 +2,7 @@
 //! a key stands in this repository.
 
 use super::*;
+use crate::vault::Standing;
 
 struct Fake {
     root: PathBuf,
@@ -72,11 +73,11 @@ impl Safe for Memory {
     fn put(&mut self, key: NewKey) -> Result<Stored, Fail> {
         // Here the value is its own generation.
         let generation = fingerprint(&*key.value);
-        if let Some((name, ..)) = self
-            .keys
-            .iter()
-            .find(|(_, value, rule)| *value == key.value && *rule == key.rule)
-        {
+        // Like the vault: for a password, a yes would confirm a guess.
+        let is_known = |(_, value, rule): &&(String, Zeroizing<String>, Rule)| {
+            rule.standing == Standing::StandIn && *value == key.value && *rule == key.rule
+        };
+        if let Some((name, ..)) = self.keys.iter().find(is_known) {
             let name = name.clone();
             return Ok(Stored { name, generation });
         }
@@ -1280,12 +1281,13 @@ fn a_password_with_marks_goes_back_so_that_the_file_still_reads() {
             let text = std::fs::read_to_string(path).unwrap() + line;
             std::fs::write(path, text).unwrap();
         }
-        safe.keys[0].1 = Zeroizing::new(new.to_owned());
+        assert_eq!(safe.keys.len(), 2);
+        safe.keys[1].1 = Zeroizing::new(new.to_owned());
         let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         let [a, b, c] = read();
         assert_eq!((a, b), (json(new) + line, toml(new) + line));
         // Without quotes this line would end at the `#`.
-        assert_eq!(c, env("hushkey:DB_PASSWORD") + line);
+        assert_eq!(c, env("hushkey:DB_PASSWORD-2") + line);
         assert_eq!((undone.newer.len(), undone.stay.len()), (2, 1));
         assert!(undone.stay[0].contains("cannot write this key"));
     }
@@ -2047,6 +2049,11 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
         (
             "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
             format!("RENAMED={reference} # kept\nDB_PASSWORD={reference} # b\n"),
+        ),
+        // The earlier one has the name of the new one now.
+        (
+            "OLD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
+            format!("DB_PASSWORD={reference}\n").repeat(2),
         ),
     ];
     for (old, left) in cases {
