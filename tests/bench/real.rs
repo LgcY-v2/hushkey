@@ -18,13 +18,17 @@ use hushkey::window::{Answer, Question};
 use hushkey::{hello, start, who};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::core::PCWSTR;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
-use windows_sys::Win32::System::Console::GetConsoleCP;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
 };
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HWND, LPARAM, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS,
+};
+use windows_sys::Win32::System::Console::GetConsoleCP;
 use windows_sys::Win32::System::Threading as threads;
+use windows_sys::Win32::System::WindowsProgramming::{
+    SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
 
 use super::{Bench, me, openai, quiet, until};
@@ -308,39 +312,48 @@ pub fn rights_over(id: u32, its_threads: &[u32]) -> Vec<&'static str> {
     whole.chain(part).map(|(name, _)| name).collect()
 }
 
-/// Every process of this exe, with its threads.
+/// Every process of this exe, with its threads. One call to Windows lists them
+/// all, so that a watcher comes back to each one within milliseconds.
 pub fn processes() -> HashMap<u32, Vec<u32>> {
     let own = me();
     let own: Vec<u16> = own.file_name().unwrap().encode_wide().collect();
-    let mut process = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut thread = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    let mut found: HashMap<u32, Vec<u32>> = HashMap::new();
-    // SAFETY: both entries have their size set, and the snapshot is closed once.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD, 0);
-        let mut more = Process32FirstW(snapshot, &mut process);
-        while more != 0 {
-            if process.szExeFile.starts_with(&own) {
-                found.insert(process.th32ProcessID, Vec::new());
-            }
-            more = Process32NextW(snapshot, &mut process);
+    let mut list = vec![0u64; 1 << 18];
+    let mut needed = 0;
+    loop {
+        let size = size_of_val(&list[..]) as u32;
+        let to = list.as_mut_ptr().cast();
+        // SAFETY: Windows writes at most `size` bytes into `list`.
+        match unsafe { NtQuerySystemInformation(SystemProcessInformation, to, size, &mut needed) } {
+            STATUS_SUCCESS => break,
+            STATUS_INFO_LENGTH_MISMATCH => list.resize(needed as usize / 8 + (1 << 14), 0),
+            status => panic!("no list of processes: {status:#x}"),
         }
-        let mut more = Thread32First(snapshot, &mut thread);
-        while more != 0 {
-            if let Some(threads) = found.get_mut(&thread.th32OwnerProcessID) {
-                threads.push(thread.th32ThreadID);
-            }
-            more = Thread32Next(snapshot, &mut thread);
-        }
-        CloseHandle(snapshot);
     }
-    found
+    let mut found = HashMap::new();
+    let mut at = list.as_ptr().cast::<u8>();
+    // SAFETY: each entry is followed by its threads, says where the next one
+    // begins, and its name points into `list`.
+    unsafe {
+        loop {
+            let process = &*at.cast::<SYSTEM_PROCESS_INFORMATION>();
+            let name = process.ImageName;
+            if !name.Buffer.is_null()
+                && std::slice::from_raw_parts(name.Buffer, name.Length as usize / 2) == own
+            {
+                let threads = at.add(size_of::<SYSTEM_PROCESS_INFORMATION>());
+                let threads = std::slice::from_raw_parts(
+                    threads.cast::<SYSTEM_THREAD_INFORMATION>(),
+                    process.NumberOfThreads as usize,
+                );
+                let threads = threads.iter().map(|t| t.ClientId.UniqueThread as u32);
+                found.insert(process.UniqueProcessId as u32, threads.collect());
+            }
+            if process.NextEntryOffset == 0 {
+                return found;
+            }
+            at = at.add(process.NextEntryOffset as usize);
+        }
+    }
 }
 
 /// Counts the windows of a process, shown or not.

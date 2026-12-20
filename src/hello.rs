@@ -241,10 +241,22 @@ impl Handle {
             NCRYPT_KEY_USAGE_PROPERTY,
             &NCRYPT_ALLOW_DECRYPT_FLAG.to_ne_bytes(),
         )?;
+        // Windows asks while it makes the key, too.
+        key.reason("Set up Windows Hello for Hushkey")?;
         status("finish creating the key", unsafe {
             NCryptFinalizeKey(key.0, 0)
         })?;
         Ok(key)
+    }
+
+    /// The sentence that Windows shows above the PIN.
+    fn reason(&self, why: &str) -> Result<()> {
+        if why.trim().is_empty() || why.chars().any(char::is_control) || why.len() > 1024 {
+            return Err("Give Windows Hello a short, single-line reason and try again.".into());
+        }
+        let text = why.encode_utf16().chain([0]);
+        let text: Vec<u8> = text.flat_map(u16::to_ne_bytes).collect();
+        self.set(NCRYPT_USE_CONTEXT_PROPERTY, &text)
     }
 
     fn delete(mut self, provider: &Handle, name: &[u16]) -> Result<()> {
@@ -322,15 +334,7 @@ impl Handle {
 
     fn ask(&self, data: &[u8; BYTES], why: &str, parent: isize) -> Result<Secret> {
         self.parent(parent)?;
-        if why.trim().is_empty() || why.chars().any(char::is_control) || why.len() > 1024 {
-            return Err("Give Windows Hello a short, single-line reason and try again.".into());
-        }
-        let message: Vec<u8> = why
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_ne_bytes)
-            .collect();
-        self.set(NCRYPT_USE_CONTEXT_PROPERTY, &message)?;
+        self.reason(why)?;
         self.set(
             NCRYPT_PIN_CACHE_IS_GESTURE_REQUIRED_PROPERTY,
             &NCRYPT_PIN_CACHE_REQUIRE_GESTURE_FLAG.to_ne_bytes(),

@@ -4,7 +4,8 @@
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use base64::Engine;
+use base64::engine::general_purpose::{GeneralPurpose, STANDARD as B64, URL_SAFE};
 use bytes::Bytes;
 use hyper::Method;
 use hyper::body::{Body, Frame, SizeHint};
@@ -239,7 +240,50 @@ impl Found {
         let bytes = |text: &str| text.as_bytes().to_vec();
         pairs.push((Zeroizing::new(bytes(real)), bytes(stand_in)));
         pairs.extend(encoded.map(|(new, old)| (Zeroizing::new(bytes(&new)), bytes(&old))));
+        pairs.extend(disguises(real.as_bytes(), stand_in.as_bytes()));
     }
+}
+
+/// The key as common encodings write it, each with the stand-in written the same way.
+fn disguises(real: &[u8], stand_in: &[u8]) -> Pairs {
+    type Encode = fn(&[u8]) -> String;
+    let escaped: [Encode; 4] = [
+        |key| key.iter().map(|b| format!("{b:02x}")).collect(),
+        |key| key.iter().map(|b| format!("{b:02X}")).collect(),
+        |key| {
+            let one = |b: &u8| match b {
+                b'-' | b'.' | b'_' | b'~' => char::from(*b).to_string(),
+                _ if b.is_ascii_alphanumeric() => char::from(*b).to_string(),
+                _ => format!("%{b:02X}"),
+            };
+            key.iter().map(one).collect()
+        },
+        |key| String::from_utf8_lossy(key).replace('/', r"\/"),
+    ];
+    // What base64 makes of a key depends on how many bytes stand before it.
+    let base64: [Encode; 6] = [
+        |key| inside_base64(&B64, 0, key),
+        |key| inside_base64(&B64, 1, key),
+        |key| inside_base64(&B64, 2, key),
+        |key| inside_base64(&URL_SAFE, 0, key),
+        |key| inside_base64(&URL_SAFE, 1, key),
+        |key| inside_base64(&URL_SAFE, 2, key),
+    ];
+    let mut pairs = Pairs::new();
+    for encode in escaped.into_iter().chain(base64) {
+        let new = Zeroizing::new(encode(real).into_bytes());
+        if *new != real && pairs.iter().all(|(known, _)| *known != new) {
+            pairs.push((new, encode(stand_in).into_bytes()));
+        }
+    }
+    pairs
+}
+
+/// The letters that stand for `key` alone when `before` other bytes precede it.
+fn inside_base64(engine: &GeneralPurpose, before: usize, key: &[u8]) -> String {
+    let whole = Zeroizing::new([&[0; 2][..before], key].concat());
+    let text = Zeroizing::new(engine.encode(&*whole));
+    text[(before * 8).div_ceil(6)..whole.len() * 8 / 6].to_owned()
 }
 
 pub fn hide_in_headers(pairs: &Pairs, headers: &mut HeaderMap) {
@@ -259,7 +303,7 @@ pub fn hide_in_headers(pairs: &Pairs, headers: &mut HeaderMap) {
 }
 
 fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Replaces one text in a stream. It holds bytes back only while the end of
@@ -555,7 +599,8 @@ mod tests {
                 let (got, pairs) = swap(&g, name, &sent);
                 assert_eq!(got, want, "{name}: {sent}");
                 assert_eq!(pairs[0].1, stand_in.as_bytes());
-                assert_eq!(pairs.len(), 1 + usize::from(sent.starts_with("Basic")));
+                let login = sent.strip_prefix("Basic ").map(str::as_bytes);
+                assert!(key != stand_in || login.is_none() || pairs[1].1 == login.unwrap());
             }
         }
         let longer = swap(&g, "x-api-key", "hushkey:OPENAI_API_KEY_2");
@@ -621,6 +666,43 @@ mod tests {
             out.extend(hider.push(&[], true));
             assert_eq!(String::from_utf8(out).unwrap(), want, "chunk size {size}");
         }
+    }
+
+    #[test]
+    fn hides_the_key_in_common_encodings() {
+        let real = "ab/cd+REALREALREALREALREALREAL==";
+        let stand_in = make_stand_in("", real.len());
+        let pairs = disguises(real.as_bytes(), stand_in.as_bytes());
+        let hide = |text: String| {
+            let mut data = text.into_bytes();
+            for (real, stand_in) in &pairs {
+                let mut hider = Hider::new(real.clone(), stand_in.clone());
+                data = hider.push(&data, true);
+            }
+            String::from_utf8(data).unwrap()
+        };
+        for before in ["", "x", "xy", "xyz", "user:"] {
+            let login = |key: &str| format!("{before}{key}:and more");
+            for engine in [B64, URL_SAFE] {
+                let shown = engine.decode(hide(engine.encode(login(real)))).unwrap();
+                let shown = String::from_utf8_lossy(&shown);
+                // The letters at both ends are shared with the text around the key.
+                let inside = &stand_in[1..stand_in.len() - 1];
+                assert!(shown.contains(inside), "{before}: {shown}");
+            }
+        }
+        let hex = |key: &str| key.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hide(hex(real)), hex(&stand_in));
+        assert_eq!(
+            hide(hex(real).to_uppercase()),
+            hex(&stand_in).to_uppercase()
+        );
+        let url = "ab%2Fcd%2BREALREALREALREALREALREAL%3D%3D";
+        assert_eq!(
+            hide(format!("?key={url}&n=1")),
+            format!("?key={stand_in}&n=1")
+        );
+        assert_eq!(hide(real.replace('/', r"\/")), stand_in);
     }
 
     #[test]

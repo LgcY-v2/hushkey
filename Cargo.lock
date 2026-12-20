@@ -410,6 +410,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonc-parser",
+ "memchr",
  "rcgen",
  "rustls",
  "serde",

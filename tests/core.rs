@@ -339,9 +339,10 @@ fn replies_that_repeat_the_key_are_cleaned() {
     }
     assert_eq!(seen[8]["headers"]["x-you-sent"], stand_in);
     assert_eq!(status(&seen[10]), 502, "a compression that cannot be read");
-    // Known limit: a host that encodes the key gets it through.
-    let known_limit = B64.decode(body(&seen[12])).unwrap();
-    assert_eq!(text(&known_limit), format!("Bearer {OPENAI}"));
+    for reply in &seen[12..14] {
+        let encoded = B64.decode(body(reply)).unwrap();
+        assert_eq!(text(&encoded), stand_in, "also when the host encodes it");
+    }
 }
 
 fn events_arrive_one_by_one() {
@@ -915,7 +916,7 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
             .parse()
             .ok()
     };
-    let tried = || window().is_some_and(|id| watcher.tries(id) > 5);
+    let tried = || window().is_some_and(|id| watcher.tries(id) > 50);
     let seen = std::thread::scope(|scope| {
         scope.spawn(|| {
             until(20 * SECOND, tried);
@@ -943,7 +944,7 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     assert!(seen[&open.id()].rights.contains("read memory"), "it works");
     for id in [real.id, window] {
         let seen = &seen[&id];
-        assert!(seen.tries > 5, "{} tries", seen.tries);
+        assert!(seen.tries > 50, "{} tries", seen.tries);
         assert!(seen.rights.is_empty(), "{:?}", seen.rights);
     }
     println!(
