@@ -6,8 +6,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader as Lines, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use zeroize::Zeroizing;
 
-use crate::ask::{Desk, Person, Refusal, lock};
+use crate::ask::{Desk, Person, Refusal, file_name, lock};
 use crate::gate::serve;
 use crate::harden::{self, AccessList};
 use crate::roads::Roads;
@@ -108,6 +108,8 @@ pub enum Reply {
     /// Keys that the recovery code did not bring back.
     Lost(Vec<String>),
     Imported(Imported),
+    /// The programs of the runs that this ended.
+    Locked(Vec<String>),
     Done,
     /// The person said no.
     No(String),
@@ -198,6 +200,7 @@ impl Helper {
             runs: parts.home.join("runs"),
             roads: parts.roads,
             rule: parts.rule,
+            running: Mutex::default(),
             locked: locked.clone(),
         });
         // Files of runs that ended with the PC.
@@ -248,6 +251,8 @@ pub struct Office {
     pub runs: PathBuf,
     pub roads: Roads,
     rule: fn(&str, &str) -> Option<Rule>,
+    /// The process of each open run's command, and the program it started.
+    running: Mutex<BTreeMap<u32, String>>,
     locked: Arc<Notify>,
 }
 
@@ -281,20 +286,23 @@ impl Office {
         let mut session = None;
         let reply = match order {
             Err(error) => Reply::Error(error.to_string()),
-            Ok(Order::Run(order)) => tokio::select! {
-                opened = Session::open(&self, order, id) => match opened {
-                    Ok((reply, open)) => {
-                        session = Some(open);
-                        Reply::Run(reply)
-                    }
-                    Err(refusal) => refusal.into(),
-                },
-                // Someone ended the command while a question was open.
-                _ = read.read_u8() => return Ok(()),
-            },
+            Ok(Order::Run(order)) => {
+                let program = file_name(&order.program.to_string_lossy()).to_owned();
+                tokio::select! {
+                    opened = Session::open(&self, order, id) => match opened {
+                        Ok((reply, open)) => {
+                            session = Some((open, program));
+                            Reply::Run(reply)
+                        }
+                        Err(refusal) => refusal.into(),
+                    },
+                    // Someone ended the command while a question was open.
+                    _ = read.read_u8() => return Ok(()),
+                }
+            }
             Ok(Order::Lock) => {
                 self.locked.notify_one();
-                Reply::Done
+                Reply::Locked(lock(&self.running).values().cloned().collect())
             }
             Ok(order) => {
                 let stop = Arc::default();
@@ -323,7 +331,8 @@ impl Office {
             None => {
                 read.read_u8().await.ok();
             }
-            Some(session) => {
+            Some((session, program)) => {
+                lock(&self.running).insert(id, program);
                 let _folder = session.folder;
                 let slots = session.slots;
                 tokio::select! {
@@ -333,6 +342,7 @@ impl Office {
                 // The port is closed and no yes counts before the command hears
                 // that its run is over.
                 drop(slots);
+                lock(&self.running).remove(&id);
                 write.write_all(b"\n").await?;
             }
         }

@@ -130,7 +130,7 @@ Read on their own pages on 20 December 2026. Want a password manager that also d
 | `hushkey prove` | Lets a hostile program try to take a key |
 | `hushkey undo` | Puts the keys of the last scan back |
 | `hushkey log` | Who used which key, and when |
-| `hushkey lock` | Closes the vault now |
+| `hushkey lock` | Closes the vault now. Start your agents again afterwards |
 | `hushkey forget NAME` | Deletes a key |
 | `hushkey export NAME` | Copies the real key to the clipboard. Windows Hello asks each time |
 | `hushkey recover` | Opens the vault with your recovery code, and lists the keys you have to add again |

@@ -18,7 +18,7 @@ use bench::real::{
     run_ordinary, windows_of,
 };
 use bench::*;
-use hushkey::ask::{AtThisPc, Person, Stop};
+use hushkey::ask::{AtThisPc, Person, Stop, file_name};
 use hushkey::harden::{Together, as_ordinary, is_administrator, protect_own, start_ordinary};
 use hushkey::helper::{Order, Reply, send};
 use hushkey::roads::Roads;
@@ -1621,7 +1621,7 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     let second = Real::start(&bench, &real.pipe, "serve");
     assert_eq!(second.exit_code(), Some(1));
     assert!(second.note("error").contains("could not listen"));
-    assert!(matches!(bench.order(Order::Lock), Ok(Reply::Done)));
+    assert!(matches!(bench.order(Order::Lock), Ok(Reply::Locked(_))));
     assert_eq!(real.exit_code(), Some(0));
 }
 
@@ -1740,7 +1740,10 @@ fn lock_ends_every_run() {
             ]))
         });
         assert!(until(20 * SECOND, || ready.exists()));
-        assert!(matches!(bench.order(Order::Lock), Ok(Reply::Done)));
+        let Ok(Reply::Locked(running)) = bench.order(Order::Lock) else {
+            panic!("not locked");
+        };
+        assert_eq!(running, [file_name(me_text())]);
         helper.wait();
         drop(helper);
         std::fs::write(&go, "").unwrap();

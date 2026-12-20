@@ -60,7 +60,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "lock",
-        "hushkey lock\n\n  Ends every run's keys at once. The next use needs Windows Hello again.",
+        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. The next use needs Windows Hello.",
     ),
     (
         "forget",
@@ -114,10 +114,20 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         }
         ["export", name] => return export(name),
         ["lock"] => {
-            if start::is_running(&start::pipe()?) {
-                tell(Order::Lock)?;
+            let mut running = Vec::new();
+            if start::is_running(&start::pipe()?)
+                && let Reply::Locked(programs) = tell(Order::Lock)?
+            {
+                running = programs;
             }
             println!("Locked.");
+            if !running.is_empty() {
+                let running = running.join(", ");
+                println!(
+                    "{} {running}",
+                    careful("Lost their connection, start them again:")
+                );
+            }
         }
         ["hello"] => {
             tell(Order::UseHello)?;
