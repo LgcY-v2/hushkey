@@ -27,7 +27,7 @@ jobs:
           New-Item -ItemType Directory out | Out-Null
           Copy-Item target/release/hushkey.exe, install.ps1 out
           $hash = (Get-FileHash out/hushkey.exe).Hash.ToLower()
-          "$hash  hushkey.exe" | Set-Content out/hushkey.exe.sha256
+          Set-Content out/hushkey.exe.sha256 "$hash  hushkey.exe`n" -NoNewline
       - run: python .github/third-party.py > out/THIRD-PARTY.txt
         shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
