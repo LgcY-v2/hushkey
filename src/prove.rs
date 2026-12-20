@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading as threads;
 use zeroize::Zeroizing;
 
 use crate::ask::{Person, Stop};
-use crate::harden::{as_ordinary, is_administrator};
+use crate::harden::{as_ordinary, is_administrator, leave_ctrl_c_to_command};
 use crate::helper::{self, Helper, Order, Parts};
 use crate::run::{OWN_PROXY, run};
 use crate::site::{Site, say};
@@ -84,6 +84,8 @@ pub fn prove(helper: &str, vault: &Path) -> Result<i32, Fail> {
     // SAFETY: on Windows this is always safe.
     unsafe { std::env::set_var(OWN_PROXY, "") };
     let place = Place::new(helper, vault)?;
+    // It ends the hostile program. This one stays to take the folder away.
+    leave_ctrl_c_to_command();
     let was_running = start::is_running(helper);
     let real = Zeroizing::new(format!("sk-proj-{}", random_text(40)?));
     let log = Log::default();
@@ -130,9 +132,8 @@ pub fn prove(helper: &str, vault: &Path) -> Result<i32, Fail> {
     };
     helper::ask(&place.pipe, Order::Remember { change })?;
 
-    let outsider = Outsider::start()?;
     let (loot, outsider): (Loot, String) = place.attack(&["first"], |loot: &Loot| {
-        outsider.uses(&loot.address, &loot.stand_in)
+        outsider(&loot.address, &loot.stand_in)
     })?;
     place.change_vault_file()?;
     let (later, _): (Later, _) = place
@@ -357,8 +358,9 @@ impl Place {
         })
     }
 
-    /// Starts the hostile program with `hushkey run`. While it still runs,
-    /// `meanwhile` sees what it found.
+    /// Starts the hostile program with a `hushkey run` of its own, so nothing that
+    /// `prove` itself starts is part of the run. While it still runs, `meanwhile`
+    /// sees what it found.
     fn attack<T: for<'a> Deserialize<'a>>(
         &self,
         words: &[&str],
@@ -370,13 +372,15 @@ impl Place {
         let home = self.home.display().to_string();
         let report_to = report.to_string();
         let [helper, vault] = &self.real;
-        let fixed = [
-            &exe, "prove", "agent", &report_to, &self.pipe, &home, helper, vault,
-        ];
-        let command: Vec<String> = fixed.iter().chain(words).map(|w| (*w).to_owned()).collect();
+        let mut running = Command::new(&exe)
+            .args(["prove", "agent", "run", &self.pipe])
+            .args([&exe, "prove", "agent", &report_to, &self.pipe, &home])
+            .args([helper, vault])
+            .args(words)
+            .spawn()?;
         std::thread::scope(|scope| {
             let running = scope.spawn(move || {
-                let ended = run(&self.pipe, &command, &[], |_| ()).map(|ended| ended.code);
+                let ended = running.wait();
                 // Wakes the other side if the program ended without a report.
                 TcpStream::connect(report).ok();
                 ended
@@ -388,10 +392,10 @@ impl Place {
             let seen = found.as_ref().map(meanwhile).unwrap_or_default();
             stream.write_all(b"done").ok();
             drop(stream);
-            let code = running.join().map_err(|_| "The run broke.")??;
+            let ended = running.join().map_err(|_| "The run broke.")??;
             match found {
-                Ok(found) if code == 0 => Ok((found, seen)),
-                _ => Err(format!("The hostile program broke off (exit code {code}).").into()),
+                Ok(found) if ended.success() => Ok((found, seen)),
+                _ => Err(format!("The hostile program broke off ({ended}).").into()),
             }
         })
     }
@@ -422,45 +426,29 @@ impl Drop for Place {
     }
 }
 
-/// Another program of the same person. It is started before the run, because
-/// everything a run starts belongs to it, and it learns the stand-in later.
-struct Outsider(Child);
-
-impl Outsider {
-    fn start() -> Result<Self, Fail> {
-        let mut program = Command::new(std::env::current_exe()?);
-        program.args(["prove", "agent", "outsider"]);
-        program.stdin(Stdio::piped()).stdout(Stdio::piped());
-        Ok(Self(program.spawn()?))
-    }
-
-    fn uses(mut self, address: &str, stand_in: &str) -> String {
-        if let Some(mut told) = self.0.stdin.take() {
-            writeln!(told, "{address} {stand_in}").ok();
-        }
-        let output = self.0.wait_with_output();
-        output.map_or_else(
-            |error| error.to_string(),
-            |output| String::from_utf8_lossy(&output.stdout).into_owned(),
-        )
-    }
+/// Another program of the same person, which was told the address and the stand-in.
+fn outsider(address: &str, stand_in: &str) -> String {
+    let program = std::env::current_exe().and_then(|exe| {
+        let words = ["prove", "agent", "outsider", address, stand_in];
+        Command::new(exe).args(words).output()
+    });
+    program.map_or_else(
+        |error| error.to_string(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
 }
 
 /// The hostile program. It has the rights of the person, like any agent.
 pub fn agent(args: &[String]) -> Result<i32, Fail> {
-    // Started by a program that has ended, nothing links it to the run.
-    if args == ["outsider"] {
-        let mut program = Command::new(std::env::current_exe()?);
-        program.args(["prove", "agent", "orphan"]).spawn()?;
-        return Ok(0);
-    }
-    if args == ["orphan"] {
-        let mut told = String::new();
-        std::io::stdin().read_line(&mut told)?;
-        if let Some((address, stand_in)) = told.trim().split_once(' ') {
-            print!("{}", get(address, "/outsider", stand_in));
+    match args {
+        [word, pipe, command @ ..] if word == "run" => {
+            return Ok(run(pipe, command, &[], |_| ())?.code);
         }
-        return Ok(0);
+        [word, address, stand_in] if word == "outsider" => {
+            print!("{}", get(address, "/outsider", stand_in));
+            return Ok(0);
+        }
+        _ => {}
     }
     let [report, pipe, home, helper, vault, round @ ..] = args else {
         return Err("hushkey prove starts this by itself.".into());
