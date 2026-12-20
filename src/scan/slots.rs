@@ -126,9 +126,8 @@ impl Reading {
     pub fn values(self) -> Vec<(String, Slot)> {
         let servers = self.servers;
         let live = self.slots.into_iter().map(|slot| {
-            let server = slot.server.map(|n| servers[n].path.join("/"));
-            let field = format!("{}/{}", server.unwrap_or_default(), slot.name);
-            (field, slot)
+            let server = slot.server.map(|n| &servers[n].path);
+            (format!("{server:?} {}", slot.name), slot)
         });
         let notes = self.notes.into_iter();
         live.chain(notes.map(|slot| (format!("#{}", slot.name), slot)))
@@ -478,7 +477,7 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
                     // In a dotted assignment, args must have the same parent
                     // as command. Preserve the actual spelling and quotes.
                     let start = settings.key("command")?.span()?.start;
-                    let before = text[..start].rsplit('\n').next()?;
+                    let before = text[..start].rsplit(['\n', '\u{feff}']).next()?;
                     let end = command.span()?.end;
                     let line = text[end..].split('\n').next()?;
                     let (line, ending) = match line.strip_suffix('\r') {

@@ -121,7 +121,10 @@ impl Place {
         let mut seen = BTreeSet::new();
         let found = self.found.iter();
         found
-            .filter(|f| seen.insert((f.shown.as_str(), f.secret.as_str())))
+            .filter(|f| {
+                let stays = matches!(f.kind, Kind::Stuck(_));
+                seen.insert((f.shown.as_str(), f.secret.as_str(), stays))
+            })
             .collect()
     }
 }
@@ -547,6 +550,8 @@ impl Scan {
         for found in self.places.iter().flat_map(|p| &p.found) {
             known.entry(found.secret.as_str()).or_insert(found);
         }
+        // `12345678` can stand there as a number, and a reference cannot.
+        known.retain(|secret, _| secret.parse::<f64>().is_err());
         let mut found: Vec<Found> = known
             .iter()
             .flat_map(|(secret, first)| {
@@ -573,19 +578,23 @@ impl Scan {
             end = f.at.end;
             true
         });
-        if !found.is_empty() {
-            self.places.push(Place {
-                group: Group::Agents,
-                label: format!("Claude Code backup  {}", pc.short(&path)),
-                source: Source::File {
-                    path,
-                    format: Format::Copy,
-                },
-                found,
-                text: Zeroizing::new(text),
-                reading: Reading::default(),
-            });
+        let label = format!("Claude Code backup  {}", pc.short(&path));
+        let text = Zeroizing::new(text);
+        if found.is_empty() {
+            self.others.push((label, text));
+            return;
         }
+        self.places.push(Place {
+            group: Group::Agents,
+            label,
+            source: Source::File {
+                path,
+                format: Format::Copy,
+            },
+            found,
+            text,
+            reading: Reading::default(),
+        });
     }
 
     pub fn keys(&self) -> BTreeSet<&str> {
@@ -624,8 +633,10 @@ fn whole<'a>(text: &'a str, secret: &'a str) -> impl Iterator<Item = Range<usize
 fn all_places(value: &str, key: Range<usize>) -> Vec<Range<usize>> {
     let secret = &value[key.clone()];
     let low = value.to_ascii_lowercase();
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     let named = low
         .match_indices("password=")
+        .filter(|(at, _)| !low[..*at].ends_with(part))
         .map(|(at, name)| at + name.len());
     let named = named.filter(|at| value[*at..].split(['&', '#']).next() == Some(secret));
     let named = named.map(|at| at..at + secret.len());

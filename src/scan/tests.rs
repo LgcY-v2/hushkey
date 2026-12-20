@@ -1440,6 +1440,14 @@ fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
         ),
         (
             ENV,
+            "DB_PASSWORD=Abcd1234\n123=postgres://u:Abcd1234@db/app\n".into(),
+        ),
+        (
+            TOML,
+            "\u{feff}mcp_servers.a.command='x'\nmcp_servers.a.env.DB_PASSWORD='Abcd1234'\n".into(),
+        ),
+        (
+            ENV,
             "# DB_PASSWORD=\"start\rOTHER_PASSWORD=Abcd1234\r# end\"\r".into(),
         ),
     ];
@@ -1490,6 +1498,8 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
     let json = r#"{"env":{"DB_PASSWORD":"Abcdef123"},"history":["hushkey:DB_PASSWORD"]}"#;
     let toml = "[mcp_servers.a.env]\nDB_PASSWORD=\"Abcdef123\"\nOTHER_PASSWORD=\"Zyxw98765\"\n";
     let url = "DATABASE_URL=postgres://hushkey:Abcdef123@db/app\n";
+    let headers = r#"{"servers":{"a":{"env":{"DB_PASSWORD":"Abcdef123"},"headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}}"#;
+    let twice = "DB_PASSWORD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n";
     let projects = r#"{"projects":{"a":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}},"b":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"Abcdef123"}}}},"c":{}}}"#;
     let third = r#""c":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}}"#;
     let cases = [
@@ -1536,6 +1546,25 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
                 "\"c\":{}",
                 &third.replace("hushkey:DB_PASSWORD", "Abcdef123"),
             ),
+        ),
+        // The same field twice, and one that gets a second reference.
+        (
+            JSON,
+            headers,
+            headers.replace("Abcdef123", "hushkey:DB_PASSWORD") + "\n",
+            headers.to_owned() + "\n",
+        ),
+        (
+            ENV,
+            twice,
+            twice.replace("Abcdef123", "hushkey:DB_PASSWORD") + "PORT=1\n",
+            twice.to_owned() + "PORT=1\n",
+        ),
+        (
+            ENV,
+            two,
+            "OTHER=hushkey:DB_PASSWORD,hushkey:DB_PASSWORD\n".to_owned(),
+            "OTHER=hushkey:DB_PASSWORD,Abcdef123\n".to_owned(),
         ),
         // A user with our name.
         (
@@ -1585,6 +1614,17 @@ fn a_password_with_marks_does_not_go_between_other_quotes() {
     }
 }
 
+/// `\n` in double quotes ends the line.
+#[test]
+fn a_password_does_not_go_behind_a_backslash() {
+    let (_fake, mut safe, path, _) = moved(ENV, "DB_PASSWORD=nAbc1234\n");
+    let changed = "DB_PASSWORD=\"\\hushkey:DB_PASSWORD\"\n";
+    std::fs::write(&path, changed).unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert!(undone.stay[0].contains("cannot write this key"));
+    assert_eq!(read(&path), changed);
+}
+
 /// The person can end both, and undo says how.
 #[test]
 fn undo_waits_for_a_broken_file_and_for_a_second_name() {
@@ -1619,6 +1659,23 @@ fn the_next_undo_repeats_a_report_that_nobody_saw() {
         old.replace("Other12345", "hushkey:OTHER_PASSWORD")
     );
     assert!(undo(&mut safe, |_| ()).unwrap().is_none());
+}
+
+/// Without the blank that someone added, the text is the one from before the move.
+#[test]
+fn a_repeated_report_is_the_same_also_for_the_old_text() {
+    let old = r#"{"servers":{"a":{"command":"node","args":["x"],"env":{"DB_PASSWORD":"Abcdef123"}}},"history":["hushkey:DB_PASSWORD"]}"#;
+    let (_fake, mut safe, path, now) = moved(JSON, old);
+    let changed = now.replace(r#""run", "#, r#""run",  "#);
+    assert_ne!(changed, now);
+    std::fs::write(&path, changed).unwrap();
+    let mut first = Vec::new();
+    safe.full = true;
+    assert!(undo(&mut safe, |undone| first.clone_from(&undone.stay)).is_err());
+    assert_eq!(read(&path), old);
+    safe.full = false;
+    let second = undo(&mut safe, |_| ()).unwrap().unwrap().stay;
+    assert_eq!((first.len(), first), (1, second));
 }
 
 /// A write was cut off after the swap, and someone had saved just before it.
@@ -1675,30 +1732,78 @@ fn two_windows_variables_that_only_look_alike_stay_apart() {
 
 #[test]
 fn tells_passwords_from_paths_sizes_and_examples() {
-    let (keys, others) = (
-        "OTHER_PASSWORD=$7Bk!f2Yp8\nDATABASE_URL=postgres://u:%40abc12@localhost\n\
-         MY_PASSWORD=Abctodo77&55\n'QUOTED_PASSWORD'=Abcdef123\n\
-         KEY_PASSWORD=/9jQ2+xR7k\nA_PASSWORD=äb:c12345\n\
-         VAULT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780\n",
-        "TENCENT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780\nDB_PASSWORD=/run/secrets/db\nPRIVATE_KEY=C:\\config\\my.pem\nPASSWORD_LEN=24\n\
-         B_PASSWORD=$OTHER\nC_PASSWORD=%OTHER%\nD_PASSWORD={{ secret }}\nE_PASSWORD=$(cat x)\n\
-         F_PASSWORD=<password>\nG_PASSWORD=put-your-password-here\nH_PASSWORD=~/key\n\
-         AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
-    );
+    let keys = [
+        "OTHER_PASSWORD=$7Bk!f2Yp8",
+        "DATABASE_URL=postgres://u:%40abc12@localhost",
+        "SECOND_URL=postgres://u:Abcd1234@db/app?token=hushkey:FOO",
+        "MY_PASSWORD=Abctodo77&55",
+        "'QUOTED_PASSWORD'=Abcdef123",
+        "KEY_PASSWORD=/9jQ2+xR7k",
+        "DOT_PASSWORD=/9jQ2.xR7k",
+        "OPEN_PASSWORD=$(k92yTm!",
+        "A_PASSWORD=äb:c12345",
+        "VAULT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780",
+    ];
+    let others = [
+        "TENCENT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780",
+        "DB_PASSWORD=/run/secrets/DB",
+        "PRIVATE_KEY=C:\\config\\my.pem",
+        "B_PRIVATE_KEY=/Users/Ada/PrivateKeys/db",
+        "C_PRIVATE_KEY=.\\secrets\\prod.txt",
+        "D_PRIVATE_KEY=\\\\server\\share\\db.txt",
+        "PASSWORD_LEN=24",
+        "B_PASSWORD=$OTHER",
+        "C_PASSWORD=%OTHER%",
+        "D_PASSWORD={{ secret }}",
+        "E_PASSWORD=$(cat x)",
+        "F_PASSWORD=<password>",
+        "G_PASSWORD=put-your-password-here",
+        "H_PASSWORD=~/key",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "LOG_MESSAGE=no -----BEGIN PRIVATE KEY----- in it",
+    ];
     let fake = Fake::new();
-    fake.write(ENV, &format!("{keys}{others}"));
+    fake.write(ENV, &[&keys[..], &others[..]].concat().join("\n"));
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
-    let names: Vec<_> = found.places[0].found.iter().map(|f| &*f.name).collect();
-    assert_eq!(
-        names,
-        [
-            "OTHER_PASSWORD",
-            "DATABASE_URL",
-            "MY_PASSWORD",
-            "QUOTED_PASSWORD",
-            "KEY_PASSWORD",
-            "A_PASSWORD",
-            "VAULT_SECRET_ID"
-        ]
-    );
+    let found = found.places[0].found.iter().map(|f| &*f.name);
+    let name = |line: &'static str| line.split('=').next().unwrap().trim_matches('\'');
+    assert_eq!(found.collect::<Vec<_>>(), keys.map(name));
+}
+
+/// A number in JSON has no quotes, so a reference in its place would break the file.
+#[test]
+fn a_password_of_digits_stays_in_a_backup_and_is_named() {
+    let fake = Fake::new();
+    fake.write(ENV, "DB_PASSWORD=12345678\n");
+    let backup = r#"{"number":12345678,"text":"12345678"}"#;
+    let path = fake.write(".claude.json.backup.1", backup);
+    let moved = move_all(&fake, &mut Memory::default());
+    assert_eq!((moved.files, moved.copies.len()), (1, 1));
+    assert_eq!(read(&path), backup);
+}
+
+#[test]
+fn a_file_that_cannot_move_stops_no_other() {
+    use std::os::windows::ffi::OsStringExt;
+    let odd: Vec<u16> = ".env.".encode_utf16().chain([0xd800]).collect();
+    let odd = std::ffi::OsString::from_wide(&odd);
+    // `args` would end up in another table.
+    let toml = "mcp_servers = { a.command='tool', a.env.DB_PASSWORD='Abcd1234' }\n";
+    let fake = Fake::new();
+    let settings = fake.write(TOML, toml);
+    let path = fake.write(ENV, "OTHER_PASSWORD=Other1234\n");
+    std::fs::write(path.with_file_name(odd), "ODD_PASSWORD=Oddly1234\n").unwrap();
+    let moved = move_all(&fake, &mut Memory::default());
+    assert_eq!((moved.files, moved.skipped.len()), (1, 2));
+    assert_eq!(read(&path), "OTHER_PASSWORD=hushkey:OTHER_PASSWORD\n");
+    assert_eq!(read(&settings), toml);
+}
+
+#[test]
+fn a_key_in_two_spellings_takes_two_lines_of_the_list() {
+    let fake = Fake::new();
+    let text = r#"{"servers":{"a":{"env":{"DB_PASSWORD":"Abcdef123"},"headers":{"DB_PASSWORD":"\u0041bcdef123"}}}}"#;
+    fake.write(JSON, text);
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert_eq!(found.places[0].rows().len(), 2);
 }

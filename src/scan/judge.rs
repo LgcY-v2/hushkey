@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::slots::{Slot, Spelling};
 use crate::providers::{self, Provider};
-use crate::swap::names_in;
+use crate::swap::replace_names;
 use crate::vault::{Rule, Standing};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,13 +63,20 @@ pub fn judge<'a>(
     if value.trim().is_empty() {
         return Verdict::Nothing;
     }
-    if !names_in(value).is_empty() {
-        return Verdict::Moved;
-    }
-    if let Some(at) = password_in_address(value) {
+    let mut moved = Vec::new();
+    replace_names(value, |name| {
+        moved.push(name);
+        None
+    });
+    let is_plain = |at: &Range<usize>| moved.iter().all(|n| n.end <= at.start || at.end <= n.start);
+    if let Some(at) = password_in_address(value).filter(is_plain) {
         return Verdict::Key(at, Kind::HandedOver(Reason::InsideAddress));
     }
-    if value.contains("PRIVATE KEY-----") && !is_placeholder(value) {
+    if !moved.is_empty() {
+        return Verdict::Moved;
+    }
+    let is_pem = value.contains("PRIVATE KEY-----") && value.contains("-----END ");
+    if is_pem && !is_placeholder(value) {
         return Verdict::Key(0..value.len(), Kind::HandedOver(Reason::UsedByTheProgram));
     }
     let start = key_start(value);
@@ -170,7 +177,8 @@ pub fn desktop_app(path: &Path, agent: Option<&str>) -> Option<&'static str> {
 /// The name a key gets in the vault. It leaves room for a number behind it.
 pub fn name(slot: &Slot, kind: &Kind) -> String {
     let variable = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let usable = slot.name.chars().all(variable) && !slot.name.is_empty();
+    // A reference without a letter would look like a port.
+    let usable = slot.name.chars().all(variable) && slot.name.contains(char::is_alphabetic);
     match kind.provider() {
         Some(provider) if !usable || slot.name.eq_ignore_ascii_case("authorization") => {
             provider.vars[0].clone()
@@ -320,7 +328,8 @@ fn is_placeholder(value: &str) -> bool {
     let in_marks = |(start, end)| value.starts_with(start) && value.ends_with(end);
     let is_variable = |name: &str| {
         let part = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
-        name.starts_with(['{', '('])
+        name.starts_with('{') && name.contains('}')
+            || name.starts_with('(') && name.contains(')')
             || (!name.starts_with(char::is_numeric) && name.chars().all(part))
     };
     WORDS.contains(&low.as_str())
@@ -335,14 +344,21 @@ fn is_placeholder(value: &str) -> bool {
 /// A file that holds the key. A random key can begin with `/` too, but then it has
 /// large letters or no second one.
 fn is_path(value: &str) -> bool {
+    const STARTS: [&str; 13] = [
+        "./", "../", "~/", ".\\", "..\\", "~\\", "/etc/", "/home/", "/mnt/", "/opt/", "/run/",
+        "/Users/", "/var/",
+    ];
     let has_drive = matches!(value.get(1..3), Some(":\\" | ":/"));
-    let is_near = ["./", "../", "~/"]
-        .iter()
-        .any(|start| value.starts_with(start));
+    let is_share = value
+        .strip_prefix("\\\\")
+        .is_some_and(|rest| rest.contains('\\'));
     let is_rooted = value.strip_prefix('/').is_some_and(|rest| {
-        rest.contains('.') || rest.contains('/') && !rest.contains(char::is_uppercase)
+        let ending = rest.rsplit_once('.').map_or("", |(_, ending)| ending);
+        let is_small = |text: &str| !text.contains(|c: char| !c.is_ascii_lowercase());
+        (1..=5).contains(&ending.len()) && is_small(ending)
+            || rest.contains('/') && !rest.contains(char::is_uppercase)
     });
-    has_drive || is_near || is_rooted
+    has_drive || is_share || is_rooted || STARTS.iter().any(|start| value.starts_with(start))
 }
 
 fn looks_random(key: &str) -> bool {

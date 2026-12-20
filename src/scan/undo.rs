@@ -18,9 +18,10 @@ pub struct ChangedFile {
     pub source: Source,
     /// The keys that went from here into the vault, and which version of each.
     pub(super) names: BTreeMap<String, String>,
-    /// References to these keys that stood here before the move, by key and field.
-    /// They belong to an earlier move or to the person.
-    earlier: BTreeSet<(String, String)>,
+    /// References to these keys that stood here before the move: the key, the field,
+    /// and which of the references to that key in that field. They belong to an
+    /// earlier move or to the person.
+    earlier: BTreeSet<(String, String, usize)>,
     /// Fingerprints of the whole text before and after the move.
     pub(super) before: String,
     pub(super) after: String,
@@ -81,6 +82,9 @@ impl ChangedFile {
         keys: &Keys,
         wrapped: Vec<Vec<String>>,
     ) -> Result<(Self, Zeroizing<String>), Fail> {
+        if matches!(&place.source, Source::File { path, .. } if path.to_str().is_none()) {
+            return Err("its name is not valid text".into());
+        }
         let mut inverse = Vec::new();
         let text = slots::edit(&place.text, edits, |was, at, inserted| {
             let old = match place.found.iter().find(|found| found.at == was) {
@@ -105,25 +109,31 @@ impl ChangedFile {
             begun: None,
             strange: BTreeSet::new(),
         };
-        let (mut ours, mut count) = (BTreeSet::new(), 0);
-        for (field, slot) in place.source.reading(&text)?.values() {
+        let reading = place.source.reading(&text)?;
+        let starts_through_us = |path: &Vec<String>| {
+            let server = reading.servers.iter().find(|server| server.path == *path);
+            let command = server.and_then(|server| server.command.as_ref());
+            command.and_then(slots::Command::unwrap).is_some()
+        };
+        let is_wrapped = file.wrapped.iter().all(starts_through_us);
+        let (mut seen, mut count) = (Seen::default(), 0);
+        for (field, slot) in reading.values() {
             for (name, at) in references(&slot.value) {
                 let at = slot.place(&text, &at);
                 let is_ours = file
                     .inverse
                     .iter()
                     .any(|patch| Some(&patch.at) == at.as_ref());
+                let reference = seen.next(name, &field);
                 if is_ours {
                     count += 1;
-                    ours.insert((name.to_owned(), field.clone()));
                 } else if file.names.contains_key(name) {
-                    file.earlier.insert((name.to_owned(), field.clone()));
+                    file.earlier.insert(reference);
                 }
             }
         }
-        file.earlier.retain(|reference| !ours.contains(reference));
         let written = file.inverse.iter().filter_map(Patch::key).count();
-        if count != written || file.old_bytes(&text, keys)?.is_none() {
+        if !is_wrapped || count != written || file.old_bytes(&text, keys)?.is_none() {
             return Err("it has a spelling that Hushkey could not put back".into());
         }
         Ok((file, text))
@@ -143,13 +153,14 @@ impl ChangedFile {
         let mut text = Zeroizing::new(now.to_owned());
         let mut all = values(now).map_err(|why| format!("{why} Repair it first."))?;
         let (mut deleted, mut unfit) = (BTreeSet::new(), BTreeSet::new());
+        let mut seen = Seen::default();
         for index in 0..all.len() {
             let (field, slot) = &all[index];
             let (mut edits, mut names) = (Vec::new(), Vec::new());
             let wanted = replace_names(&slot.value, |at| {
                 let name = &slot.value[at.clone()];
                 let (name, version) = self.names.get_key_value(name)?;
-                if self.earlier.contains(&(name.clone(), field.clone())) {
+                if self.earlier.contains(&seen.next(name, field)) {
                     return None;
                 }
                 let Some((now, key)) = keys.get(name) else {
@@ -158,8 +169,10 @@ impl ChangedFile {
                 };
                 names.push(name);
                 let place = slot.place(&text, &(at.start - REFERENCE.len()..at.end));
-                let place =
-                    place.filter(|_| self.fits(name, key, now == version, slot.spelling))?;
+                let place = place.filter(|at| {
+                    let before = &text[..at.start];
+                    self.fits(before, name, key, now == version, slot.spelling)
+                })?;
                 edits.push((place, slot.spelling.spell(key)));
                 Some(match slot.spelling {
                     Spelling::WholeFile => slot.spelling.spell(key),
@@ -200,8 +213,9 @@ impl ChangedFile {
 
     /// Whether a key means the same in an `.env` file when it is written there. The
     /// readers of these files do not agree on some letters, so a key with one of them
-    /// goes back only to where it stood.
-    fn fits(&self, name: &str, key: &str, is_same: bool, spelling: Spelling) -> bool {
+    /// goes back only to where it stood. Behind a `\`, any first letter could get
+    /// another meaning.
+    fn fits(&self, before: &str, name: &str, key: &str, is_same: bool, spelling: Spelling) -> bool {
         let is_env = matches!(
             self.source,
             Source::File {
@@ -211,7 +225,8 @@ impl ChangedFile {
         );
         let is_special = |c: char| "\"'`\\#$".contains(c) || c.is_whitespace() || c.is_control();
         let mut stood = self.inverse.iter().filter_map(Patch::key);
-        !is_env || !key.contains(is_special) || is_same && stood.any(|old| old == (name, spelling))
+        let mut stood_so = || is_same && stood.any(|old| old == (name, spelling));
+        !is_env || !before.ends_with('\\') && (!key.contains(is_special) || stood_so())
     }
 
     /// The text from before the move. None if it needs a key that is gone or new.
@@ -272,6 +287,19 @@ impl ChangedFile {
             Err(_) => true,
         };
         holds_it || replace::pending(&self.source, &self.stage)
+    }
+}
+
+/// Counts the references to each key in each field.
+#[derive(Default)]
+struct Seen(BTreeMap<(String, String), usize>);
+
+impl Seen {
+    fn next(&mut self, name: &str, field: &str) -> (String, String, usize) {
+        let place = (name.to_owned(), field.to_owned());
+        let count = self.0.entry(place.clone()).or_default();
+        *count += 1;
+        (place.0, place.1, *count)
     }
 }
 
@@ -374,11 +402,11 @@ fn put_back(
     };
     let found = fingerprint(&*now);
     let begun = file.begun.as_ref().filter(|begun| begun.to == found);
-    let (text, stay) = if found == file.before {
-        (now.clone(), Vec::new())
-    } else if let Some(begun) = begun {
+    let (text, stay) = if let Some(begun) = begun {
         // An undo wrote this and ended before it could say so.
         (now.clone(), begun.stay.clone())
+    } else if found == file.before {
+        (now.clone(), Vec::new())
     } else {
         file.restored(&now, keys)?
     };
