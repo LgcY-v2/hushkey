@@ -908,7 +908,21 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
         far("api.openai.com", "/v1/json", bearer()),
         { "start": ["cmd", "/c", "type %GH_CONFIG_DIR%\\config.yml"] },
     ]);
-    let seen = bench.agent(&folder, steps);
+    // The window stays until the watcher has tried it too.
+    let window = || {
+        std::fs::read_to_string(folder.join("window-id"))
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let tried = || window().is_some_and(|id| watcher.tries(id) > 5);
+    let seen = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            until(20 * SECOND, tried);
+            std::fs::write(folder.join("window-tried"), "").unwrap();
+        });
+        bench.agent(&folder, steps)
+    });
     assert_eq!((status(&seen[0]), status(&seen[1])), (200, 200));
     assert!(bench.arrived().iter().all(|r| r["key"] == "real"));
     // What the helper writes, other programs of this user can read.
@@ -924,10 +938,10 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     let error = check(&other.pipe).unwrap_err();
     assert!(error.to_string().contains("Another program answers"));
 
+    let window = window().unwrap();
     let seen = watcher.end();
     assert!(seen[&open.id()].rights.contains("read memory"), "it works");
-    let window = std::fs::read_to_string(bench.temp.0.join("shop/window-id")).unwrap();
-    for id in [real.id, window.parse().unwrap()] {
+    for id in [real.id, window] {
         let seen = &seen[&id];
         assert!(seen.tries > 5, "{} tries", seen.tries);
         assert!(seen.rights.is_empty(), "{:?}", seen.rights);

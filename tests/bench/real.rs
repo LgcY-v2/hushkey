@@ -5,8 +5,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -171,6 +171,10 @@ pub fn play_window() -> i32 {
     let text = format!("{}\ndrawn {drawn:?}\nrights {rights:?}", powers(&folder));
     std::fs::write(folder.join("window"), text).unwrap();
     std::fs::write(folder.join("window-id"), id.to_string()).unwrap();
+    // On a busy PC it would be gone before anyone had tried to get in.
+    until(Duration::from_secs(20), || {
+        folder.join("window-tried").exists()
+    });
     println!("\"once\"");
     0
 }
@@ -220,7 +224,8 @@ fn policy(which: threads::PROCESS_MITIGATION_POLICY) -> String {
 /// the moment it appears.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<HashMap<u32, Seen>>,
+    seen: Arc<Mutex<HashMap<u32, Seen>>>,
+    thread: JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -232,15 +237,16 @@ pub struct Seen {
 impl Watcher {
     pub fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::<Mutex<HashMap<u32, Seen>>>::default();
         let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = {
-            let stop = stop.clone();
+            let (stop, seen) = (stop.clone(), seen.clone());
             std::thread::spawn(move || {
                 let old: HashSet<u32> = processes().into_keys().collect();
                 ready.send(()).unwrap();
-                let mut seen: HashMap<u32, Seen> = HashMap::new();
                 while !stop.load(Ordering::SeqCst) {
                     for (id, threads) in processes() {
+                        let mut seen = seen.lock().unwrap();
                         let seen = seen.entry(id).or_default();
                         // Once it is in, there is nothing left to try.
                         if !old.contains(&id) && seen.rights.is_empty() {
@@ -249,16 +255,20 @@ impl Watcher {
                         }
                     }
                 }
-                seen
             })
         };
         is_ready.recv().unwrap();
-        Self { stop, thread }
+        Self { stop, seen, thread }
+    }
+
+    pub fn tries(&self, id: u32) -> usize {
+        self.seen.lock().unwrap().get(&id).map_or(0, |s| s.tries)
     }
 
     pub fn end(self) -> HashMap<u32, Seen> {
         self.stop.store(true, Ordering::SeqCst);
-        self.thread.join().unwrap()
+        self.thread.join().unwrap();
+        std::mem::take(&mut self.seen.lock().unwrap())
     }
 }
 
