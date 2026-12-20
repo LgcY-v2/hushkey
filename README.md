@@ -6,7 +6,7 @@
   <img alt="Hushkey. Your agent uses the key. It never sees it." src="docs/assets/hero-dark.png" width="100%">
 </picture>
 
-<br><br>
+<br>
 
 Put `hushkey run` in front of your coding agent. It can use your API keys and never holds one.
 
