@@ -28,6 +28,9 @@ tower-service = "0.3"
 webpki-root-certs = "1"
 zeroize = { version = "1", features = ["serde"] }
 
+[build-dependencies]
+winresource = "0.1"
+
 # Plain calls.
 [dependencies.windows-sys]
 version = "0.61"

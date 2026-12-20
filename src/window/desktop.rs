@@ -18,9 +18,12 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BSTR, Error, HSTRING, Result, w},
+    core::{BSTR, Error, HSTRING, PCWSTR, Result, w},
 };
 use zeroize::{Zeroize, Zeroizing};
+
+/// The number `build.rs` gives the icon.
+const ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
 
 pub fn fail() -> Error {
     Error::from_hresult(E_FAIL)
@@ -184,6 +187,7 @@ impl Window {
                 lpfnWndProc: Some(proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hIcon: LoadIconW(Some(instance), ICON).unwrap_or_default(),
                 lpszClassName: name,
                 ..Default::default()
             };
@@ -191,7 +195,9 @@ impl Window {
                 return Err(Error::from_thread());
             }
             let hwnd = CreateWindowExW(
-                WS_EX_APPWINDOW,
+                // Windows ignores a later wish to be on top from a program in the
+                // background, and then the terminal covers the question.
+                WS_EX_APPWINDOW | WS_EX_TOPMOST,
                 name,
                 w!("Hushkey"),
                 WS_POPUP | WS_SYSMENU,
@@ -242,7 +248,7 @@ impl Window {
                     r.top.clamp(a.top, a.bottom - h),
                 )
             };
-            SetWindowPos(self.0, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE)?;
+            SetWindowPos(self.0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER)?;
             if first {
                 let _ = ShowWindow(self.0, SW_SHOWNOACTIVATE);
             }
@@ -388,6 +394,8 @@ pub(super) mod tests {
         unsafe {
             assert_ne!(GetForegroundWindow(), hwnd);
             assert!(IsWindowVisible(hwnd).as_bool());
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert!(style & WS_EX_TOPMOST.0 != 0, "another window may cover it");
             PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0))?;
             PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(32), LPARAM(0))?;
             PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))

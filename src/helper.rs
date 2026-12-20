@@ -6,6 +6,8 @@ use std::io::{BufRead, BufReader as Lines, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -141,7 +143,16 @@ pub fn send(pipe: &str, order: Order) -> Result<(Reply, Lines<File>), Fail> {
     line.push(b'\n');
     helper.get_mut().write_all(&line)?;
     let mut line = Zeroizing::new(String::new());
-    if helper.read_line(&mut line)? == 0 {
+    // Only a person takes this long. The window can be on another screen.
+    let (answered, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+            eprintln!("hushkey: a window is waiting for your answer.");
+        }
+    });
+    let length = helper.read_line(&mut line);
+    drop(answered);
+    if length? == 0 {
         return Err("The Hushkey helper ended before it answered. Try again.".into());
     }
     match serde_json::from_str(&line)? {
