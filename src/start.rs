@@ -50,6 +50,12 @@ pub fn home() -> Result<PathBuf, Fail> {
     Ok(Path::new(&profile).join(".hushkey"))
 }
 
+/// Whether the user's helper runs. Asking does not start it.
+pub fn is_running() -> Result<bool, Fail> {
+    let door = OpenOptions::new().read(true).write(true).open(pipe()?);
+    Ok(!door.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+}
+
 /// Connects to the helper behind `pipe`. Only the user's own helper is started
 /// here, and checked. A caller with a pipe of its own knows who is behind it.
 pub fn connect(pipe: &str) -> Result<File, Fail> {

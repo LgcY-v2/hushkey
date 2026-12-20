@@ -1,6 +1,6 @@
 # Installs Hushkey for this Windows account. No administrator needed.
 #   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
-# Remove it again:  hushkey undo; Remove-Item -Recurse ~\.hushkey
+# Remove it again:  hushkey undo; hushkey lock; Remove-Item -Recurse ~\.hushkey
 
 & {
     param([string]$From = 'https://github.com/LgcY-v2/hushkey/releases/latest/download')
@@ -21,8 +21,10 @@
         throw 'The download does not match its checksum. Nothing was installed.'
     }
 
-    # A running program can be renamed but not overwritten.
+    # The old version's helper would answer the new version. A running program can
+    # be renamed but not overwritten.
     if (Test-Path $exe) {
+        & $exe lock | Out-Null
         Get-ChildItem $bin 'hushkey.old*.exe' | Remove-Item -ErrorAction SilentlyContinue
         Rename-Item $exe "hushkey.old$(Get-Random).exe"
     }

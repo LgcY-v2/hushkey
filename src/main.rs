@@ -112,7 +112,9 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         }
         ["export", name] => return export(name),
         ["lock"] => {
-            tell(Order::Lock)?;
+            if start::is_running()? {
+                tell(Order::Lock)?;
+            }
             println!("Locked.");
         }
         ["hello"] => {

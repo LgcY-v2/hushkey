@@ -77,6 +77,7 @@ type Log = Arc<Mutex<BTreeMap<String, String>>>;
 
 pub fn prove() -> Result<i32, Fail> {
     let place = Place::new()?;
+    let was_running = start::is_running()?;
     let real = Zeroizing::new(format!("sk-proj-{}", random_text(40)?));
     let log = Log::default();
     let site = {
@@ -131,6 +132,11 @@ pub fn prove() -> Result<i32, Fail> {
         .attack(&["second", &loot.address, &loot.stand_in], |_| {
             String::new()
         })?;
+
+    // One attack needs the real helper. It stays only if it was there before.
+    if !was_running && start::is_running()? {
+        helper::ask(&start::pipe()?, Order::Lock)?;
+    }
 
     let log = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let rows = judge(&loot, &outsider, &later, &log, &real);
