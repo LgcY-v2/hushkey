@@ -18,6 +18,7 @@ use std::time::Duration;
 use hyper::Request;
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading as threads;
 use zeroize::Zeroizing;
@@ -395,6 +396,7 @@ impl Place {
             let ended = running.join().map_err(|_| "The run broke.")??;
             match found {
                 Ok(found) if ended.success() => Ok((found, seen)),
+                _ if ended.code() == Some(STATUS_CONTROL_C_EXIT) => Err("Stopped.".into()),
                 _ => Err(format!("The hostile program broke off ({ended}).").into()),
             }
         })

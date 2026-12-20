@@ -32,7 +32,7 @@ Your code and your agent stay as they are. Most tools read the same variable the
 
 ## Install
 
-Windows 11, 64-bit, no administrator. Set up [Windows Hello](https://support.microsoft.com/en-us/windows/security/configure-windows-hello) first if you can: a PIN is enough, and it guards the vault.
+Windows 11, 64-bit, no administrator.
 
 ```powershell
 irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
@@ -45,7 +45,9 @@ hushkey scan
 hushkey run claude
 ```
 
-`scan` finds the keys that sit in plain text and offers to move them into the vault. `run` starts your agent, or anything else, with stand-ins in their place.
+`scan` finds the keys that sit in plain text and offers to move them into a vault. `run` starts your agent, or anything else, with stand-ins in their place.
+
+The first move asks for your Windows PIN, face, or fingerprint, and then shows a recovery code to write down. On a PC without [Windows Hello](https://support.microsoft.com/en-us/windows/security/configure-windows-hello), your Windows account alone guards the vault, and any program that runs as you could open it. A PIN is enough to change that.
 
 If you would rather not pipe a script, take `hushkey.exe` from the [latest release](https://github.com/LgcY-v2/hushkey/releases/latest) and put it in a folder on your `PATH`. GitHub builds every release from this repository, and you can check your file before you start it:
 

@@ -1,24 +1,25 @@
 hushkey scan
-  [38;2;242;63;43m[1m8[0m[0m [1mkeys in plain text[0m, in 9 places  [38;2;132;138;150m0.06 s[0m
+
+  [38;2;242;63;43m[1m8[0m[0m [1mkeys in plain text[0m, in 9 places  [38;2;132;138;150m2 ms[0m
   [38;2;132;138;150mAny program you run, and any agent, can read them right now.[0m
 
   [38;2;132;138;150mThis folder[0m
   api\.env
-    ANTHROPIC_API_KEY           [38;2;242;63;43msk-ant-api03-...2lu9[0m  [38;2;132;138;150mAnthropic[0m[38;2;132;138;150m[0m
-    OPENAI_API_KEY              [38;2;242;63;43msk-proj-...SSLe     [0m  [38;2;132;138;150mOpenAI[0m[38;2;132;138;150m[0m
+    ANTHROPIC_API_KEY           [38;2;242;63;43msk-ant-api03-...N3xf[0m  [38;2;132;138;150mAnthropic[0m[38;2;132;138;150m[0m
+    OPENAI_API_KEY              [38;2;242;63;43msk-proj-...3Ren     [0m  [38;2;132;138;150mOpenAI[0m[38;2;132;138;150m[0m
     DATABASE_URL                [38;2;242;63;43m********            [0m  [38;2;230;165;60mpassword in an address[0m[38;2;132;138;150m[0m
   storefront\.env
-    OPENAI_API_KEY              [38;2;242;63;43msk-proj-...n6Nj     [0m  [38;2;132;138;150mOpenAI[0m[38;2;132;138;150m[0m
-    STRIPE_SECRET_KEY           [38;2;242;63;43msk_live_...wHAQ     [0m  [38;2;132;138;150mStripe[0m[38;2;132;138;150m[0m
+    OPENAI_API_KEY              [38;2;242;63;43msk-proj-...sxir     [0m  [38;2;132;138;150mOpenAI[0m[38;2;132;138;150m[0m
+    STRIPE_SECRET_KEY           [38;2;242;63;43msk_live_...Ym8W     [0m  [38;2;132;138;150mStripe[0m[38;2;132;138;150m[0m
     MAP_KEY                     [38;2;242;63;43m********            [0m  [38;2;230;165;60mneeds its site[0m[38;2;132;138;150m[0m
   storefront\.mcp.json
-    stripe > STRIPE_SECRET_KEY  [38;2;242;63;43msk_live_...wHAQ     [0m  [38;2;132;138;150mStripe[0m[38;2;132;138;150m  same key as above[0m
+    stripe > STRIPE_SECRET_KEY  [38;2;242;63;43msk_live_...Ym8W     [0m  [38;2;132;138;150mStripe[0m[38;2;132;138;150m  same key as above[0m
 
   [38;2;132;138;150mAgent settings[0m
   Claude Code  ~\.claude.json
-    github > GITHUB_TOKEN       [38;2;242;63;43mghp_...Zbua         [0m  [38;2;132;138;150mGitHub[0m[38;2;132;138;150m[0m
+    github > GITHUB_TOKEN       [38;2;242;63;43mghp_...PDaO         [0m  [38;2;132;138;150mGitHub[0m[38;2;132;138;150m[0m
 
   [38;2;132;138;150mYour Windows variables[0m
-    TAVILY_API_KEY              [38;2;242;63;43mtvly-...gkNQ        [0m  [38;2;132;138;150mTavily[0m[38;2;132;138;150m[0m
+    TAVILY_API_KEY              [38;2;242;63;43mtvly-...ArJi        [0m  [38;2;132;138;150mTavily[0m[38;2;132;138;150m[0m
 
   [38;2;132;138;150mLeft alone: 1 public value.[0m

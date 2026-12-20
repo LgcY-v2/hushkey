@@ -15,6 +15,7 @@
     $new = Join-Path $bin 'hushkey.new.exe'
     New-Item -ItemType Directory -Force $bin | Out-Null
 
+    Write-Host "`n  Downloading Hushkey ..."
     Invoke-WebRequest "$From/hushkey.exe" -OutFile $new -UseBasicParsing
     $sum = (Invoke-WebRequest "$From/hushkey.exe.sha256" -UseBasicParsing).Content
     if ($sum -is [byte[]]) { $sum = [Text.Encoding]::ASCII.GetString($sum) }
