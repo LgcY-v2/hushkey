@@ -108,10 +108,9 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
     } else {
         let places: usize = found.places.iter().map(|p| p.found.len()).sum();
         let many = count(places, "place", "places");
-        let what = if keys == 1 {
-            "key in plain text"
-        } else {
-            "keys in plain text"
+        let (what, them) = match keys {
+            1 => ("key in plain text", "it"),
+            _ => ("keys in plain text", "them"),
         };
         println!(
             "  {} {}, in {many}  {time}",
@@ -120,7 +119,9 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
         );
         println!(
             "  {}",
-            quiet("Any program you run, and any agent, can read them right now.")
+            quiet(format!(
+                "Any program you run, and any agent, can read {them} right now."
+            ))
         );
     }
 
@@ -140,11 +141,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
         for place in places {
             println!("  {}", place.label);
             for f in &place.found {
-                let start = f.kind.provider().and_then(|p| {
-                    let starts = p.starts.iter().filter(|s| f.secret.starts_with(s.as_str()));
-                    starts.max_by_key(|s| s.len())
-                });
-                let masked = mask(&f.secret, start.map(String::as_str));
+                let masked = mask(&f.secret);
                 let again = if seen.insert(f.secret.as_str()) {
                     ""
                 } else {

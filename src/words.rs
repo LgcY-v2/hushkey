@@ -4,6 +4,8 @@ use std::fmt::{self, Display};
 use std::io::IsTerminal;
 use std::sync::LazyLock;
 
+use crate::providers::known_start;
+
 /// Vermilion, the color of the mark. It belongs to keys and to nothing else.
 const KEY: &str = "38;2;242;63;43";
 const QUIET: &str = "38;2;132;138;150";
@@ -50,16 +52,18 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
     format!("{number} {}", if number == 1 { one } else { many })
 }
 
-/// The public start of a key and its last four letters. A value without a
-/// known start shows only dots.
-pub fn mask(value: &str, start: Option<&str>) -> String {
-    let last = value.len().saturating_sub(4);
-    match start.filter(|s| !s.is_empty() && value.starts_with(*s)) {
-        Some(start) if value.is_char_boundary(last) && last >= start.len() + 12 => {
-            format!("{start}\u{2026}{}", &value[last..])
-        }
-        _ => "\u{2022}".repeat(8),
+/// What stands for a secret that says nothing about itself.
+pub const HIDDEN: &str = "********";
+
+/// The public start of a key and its last four letters. A value without a known
+/// start shows nothing. Plain characters, because PowerShell 5 breaks others in
+/// a pipe.
+pub fn mask(secret: &str) -> String {
+    let start = known_start(secret);
+    if start.is_empty() || !secret.is_ascii() || secret.len() < start.len() + 16 {
+        return HIDDEN.into();
     }
+    format!("{start}...{}", &secret[secret.len() - 4..])
 }
 
 /// Whether a person can read a question here and answer it.
@@ -73,12 +77,9 @@ mod tests {
 
     #[test]
     fn a_mask_shows_no_more_than_the_start_and_four_letters() {
-        assert_eq!(
-            mask("sk-proj-abcdefghijklmnop", Some("sk-proj-")),
-            "sk-proj-…mnop"
-        );
-        assert_eq!(mask("sk-proj-abcdefgh", Some("sk-proj-")), "••••••••");
-        assert_eq!(mask("abcdefghijklmnopqrstuvwxyz", None), "••••••••");
-        assert_eq!(mask("", Some("sk-")), "••••••••");
+        assert_eq!(mask("sk-proj-abcdefghijklmnop"), "sk-proj-...mnop");
+        assert_eq!(mask("sk-proj-abcdefgh"), HIDDEN);
+        assert_eq!(mask("abcdefghijklmnopqrstuvwxyz"), HIDDEN);
+        assert_eq!(mask(""), HIDDEN);
     }
 }

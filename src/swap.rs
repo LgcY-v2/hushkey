@@ -451,41 +451,6 @@ fn frame_length(head: &[u8]) -> Option<u64> {
     Some(bytes.iter().fold(0, |sum, b| sum << 8 | u64::from(*b)))
 }
 
-/// Public starts that SDKs check for. Only these are copied into a stand-in,
-/// because any other start could be part of the secret.
-const KNOWN_STARTS: &[&str] = &[
-    "sk-ant-api03-",
-    "sk-ant-",
-    "sk-proj-",
-    "sk-svcacct-",
-    "sk-or-v1-",
-    "sk_live_",
-    "sk_test_",
-    "rk_live_",
-    "rk_test_",
-    "sk-",
-    "github_pat_",
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "glpat-",
-    "hf_",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
-    "gsk_",
-    "lin_api_",
-    "ntn_",
-    "pplx-",
-    "r8_",
-    "re_",
-];
-
-pub fn known_start(key: &str) -> &'static str {
-    let known = KNOWN_STARTS.iter().filter(|s| key.starts_with(**s));
-    known.max_by_key(|s| s.len()).unwrap_or(&"")
-}
-
 /// A worthless token with the length and the public start of the real key and at
 /// least 22 random letters or digits (130 bits).
 pub fn make_stand_in(start: &str, length: usize) -> String {
@@ -507,6 +472,7 @@ pub fn make_stand_in(start: &str, length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::known_start;
 
     const REAL: &str = "sk-proj-REALREALREALREALREALREALREALREAL1234";
     const HOST: &str = "api.openai.com";

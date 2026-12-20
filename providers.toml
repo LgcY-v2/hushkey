@@ -9,9 +9,13 @@
 #   site_var the address differs per account and stands beside the key in this variable
 #   keys     the page where a person replaces the key
 
+# Beginnings that several services share. A stand-in keeps them, but they do not
+# say whose key it is.
+shared = ["sk-", "AIza"]
+
 [[provider]]
 name = "Anthropic"
-starts = ["sk-ant-"]
+starts = ["sk-ant-api03-", "sk-ant-"]
 vars = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
 hosts = ["api.anthropic.com"]
 places = ["header:x-api-key", "bearer"]
@@ -140,7 +144,7 @@ source = "https://huggingface.co/docs/huggingface_hub/package_reference/environm
 
 [[provider]]
 name = "Groq"
-starts = []
+starts = ["gsk_"]
 vars = ["GROQ_API_KEY"]
 hosts = ["api.groq.com"]
 places = ["bearer"]
@@ -176,7 +180,7 @@ source = "https://docs.perplexity.ai/docs/getting-started/quickstart"
 
 [[provider]]
 name = "Replicate"
-starts = []
+starts = ["r8_"]
 vars = ["REPLICATE_API_TOKEN"]
 hosts = ["api.replicate.com"]
 places = ["bearer"]

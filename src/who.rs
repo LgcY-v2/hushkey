@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::ask::file_name;
-use crate::swap::known_start;
+use crate::providers::known_start;
 
 /// A process that cannot be mistaken for a later one, because the open handle
 /// keeps Windows from using its number again.

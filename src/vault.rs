@@ -19,7 +19,9 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::ask::Person;
-use crate::swap::{Place, known_start};
+use crate::providers::known_start;
+use crate::swap::Place;
+use crate::words::{HIDDEN, mask};
 
 pub type Fail = Box<dyn std::error::Error + Send + Sync>;
 pub type Root = Zeroizing<[u8; 32]>;
@@ -644,10 +646,10 @@ pub fn check_name(name: &str) -> Result<(), Fail> {
 }
 
 fn hint(secret: &str, standing: Standing) -> String {
-    if standing == Standing::HandedOver || secret.len() < 20 || !secret.is_ascii() {
-        return "••••••••".into();
+    match standing {
+        Standing::HandedOver => HIDDEN.into(),
+        _ => mask(secret),
     }
-    format!("{}…{}", known_start(secret), &secret[secret.len() - 4..])
 }
 
 fn random(bytes: &mut [u8]) -> Result<(), Fail> {
@@ -886,7 +888,7 @@ mod tests {
         assert_eq!(*hello.touches.lock().unwrap(), 1);
         let text = home.text();
         assert!(!text.contains("FAKEFAKE") && !text.contains("windows-account"));
-        assert!(text.contains("sk-proj-…1234"));
+        assert!(text.contains("sk-proj-...1234"));
     }
 
     #[test]

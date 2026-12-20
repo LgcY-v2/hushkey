@@ -22,17 +22,34 @@ pub struct Provider {
     pub keys_page: String,
 }
 
-static PROVIDERS: LazyLock<Vec<Provider>> = LazyLock::new(|| {
+struct Known {
+    providers: Vec<Provider>,
+    /// Beginnings that several providers use.
+    shared: Vec<String>,
+}
+
+static KNOWN: LazyLock<Known> = LazyLock::new(|| {
     let document = Document::parse(include_str!("../providers.toml")).expect("checked by a test");
     let rows = document["provider"].as_array_of_tables();
-    rows.expect("checked by a test")
-        .iter()
-        .map(provider)
-        .collect()
+    let rows = rows.expect("checked by a test");
+    Known {
+        providers: rows.iter().map(provider).collect(),
+        shared: words(document.as_table(), "shared"),
+    }
 });
 
 pub fn all() -> &'static [Provider] {
-    &PROVIDERS
+    &KNOWN.providers
+}
+
+/// The public beginning of a key, which client libraries check for. Only these
+/// go into a stand-in, because any other beginning could be part of the secret.
+pub fn known_start(key: &str) -> &'static str {
+    let own = all().iter().flat_map(|p| &p.starts);
+    own.chain(&KNOWN.shared)
+        .filter(|start| key.starts_with(start.as_str()))
+        .max_by_key(|start| start.len())
+        .map_or("", String::as_str)
 }
 
 impl Provider {
@@ -78,18 +95,14 @@ pub fn find(var: &str, key: &str) -> Option<&'static Provider> {
     })
 }
 
+fn words(table: &Table, name: &str) -> Vec<String> {
+    let list = table.get(name).and_then(Item::as_array);
+    let texts = list.into_iter().flatten().filter_map(|v| v.as_str());
+    texts.map(Into::into).collect()
+}
+
 fn provider(row: &Table) -> Provider {
-    let words = |name: &str| -> Vec<String> {
-        row.get(name)
-            .and_then(Item::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(Into::into)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let words = |name: &str| words(row, name);
     let word = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
     Provider {
         name: word("name"),
@@ -135,6 +148,9 @@ mod tests {
         assert_eq!(name("sk-ant-api03-abc"), Some("Anthropic"));
         assert_eq!(name("sk-proj-abc"), Some("OpenAI"));
         assert_eq!(name("nothing-known"), None);
+        assert_eq!(known_start("sk-ant-api03-abc"), "sk-ant-api03-");
+        assert_eq!(known_start("sk-old-style"), "sk-");
+        assert_eq!(known_start("nothing-known"), "");
         assert_eq!(
             find("OPENAI_API_KEY", "sk-old-style").unwrap().name,
             "OpenAI"
