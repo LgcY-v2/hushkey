@@ -6,11 +6,13 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use memchr::memmem;
+
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
 use crate::scan::{Format, Pc};
 use crate::session::{Opened, RunOrder};
-use crate::swap::{names_in, replace_names};
+use crate::swap::{REFERENCE, names_in, replace_names};
 use crate::vault::Fail;
 
 /// What was left after the command.
@@ -67,6 +69,9 @@ pub fn run(
     })?;
     let folder = std::env::current_dir()?;
     let mut plan = Plan::new(&Pc::this()?, name, &folder, args, std::env::vars())?;
+    for line in &plan.unread {
+        eprintln!("hushkey: {line}");
+    }
     plan.names.extend(with.iter().cloned());
     plan.leave_sign_in(name, with);
 
@@ -175,6 +180,8 @@ struct Plan {
     variables: BTreeMap<String, String>,
     remove: Vec<String>,
     signs_in: BTreeSet<String>,
+    /// Files that Windows did not let us read. They may name a key.
+    unread: Vec<String>,
 }
 
 impl Plan {
@@ -202,13 +209,14 @@ impl Plan {
                 found.entry(slot.name).or_default().insert(slot.value);
             }
         });
-        if !unread.is_empty() {
-            return Err(unread
-                .into_iter()
-                .map(|(path, why)| format!("Could not read {}: {why}", path.display()))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into());
+        for (path, why) in unread {
+            let line = format!("Could not read {}: {why}", path.display());
+            match std::fs::read(&path) {
+                // A file that names no key has no say in whether a command starts.
+                Ok(bytes) if memmem::find(&bytes, REFERENCE.as_bytes()).is_none() => {}
+                Ok(_) => return Err(line.into()),
+                Err(_) => plan.unread.push(line),
+            }
         }
         for arg in args {
             add(arg);
@@ -437,6 +445,20 @@ mod tests {
             .insert("ANTHROPIC_API_KEY".into(), "their own".into());
         own.leave_sign_in("claude", &[]);
         assert!(own.remove.is_empty(), "a value without a name is theirs");
+    }
+
+    #[test]
+    fn a_broken_file_stops_a_run_only_if_it_names_a_key() {
+        let broken = r#"{ "servers": { "shop": "#;
+        let project = Project::new(&[(".env", "A=hushkey:A"), (".vscode/mcp.json", broken)]);
+        let plan = project.plan("", &[], &[]);
+        assert_eq!(plan.names, BTreeSet::from(["A".into()]));
+
+        let project = Project::new(&[(".mcp.json", r#"{ "env": "hushkey:B", "#)]);
+        let nothing = std::iter::empty();
+        let plan = Plan::new(&project.pc(), "test", &project.0, &[], nothing);
+        let error = plan.err().unwrap().to_string();
+        assert!(error.contains(".mcp.json"), "{error}");
     }
 
     #[test]
