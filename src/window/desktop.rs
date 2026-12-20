@@ -356,257 +356,361 @@ pub fn ask(sheet: &Sheet, input: HANDLE) -> Result<Reply> {
 }
 
 fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
-    let time = unsafe { GetLocalTime() };
-    let mut c = Control::default();
-    c.reduced = reduced();
-    c.frame.time = format!("{:02}:{:02}", time.wHour, time.wMinute);
-    let mut value = Zeroizing::new(String::with_capacity(clip::LIMIT));
-    let g = Graphics::new()?;
+    let graphics = Graphics::new()?;
     if cfg!(test) && input_desktop()? {
         return Err(fail());
     }
-    let win = Window::new()?;
-    let hwnd = win.0;
-    if matches!(sheet, Sheet::Recovery { .. }) {
-        // An agent that takes pictures of the screen must not read the code.
-        unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)? };
-    }
-    let mut dpi = unsafe { GetDpiForWindow(hwnd) };
-    let mut day = light();
-    let mut s = ui::render(&g, sheet, &c.frame, day, dpi)?;
+    let mut open = Open::new(sheet, &graphics, started)?;
     if !pipe::connected(input) {
         return Ok(no());
     }
-    win.arrange(&s, true)?;
-    win.present(&s)?;
-    let opened = now();
-    win.announce(&sheet.announcement(false));
-    let mut timer = 0;
-    let mut done = None;
+    open.show()?;
     #[cfg(test)]
-    unsafe {
-        assert_ne!(GetForegroundWindow(), hwnd);
-        assert!(IsWindowVisible(hwnd).as_bool());
-        PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0))?;
-        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(32), LPARAM(0))?;
-        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
-    }
+    tests::post_input(open.window.0)?;
     loop {
-        let interval = if c.animating() && c.frame.result.is_none() {
-            16
-        } else {
-            120
-        };
-        if interval != timer {
-            timer = interval;
-            if unsafe { SetTimer(Some(hwnd), 1, timer, None) } == 0 {
-                return Err(fail());
-            }
-        }
+        open.keep_time()?;
         let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) else {
-            let mut msg = MSG::default();
-            unsafe {
-                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                    return Ok(no());
-                }
-                if msg.message != WM_TIMER || msg.lParam.0 == 0 {
-                    DispatchMessageW(&msg);
-                }
+            if !next_message() {
+                return Ok(no());
             }
             continue;
         };
-        let clock = now();
-        let age = clock.saturating_sub(opened);
         if !pipe::connected(input) {
             return Ok(no());
         }
-        if let Some((action, end)) = done {
-            if clock >= end {
-                return Ok((action, value));
-            }
-            if matches!(event, Event::Exit) {
-                return Ok(no());
-            }
-            if matches!(event, Event::Paint) {
-                win.present(&s)?;
-            }
-            continue;
+        if let Some(reply) = open.handle(event)? {
+            return Ok(reply);
         }
-        let expired = matches!(sheet, Sheet::Ask(_)) && c.expire(clock.saturating_sub(started));
-        let refresh = matches!(event, Event::Refresh);
-        if matches!(event, Event::Exit) {
-            return Ok(no());
+    }
+}
+
+/// Waits for a message and passes it on. False once there will be no more.
+fn next_message() -> bool {
+    let mut msg = MSG::default();
+    unsafe {
+        if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+            return false;
         }
-        if expired || refresh {
-            c.interrupt();
-            win.release_capture();
-            dpi = unsafe { GetDpiForWindow(hwnd) };
-            day = light();
-            c.reduced = reduced();
-            s = ui::render(&g, sheet, &c.frame, day, dpi)?;
-            win.arrange(&s, false)?;
-            win.present(&s)?;
-            if expired {
-                win.announce(&sheet.announcement(true));
+        // A timer with an address calls it. Nobody here makes one.
+        if msg.message != WM_TIMER || msg.lParam.0 == 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+/// What an event did to the window.
+enum Change {
+    Nothing,
+    /// It looks different, and the person may have chosen something.
+    Look(Option<Action>),
+}
+
+/// An open window and everything the person did in it.
+struct Open<'a> {
+    sheet: &'a Sheet,
+    graphics: &'a Graphics,
+    surface: Surface<'a>,
+    window: Window,
+    dpi: u32,
+    light: bool,
+    timer: u32,
+    control: Control,
+    value: Zeroizing<String>,
+    /// When the question was asked, and when the window appeared.
+    started: u64,
+    opened: u64,
+    /// The answer, which stays on the window until this time.
+    done: Option<(Action, u64)>,
+}
+
+impl<'a> Open<'a> {
+    fn new(sheet: &'a Sheet, graphics: &'a Graphics, started: u64) -> Result<Self> {
+        let time = unsafe { GetLocalTime() };
+        let mut control = Control::default();
+        control.reduced = reduced();
+        control.frame.time = format!("{:02}:{:02}", time.wHour, time.wMinute);
+        let window = Window::new()?;
+        if matches!(sheet, Sheet::Recovery { .. }) {
+            // An agent that takes pictures of the screen must not read the code.
+            unsafe { SetWindowDisplayAffinity(window.0, WDA_EXCLUDEFROMCAPTURE)? };
+        }
+        let dpi = unsafe { GetDpiForWindow(window.0) };
+        let light = light();
+        Ok(Self {
+            sheet,
+            graphics,
+            surface: ui::render(graphics, sheet, &control.frame, light, dpi)?,
+            window,
+            dpi,
+            light,
+            timer: 0,
+            control,
+            value: Zeroizing::new(String::with_capacity(clip::LIMIT)),
+            started,
+            opened: 0,
+            done: None,
+        })
+    }
+
+    fn show(&mut self) -> Result<()> {
+        self.window.arrange(&self.surface, true)?;
+        self.window.present(&self.surface)?;
+        self.opened = now();
+        self.window.announce(&self.sheet.announcement(false));
+        Ok(())
+    }
+
+    /// Ticks fast while something moves, and slowly to notice a closed pipe.
+    fn keep_time(&mut self) -> Result<()> {
+        let moving = self.control.animating() && self.control.frame.result.is_none();
+        let interval = if moving { 16 } else { 120 };
+        if interval != self.timer {
+            self.timer = interval;
+            if unsafe { SetTimer(Some(self.window.0), 1, interval, None) } == 0 {
+                return Err(fail());
             }
-            continue;
         }
-        let ready = |stamp: u32, keyboard: bool, c: &Control| {
-            let lag = (clock as u32).wrapping_sub(stamp);
-            lag < 250
-                && c.ready(age.saturating_sub(lag as u64), keyboard)
-                && unsafe { GetForegroundWindow() == hwnd }
-                && input_desktop().unwrap_or(false)
+        Ok(())
+    }
+
+    /// Returns the reply once there is one.
+    fn handle(&mut self, event: Event) -> Result<Option<Reply>> {
+        let clock = now();
+        if let Some((action, end)) = self.done {
+            return match event {
+                _ if clock >= end => Ok(Some(self.reply(action))),
+                Event::Exit => Ok(Some(no())),
+                Event::Paint => self.window.present(&self.surface).map(|()| None),
+                _ => Ok(None),
+            };
+        }
+        let waited = clock.saturating_sub(self.started);
+        let change = match event {
+            Event::Exit => return Ok(Some(no())),
+            _ if matches!(self.sheet, Sheet::Ask(_)) && self.control.expire(waited) => {
+                self.refresh()?;
+                self.window.announce(&self.sheet.announcement(true));
+                return Ok(None);
+            }
+            Event::Refresh => return self.refresh().map(|()| None),
+            Event::Paint => return self.window.present(&self.surface).map(|()| None),
+            Event::Cancel if self.control.hold.is_none() => Change::Nothing,
+            Event::Lost | Event::Cancel => self.interrupt(),
+            Event::Tick => self.tick(clock),
+            Event::Pointer(msg, x, y, stamp) => self.pointer(msg, x, y, stamp, clock),
+            Event::Key(msg, key, flags, stamp) => self.key(msg, key, flags, stamp, clock),
         };
-        let mut action = None;
-        match event {
-            Event::Paint => {
-                win.present(&s)?;
-                continue;
-            }
-            Event::Refresh | Event::Exit => unreachable!(),
-            Event::Lost => c.interrupt(),
-            Event::Cancel => {
-                if c.hold.is_none() {
-                    continue;
-                }
-                c.interrupt()
-            }
-            Event::Tick => {
-                if c.clicked && !input_desktop().unwrap_or(false) {
-                    c.interrupt();
-                } else if !c.animating() {
-                    continue;
-                }
-                let active = c.hold.is_none_or(|h| continuous(hwnd, &s, dpi, h));
-                action = c.tick(age, active);
-            }
-            Event::Pointer(msg, x, y, stamp) => {
-                let target = hit(&s, dpi, x, y);
-                let holding = c.hold.is_some_and(|h| h.device == Device::Mouse);
-                if msg == WM_MOUSEMOVE {
-                    if holding && target != c.frame.pressed {
-                        c.release(age);
-                    } else if c.frame.hover == target {
-                        continue;
-                    }
-                    c.frame.hover = target;
-                } else if msg == WM_LBUTTONUP {
-                    if !holding {
-                        continue;
-                    }
-                    c.release(age);
-                } else if ready(stamp, false, &c) {
-                    if c.hold.is_some() {
-                        c.interrupt();
-                    }
-                    c.clicked = true;
-                    c.frame.focus = None;
-                    if let Some(a) = target {
-                        action = c.press(Device::Mouse, a, age);
-                        if c.hold.is_some_and(|h| h.device == Device::Mouse) {
-                            unsafe {
-                                SetCapture(hwnd);
-                            }
-                        }
-                    }
-                } else {
-                    continue;
-                }
-            }
-            Event::Key(msg, key, flags, stamp) => {
-                if msg == WM_KEYUP {
-                    if !c.hold.is_some_and(|h| h.device == Device::Key(key)) {
-                        continue;
-                    }
-                    c.release(age);
-                } else if ready(stamp, true, &c) && flags & (1 << 30) == 0 {
-                    match VIRTUAL_KEY(key) {
-                        VK_ESCAPE => action = Some(Action::No),
-                        VK_TAB => {
-                            let actions: Vec<_> = s.hits.iter().map(|a| a.0).collect();
-                            c.tab(&actions, down(VK_SHIFT));
-                            if let Some((_, title, sub)) = c
-                                .frame
-                                .choices(sheet)
-                                .iter()
-                                .find(|a| Some(a.0) == c.frame.focus)
-                            {
-                                win.announce(&format!("{title}. {sub}"));
-                            }
-                        }
-                        VK_SPACE | VK_RETURN if c.frame.focus.is_some() => {
-                            action = c.press(Device::Key(key), c.frame.focus.unwrap(), age);
-                        }
-                        VK_V if down(VK_CONTROL) && matches!(sheet, Sheet::Add { .. }) => {
-                            action = Some(Action::Paste)
-                        }
-                        _ if matches!(sheet, Sheet::Add { .. }) => {
-                            if type_key(&mut value, key, flags) {
-                                c.frame.filled = !value.is_empty();
-                                c.frame.focus = None;
-                                c.frame.notice = "";
-                            }
-                        }
-                        _ => continue,
-                    }
-                } else {
-                    continue;
-                }
-            }
+        let Change::Look(action) = change else {
+            return Ok(None);
+        };
+        if self.control.hold.is_none() {
+            self.window.release_capture();
         }
-        if c.hold.is_none() {
-            win.release_capture();
+        if let Some(action) = action
+            && let Some(reply) = self.act(action, clock)
+        {
+            return Ok(Some(reply));
         }
-        if let Some(a) = action {
-            match (sheet, a) {
-                (Sheet::Recovery { recovery }, Action::Copy) => {
-                    c.frame.notice = "";
-                    c.frame.copied = clip::copy(hwnd, recovery).is_some();
-                    if !c.frame.copied {
-                        c.frame.notice = "Clipboard unavailable. Write down the code or try again.";
-                    }
+        let frame = &self.control.frame;
+        ui::redraw(&mut self.surface, self.sheet, frame, self.light, self.dpi)?;
+        self.window.present(&self.surface)?;
+        Ok(None)
+    }
+
+    /// Measures and draws everything again. A hold does not survive it.
+    fn refresh(&mut self) -> Result<()> {
+        self.control.interrupt();
+        self.window.release_capture();
+        self.dpi = unsafe { GetDpiForWindow(self.window.0) };
+        self.light = light();
+        self.control.reduced = reduced();
+        let frame = &self.control.frame;
+        self.surface = ui::render(self.graphics, self.sheet, frame, self.light, self.dpi)?;
+        self.window.arrange(&self.surface, false)?;
+        self.window.present(&self.surface)
+    }
+
+    fn interrupt(&mut self) -> Change {
+        self.control.interrupt();
+        Change::Look(None)
+    }
+
+    fn reply(&mut self, action: Action) -> Reply {
+        (action, std::mem::take(&mut self.value))
+    }
+
+    fn age(&self, clock: u64) -> u64 {
+        clock.saturating_sub(self.opened)
+    }
+
+    /// Whether input from `stamp` is recent, and made while the person could
+    /// see this window in front.
+    fn ready(&self, stamp: u32, keyboard: bool, clock: u64) -> bool {
+        let lag = (clock as u32).wrapping_sub(stamp);
+        let age = self.age(clock).saturating_sub(lag as u64);
+        lag < 250
+            && self.control.ready(age, keyboard)
+            && unsafe { GetForegroundWindow() == self.window.0 }
+            && input_desktop().unwrap_or(false)
+    }
+
+    fn tick(&mut self, clock: u64) -> Change {
+        if self.control.clicked && !input_desktop().unwrap_or(false) {
+            self.control.interrupt();
+        } else if !self.control.animating() {
+            return Change::Nothing;
+        }
+        let (window, surface, dpi) = (self.window.0, &self.surface, self.dpi);
+        let hold = self.control.hold;
+        let held = hold.is_none_or(|hold| continuous(window, surface, dpi, hold));
+        Change::Look(self.control.tick(self.age(clock), held))
+    }
+
+    fn pointer(&mut self, msg: u32, x: i32, y: i32, stamp: u32, clock: u64) -> Change {
+        let target = hit(&self.surface, self.dpi, x, y);
+        let age = self.age(clock);
+        let mouse = |hold: Hold| hold.device == Device::Mouse;
+        let holding = self.control.hold.is_some_and(mouse);
+        match msg {
+            WM_MOUSEMOVE => {
+                if holding && target != self.control.frame.pressed {
+                    self.control.release(age);
+                } else if self.control.frame.hover == target {
+                    return Change::Nothing;
                 }
-                (Sheet::Add { .. }, Action::Paste) => {
-                    if let Some(paste) = clip::paste(hwnd) {
-                        value = paste;
-                        c.frame.filled = true;
-                        c.frame.focus = None;
-                        c.frame.notice = "Pasted. Choose Add key to save it.";
-                    } else {
-                        value.zeroize();
-                        c.frame.filled = false;
-                        c.frame.notice = "Paste one line of text, or type the key here.";
-                    }
-                }
-                (Sheet::Ask(q), Action::No | Action::Once | Action::Project) => {
-                    if a != Action::No
-                        && !matches!(a,Action::Once if !c.frame.expired)
-                        && !(a == Action::Project && q.project())
-                    {
-                        return Ok(no());
-                    }
-                    c.interrupt();
-                    c.frame.result = Some(a);
-                    c.frame.notice = "";
-                    if a != Action::No {
-                        c.frame.pressed = Some(a);
-                        c.frame.progress = 1.;
-                    }
-                    win.release_capture();
-                    done = Some((a, clock + 360));
-                }
-                (Sheet::Recovery { .. }, Action::Saved)
-                | (Sheet::Undo { .. }, Action::Restore)
-                | (Sheet::Account { .. }, Action::Account)
-                | (Sheet::Delete { .. }, Action::Delete)
-                | (Sheet::Export { .. }, Action::Export) => return Ok((a, value)),
-                (Sheet::Add { .. }, Action::Add) if !value.is_empty() => return Ok((a, value)),
-                _ => return Ok(no()),
+                self.control.frame.hover = target;
             }
+            WM_LBUTTONUP if holding => self.control.release(age),
+            WM_LBUTTONDOWN if self.ready(stamp, false, clock) => {
+                if self.control.hold.is_some() {
+                    self.control.interrupt();
+                }
+                self.control.clicked = true;
+                self.control.frame.focus = None;
+                let action = target.and_then(|a| self.control.press(Device::Mouse, a, age));
+                if self.control.hold.is_some_and(mouse) {
+                    unsafe { SetCapture(self.window.0) };
+                }
+                return Change::Look(action);
+            }
+            _ => return Change::Nothing,
         }
-        ui::redraw(&mut s, sheet, &c.frame, day, dpi)?;
-        win.present(&s)?;
+        Change::Look(None)
+    }
+
+    fn key(&mut self, msg: u32, key: u16, flags: u32, stamp: u32, clock: u64) -> Change {
+        let age = self.age(clock);
+        if msg == WM_KEYUP {
+            let this = |hold: Hold| hold.device == Device::Key(key);
+            if !self.control.hold.is_some_and(this) {
+                return Change::Nothing;
+            }
+            self.control.release(age);
+            return Change::Look(None);
+        }
+        let repeated = flags & (1 << 30) != 0;
+        if repeated || !self.ready(stamp, true, clock) {
+            return Change::Nothing;
+        }
+        let typing = matches!(self.sheet, Sheet::Add { .. });
+        match (VIRTUAL_KEY(key), self.control.frame.focus) {
+            (VK_ESCAPE, _) => return Change::Look(Some(Action::No)),
+            (VK_TAB, _) => self.focus_next(),
+            (VK_SPACE | VK_RETURN, Some(focus)) => {
+                return Change::Look(self.control.press(Device::Key(key), focus, age));
+            }
+            (VK_V, _) if typing && down(VK_CONTROL) => return Change::Look(Some(Action::Paste)),
+            _ if typing => {
+                if type_key(&mut self.value, key, flags) {
+                    self.filled("");
+                }
+            }
+            _ => return Change::Nothing,
+        }
+        Change::Look(None)
+    }
+
+    fn focus_next(&mut self) {
+        let actions: Vec<_> = self.surface.hits.iter().map(|hit| hit.0).collect();
+        self.control.tab(&actions, down(VK_SHIFT));
+        let frame = &self.control.frame;
+        let choices = frame.choices(self.sheet);
+        if let Some((_, title, sub)) = choices.iter().find(|c| Some(c.0) == frame.focus) {
+            self.window.announce(&format!("{title}. {sub}"));
+        }
+    }
+
+    /// The field for a key changed.
+    fn filled(&mut self, notice: &'static str) {
+        let frame = &mut self.control.frame;
+        frame.filled = !self.value.is_empty();
+        frame.focus = None;
+        frame.notice = notice;
+    }
+
+    /// Does what the person chose. Anything this sheet does not offer is a no.
+    fn act(&mut self, action: Action, clock: u64) -> Option<Reply> {
+        match (self.sheet, action) {
+            (Sheet::Recovery { recovery }, Action::Copy) => {
+                let copied = clip::copy(self.window.0, recovery).is_some();
+                self.control.frame.copied = copied;
+                self.control.frame.notice = match copied {
+                    true => "",
+                    false => "Clipboard unavailable. Write down the code or try again.",
+                };
+                None
+            }
+            (Sheet::Add { .. }, Action::Paste) => {
+                self.paste();
+                None
+            }
+            (Sheet::Ask(question), _) => {
+                let offered = match action {
+                    Action::No => true,
+                    Action::Once => !self.control.frame.expired,
+                    Action::Project => question.project(),
+                    _ => false,
+                };
+                if !offered {
+                    return Some(no());
+                }
+                self.settle(action, clock);
+                None
+            }
+            (Sheet::Recovery { .. }, Action::Saved)
+            | (Sheet::Undo { .. }, Action::Restore)
+            | (Sheet::Account { .. }, Action::Account)
+            | (Sheet::Delete { .. }, Action::Delete)
+            | (Sheet::Export { .. }, Action::Export) => Some(self.reply(action)),
+            (Sheet::Add { .. }, Action::Add) if !self.value.is_empty() => Some(self.reply(action)),
+            _ => Some(no()),
+        }
+    }
+
+    fn paste(&mut self) {
+        if let Some(text) = clip::paste(self.window.0) {
+            self.value = text;
+            self.filled("Pasted. Choose Add key to save it.");
+        } else {
+            self.value.zeroize();
+            self.control.frame.filled = false;
+            self.control.frame.notice = "Paste one line of text, or type the key here.";
+        }
+    }
+
+    /// Shows the answer for a moment, so that the person sees what they chose.
+    fn settle(&mut self, action: Action, clock: u64) {
+        self.control.interrupt();
+        let frame = &mut self.control.frame;
+        frame.result = Some(action);
+        frame.notice = "";
+        if action != Action::No {
+            frame.pressed = Some(action);
+            frame.progress = 1.;
+        }
+        self.window.release_capture();
+        self.done = Some((action, clock + 360));
     }
 }
 
@@ -629,6 +733,17 @@ pub(super) mod tests {
             assert_eq!(reply.0, Action::No);
             assert!(reply.1.is_empty());
         });
+    }
+
+    /// What a program can send to a window that is not its own.
+    pub(super) fn post_input(hwnd: HWND) -> Result<()> {
+        unsafe {
+            assert_ne!(GetForegroundWindow(), hwnd);
+            assert!(IsWindowVisible(hwnd).as_bool());
+            PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0))?;
+            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(32), LPARAM(0))?;
+            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+        }
     }
 
     pub(crate) fn hidden(test: impl FnOnce() + Send + 'static) {
