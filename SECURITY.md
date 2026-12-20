@@ -8,7 +8,7 @@ Keep details out of public issues, discussions, and pull requests.
 
 Include your Windows build, Hushkey version, the command with fake values, what you expected, and what happened.
 Leave out real keys, recovery codes, vault files, settings, and unedited logs.
-If a key may have escaped, revoke it at the provider, check recent use, and issue a new one.
+If a key may have escaped, replace it at the site it belongs to and look at what it was used for.
 
 ## What a stand-in protects
 
@@ -16,39 +16,43 @@ Run `cargo test` on Windows. The following checks use fake keys.
 
 | Check | What it covers |
 | --- | --- |
-| `stand_in_has_shape_but_no_secret` | A fresh stand-in differs from the original key. |
-| `swaps_only_for_its_host_and_place` | The Helper swaps a bearer token in the allowed header at the allowed host. |
-| `basic_password_is_swapped_and_both_forms_are_hidden` | The Helper also tracks the encoded Basic credential for replacement. |
-| `hides_the_key_at_every_split` | A literal key split across reply chunks becomes a stand-in. |
+| `a_request_carries_the_real_key_and_the_program_never_has_it` | The site gets the key. The program has a stand-in of the same length. |
+| `requests_that_must_not_carry_a_key` | Another site, another header, and a key of another service get nothing. |
+| `a_program_outside_the_run_gets_nothing` | A program that knows the address and the stand-in, but was started by someone else, is refused. |
+| `windows_starts_the_helper_and_nobody_gets_in` | A program that tries to open the real helper and its window from their first moment gets no rights over them. |
+| `a_key_is_deleted_or_replaced_only_after_a_yes` | Deleting or replacing a key asks first. |
+| `a_vault_changed_by_someone_else_sends_nothing` | A key whose site was changed in the file stays locked. |
+| `libraries_beside_the_exe_are_ignored` | A planted library is not loaded. |
+| `replies_that_repeat_the_key_are_cleaned` | A key that the site sends back becomes the stand-in again, also in compressed replies. |
+| `hides_the_key_at_every_split` | A key that arrives in pieces becomes the stand-in, wherever it is cut. |
 | `hides_the_key_in_common_encodings` | So does a key that comes back in base64, hex, URL, or JSON form. |
-| `windows_round_trip` | Windows can wrap a test value and open it with the matching RSA key. |
-| `software_is_not_passport` | The Microsoft software key provider fails the Passport identity check. |
-| `every_policy_is_required` | A missing or changed key policy stops the check. |
-| `silent_unlock_disqualifies_provider` | A Windows key that opens silently fails the presence check. |
-| `a_canceled_or_cached_open_releases_nothing` | Simulated cancellation or a failed presence check withholds the result. |
+| `windows_round_trip` | Windows locks a test value and opens it with the matching key. |
+| `software_is_not_passport` | A key kept by ordinary Windows software does not pass as a Windows Hello key. |
+| `every_policy_is_required` | A Windows Hello key with a missing or changed rule is not used. |
+| `silent_unlock_disqualifies_provider` | A key that opens without asking you is not used. |
+| `a_canceled_or_cached_open_releases_nothing` | A prompt you cancel, or one that Windows skips, opens nothing. |
 
 ## Where trust starts and ends, by design
 
-- For supported requests, the agent receives a stand-in, a placeholder for one run. The local Helper and the approved site receive the real key.
-- "Once" allows the program and its children to make requests until the run ends. They can access data, take actions, and incur charges at that site.
-- "This project" remembers the program you started, project folder, key, and site. A child shown for one request can change on the next run.
-- A key name can work like a stand-in within an authorized run. Check the rest of a file for unrecognized secrets before sharing it.
+- The agent gets a stand-in, which is worth nothing and dies with the run. Only the helper on this PC and the site you allowed get the real key.
+- "Once" allows the program, and what it starts, to use the key until the run ends. At that site they can do what the key allows, which can include spending money.
+- "This project" remembers the program you started, the folder, the key, and the site. The next run may start other programs in between.
+- Within a run you allowed, `hushkey:NAME` works like the stand-in. Before you share a file, look for secrets that `scan` did not know.
 - A site can return a secret in a form that Hushkey does not look for. It knows the key as it is and in base64, hex, URL, and JSON form. That cannot make an untrusted site safe.
-- Handover gives the program the real value for it to keep. This always requires a new decision. Export puts it on the clipboard. Undo may restore it to a file. Other programs, history, and backups may retain copies.
-- Moving an old key cannot recall copies. Rotate it at the provider.
-- The Helper uses plaintext in memory. The window handles keys you enter and can show a recovery code. An administrator or a program that can read or control the Helper, approval window, or Windows session is outside this protection.
+- A key set to `--as-it-is` goes to the program as the real value, and the program can keep it. Hushkey asks every time. `export` puts a key on the clipboard, and `undo` puts keys back into files, where other programs and backups can copy them.
+- Moving a key does not reach the copies made before. Replace it at the site it belongs to.
+- The helper has the real key in its memory while it works, and the window has the key you type and the recovery code it shows. Windows keeps other programs of yours out of both. It does not keep out an administrator, or a program that is part of Windows itself.
 - `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. Check a file you doubt with `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
 - With [Windows account protection alone](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), another program running as you can also open the vault.
 
 ## Windows Hello, by design
 
 The vault and each "ask every time" key use separate Windows keys.
-An open vault can serve more than one run. A separate key needs a fresh Windows approval for each unlock.
+An open vault serves every run until it locks. An "ask every time" key needs your PIN, face, or fingerprint for each request.
 Windows does not tie these keys to Hushkey. Another program that runs as you can ask Windows for the same approval in its own words. If you enter your PIN there, it can open the vault, and the prompt does not name the program. Without your PIN it gets nothing: on a test PC, silent requests, 1,213 tries during two real approvals, and PINs entered by code were all refused.
 Such a program can also delete the Windows key without asking. Then only the recovery code opens the vault.
 A recovery code is another way to open the vault. Keep it offline and away from the agent.
-It cannot replace a missing per-use Windows key. After a [destructive PIN reset](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/pin-reset) or a move to a new PC, you may need to replace those keys at the provider.
+It does not open "ask every time" keys. After a [PIN reset that deletes Windows Hello keys](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/pin-reset) or a move to a new PC, you may have to add those keys again.
 
-The automated tests use temporary software keys. They cannot establish that Windows asked a person.
-On a test PC with a PIN, run `hushkey hello-check`. Expect a real prompt and a final line confirming removal.
-Treat a missing prompt, a failed step, or a missing cleanup confirmation as a failed check.
+The automated tests use temporary keys of ordinary Windows software, so they cannot show that Windows asked a person.
+On a test PC with a PIN, run `hushkey hello-check`. It shows a real prompt, and its last line says that the test key was removed. Anything else is a failure.

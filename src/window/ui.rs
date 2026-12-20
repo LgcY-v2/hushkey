@@ -100,14 +100,8 @@ fn paint(
     let inner = width - 2. * PAD;
     let context = match sheet {
         Sheet::Ask(q) if q.waiting > 0 => format!("1 of {}", q.waiting.saturating_add(1)),
-        Sheet::Ask(_) => String::new(),
-        Sheet::Add { .. } => "Add a key".into(),
-        Sheet::Recovery { .. } => "Recovery".into(),
-        Sheet::Export { .. } => "Export".into(),
-        Sheet::Delete { by_new: true, .. } => "Replace".into(),
-        Sheet::Delete { .. } => "Delete".into(),
         Sheet::Account { .. } => "Vault setup".into(),
-        Sheet::Undo { .. } => "Undo".into(),
+        _ => String::new(),
     };
     if !context.is_empty() {
         s.place(
@@ -152,31 +146,21 @@ fn paint(
                 t.base,
                 if f.filled { t.warm } else { t.track },
             )?;
-            let label = if f.filled {
-                "••••••••••••"
-            } else {
-                "Type a key or paste it here"
+            let (label, ink, size) = match f.filled {
+                true => ("••••••••••••", t.ink, 20.),
+                false => ("Type a key or paste it here", t.quiet, 14.),
             };
-            s.place(
-                &s.text(
-                    &[(label, 450, if f.filled { t.ink } else { t.quiet }, false)],
-                    14.,
-                    inner,
-                    CENTER,
-                )?,
-                PAD,
-                y + 25.,
-            )?;
+            let label = s.text(&[(label, 450, ink, false)], size, inner, CENTER)?;
+            s.place(&label, PAD, y + 25.)?;
             (y + 22. + 50., "The value stays hidden while you enter it.")
         }
         Sheet::Account { .. } => {
-            let y = field(
+            let y = heading(
                 s,
                 t,
                 "Windows Hello is unavailable",
-                "You can lock this vault with your Windows account alone.",
-                "Apps running as you could unlock it, too.",
-                false,
+                "You can lock this vault with your Windows account alone.\n\
+                 Apps running as you could unlock it, too.",
             )?;
             (
                 y,
@@ -260,21 +244,13 @@ fn paint(
             rim,
         )?;
         let label = |ink, body| -> Result<()> {
-            let center = y + h / 2. + if selected { 1. } else { 0. };
-            let offset = if subtitle.is_empty() {
-                0.
-            } else {
-                (h - 38.) / 2.
-            };
-            s.place(
-                &s.text(&[(title, 600, ink, false)], 14., w, CENTER)?,
-                r.left,
-                center - offset,
-            )?;
-            if !subtitle.is_empty() {
-                s.place(&secondary(subtitle, body)?, r.left + 6., center + 10.)?;
+            let title = s.text(&[(title, 600, ink, false)], 14., w, CENTER)?;
+            if subtitle.is_empty() {
+                return s.place(&title, r.left, y + h / 2.);
             }
-            Ok(())
+            s.place(&title, r.left, y + 19.)?;
+            let subtitle = secondary(subtitle, body)?;
+            s.place(&subtitle, r.left + 6., y + 30. + subtitle.h / 2.)
         };
         label(
             if enabled || f.result == Some(action) {
@@ -284,8 +260,13 @@ fn paint(
             },
             t.body,
         )?;
-        if selected && f.progress > 0. {
-            s.clip(rect(r.left, y, w * f.progress, h));
+        let part = match f.result == Some(action) {
+            true => 1.,
+            false if selected => f.progress,
+            false => 0.,
+        };
+        if part > 0. {
+            s.clip(rect(r.left, y, w * part, h));
             s.card(r, 9., t.ink, t.ink, t.ink)?;
             label(t.base, t.paper)?;
             s.unclip();
@@ -309,6 +290,15 @@ fn paint(
     Ok((y + h + 12. + text.h + 17.).ceil())
 }
 
+fn heading(s: &Surface, t: Theme, title: &str, detail: &str) -> Result<f32> {
+    let inner = WIDTH - 2. * PAD;
+    let title = s.text(&[(title, 600, t.ink, false)], 19., inner, CENTER)?;
+    s.place(&title, PAD, 69.)?;
+    let detail = s.text(&[(detail, 400, t.body, false)], 14., inner, CENTER)?;
+    s.place(&detail, PAD, 88. + detail.h / 2.)?;
+    Ok(88. + detail.h + 22.)
+}
+
 fn field(
     s: &Surface,
     t: Theme,
@@ -318,16 +308,7 @@ fn field(
     secret: bool,
 ) -> Result<f32> {
     let inner = WIDTH - 2. * PAD;
-    s.place(
-        &s.text(&[(title, 600, t.ink, false)], 19., inner, CENTER)?,
-        PAD,
-        69.,
-    )?;
-    s.place(
-        &s.text(&[(detail, 400, t.body, false)], 14., inner, CENTER)?,
-        PAD,
-        98.,
-    )?;
+    let y = heading(s, t, title, detail)?;
     let value = s.text(
         &[(value, 550, t.ink, true)],
         if secret { 17. } else { 16. },
@@ -335,9 +316,9 @@ fn field(
         CENTER,
     )?;
     let height = value.h + 32.;
-    s.card(rect(PAD, 130., inner, height), 9., t.key, t.key, EDGE)?;
-    s.place(&value, PAD + 16., 130. + height / 2.)?;
-    Ok(130. + height + 24.)
+    s.card(rect(PAD, y, inner, height), 9., t.key, t.key, EDGE)?;
+    s.place(&value, PAD + 16., y + height / 2.)?;
+    Ok(y + height + 24.)
 }
 
 fn route(

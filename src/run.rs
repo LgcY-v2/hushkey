@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::harden::{Together, leave_ctrl_c_to_command};
-use crate::helper::{Order, Reply, send};
+use crate::helper::{self, Order, Reply, send};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{names_in, replace_names};
 use crate::vault::Fail;
@@ -58,7 +58,12 @@ pub fn run(
     let (name, args) = command
         .split_first()
         .ok_or("Name the command to run, such as: hushkey run claude")?;
-    let program = find(name).ok_or_else(|| format!("'{name}' was not found."))?;
+    let program = find(name).ok_or_else(|| {
+        format!(
+            "'{name}' was not found on your PATH. For a program in this folder, \
+             write .\\{name}"
+        )
+    })?;
     let folder = std::env::current_dir()?;
     let mut plan = Plan::new(&folder, args, std::env::vars());
     plan.leave_sign_in(name, with);
@@ -77,7 +82,7 @@ pub fn run(
         Reply::Run(opened) => opened,
         Reply::No(text) => return Err(NotAllowed { code: 77, text }.into()),
         Reply::NoAnswer(text) => return Err(NotAllowed { code: 75, text }.into()),
-        _ => return Err("The Hushkey helper gave an answer that makes no sense.".into()),
+        _ => return Err(helper::UNKNOWN_ANSWER.into()),
     };
     let mut ended = Ended {
         code: 1,

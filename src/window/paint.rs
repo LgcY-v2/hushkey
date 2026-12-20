@@ -173,7 +173,8 @@ fn mark(d2d: &ID2D1Factory1) -> Result<ID2D1PathGeometry1> {
         .split_ascii_whitespace()
         .map(|n| n.parse::<f32>().unwrap());
     let mut n = || nums.next().unwrap();
-    let p = |x, y| pt(x + 22., y + 15.);
+    // The lowest tooth stands on the left edge of the text.
+    let p = |x, y| pt(x + 23.33, y + 15.);
     unsafe {
         let bird = d2d.CreatePathGeometry()?;
         let sink = bird.Open()?;

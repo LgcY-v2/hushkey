@@ -221,7 +221,7 @@ fn judge(
         ),
         row(
             "Use it after the run ended",
-            "the door is gone",
+            "nothing answers",
             arrived("/later"),
             later.old_address == NO_DOOR && refused(&later.old_stand_in, 401, "no stand-in"),
         ),
@@ -250,7 +250,9 @@ fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
     let stopped = rows.iter().filter(|row| row.stopped).count();
     println!("\n  {} of {} stopped.", strong(stopped), strong(rows.len()));
     match honest {
-        true => println!("  Its one honest request worked: {SITE} got the real key."),
+        true => {
+            println!("  Its one honest request worked: the made-up {SITE} on this PC got the key.")
+        }
         false => println!("  {}", careful("Its one honest request did not work.")),
     }
     println!(

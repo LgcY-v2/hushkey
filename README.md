@@ -10,7 +10,7 @@
 
 Put `hushkey run` in front of your coding agent. It can use your API keys and never holds one.
 
-Windows 10 and 11. One file. No account, no server.
+Windows 11. One file. No account, no server.
 
 [Install](#install) &nbsp; [Try to steal a key](#try-to-steal-a-key) &nbsp; [What it does not stop](#what-it-does-not-stop) &nbsp; [Commands](#commands)
 
@@ -30,6 +30,12 @@ hushkey run claude
 ```
 
 `scan` finds the keys that sit in plain text and moves them into a vault. `run` starts your agent, or anything else, with stand-ins in their place.
+
+If you would rather not pipe a script, take `hushkey.exe` from the [latest release](https://github.com/LgcY-v2/hushkey/releases/latest) and put it in a folder on your `PATH`. GitHub builds every release from this repository, and you can check your file:
+
+```powershell
+gh attestation verify hushkey.exe --repo LgcY-v2/hushkey
+```
 
 ## What your agent sees
 
@@ -53,7 +59,7 @@ Nothing in the agent or your code changes. Tools read the same variable they alw
 
 `hushkey scan` reads the `.env` files in your folder, the settings of Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini, Copilot, and Windsurf, and the variables of your Windows account. It writes `hushkey:NAME` where each key stood and changes no other character. `hushkey undo` puts the keys back.
 
-## You decide, once
+## You allow each key
 
 <p align="center">
 <picture>
@@ -85,6 +91,7 @@ It ends with code 1 if anything gets through. It runs on every change to this re
 - **A fake Hushkey.** An agent can write to your user folder, so it could put another program in the place of `hushkey.exe` and wait for you to start it. Let your agent ask before it writes outside the project.
 - **A PIN prompt you did not start.** Windows shows the same prompt for every program, with a sentence the program chooses. One that runs as you can ask for Hushkey's key that way. Enter your PIN only right after you allowed something in Hushkey.
 - **Administrators,** and malware that was on your PC first.
+- **Keys outside the request headers.** A key that a program sends in the body of a request, or in a WebSocket message, stays a stand-in, and the site refuses it.
 - **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.
 
 ## Works with
@@ -94,10 +101,8 @@ Anything you can start from a terminal. Your `.env` files and settings keep nami
 | Started with `hushkey run` | How its requests get the key |
 |---|---|
 | Claude Code, Codex, and every tool they start | They inherit the stand-ins. Their own sign-in is left alone |
-| Node, Python, curl, git | Nothing to set up |
-| `gh` | Nothing to set up |
-| PowerShell | Through the address in `OPENAI_BASE_URL` and its like. It trusts no certificate that only one program knows |
-| Programs that bring their own certificates | Through that address too, if they let you set one |
+| Node, Python, curl, git, `gh` | Nothing to set up |
+| PowerShell, and programs with their own list of certificates | Send the request to the address in `OPENAI_BASE_URL`, or the variable like it for another service |
 
 `cargo test` runs each of these tools against a made-up site. 28 services are known by name, so their keys need no setup. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`. To teach it one for everybody, add [a block to `providers.toml`](CONTRIBUTING.md).
 
@@ -130,7 +135,7 @@ Anything you can start from a terminal. Your `.env` files and settings keep nami
 
 ## Coming from win-dpapi-agent-vault
 
-Hushkey is the next version of it. The first command moves the keys of your old vault over and leaves the old file where it is. `exec`, `set`, and `delete` still work. The Python version is under the tag [`v0`](https://github.com/LgcY-v2/hushkey/tree/v0).
+Hushkey is the next version of it. `hushkey scan` moves the keys of your old vault over and leaves the old file where it is. `exec`, `set`, and `delete` still work. The Python version is under the tag [`v0`](https://github.com/LgcY-v2/hushkey/tree/v0).
 
 One thing changed on purpose: `exec` used to give the program the real key. Now it gives a stand-in.
 
@@ -143,7 +148,7 @@ cargo build --release
 cargo test
 ```
 
-It needs [Rust](https://rustup.rs) and nothing else. Every release is built by GitHub from this repository, and you can check that: `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
+It needs [Rust](https://rustup.rs) with the C++ build tools that its installer offers. Tested on Windows 11 24H2 and newer. Nobody has tried Windows 10 yet, and a company proxy between your PC and the internet is not supported.
 
 How it works inside is in [DESIGN.md](DESIGN.md). What is protected, what is not, and how to report a problem is in [SECURITY.md](SECURITY.md).
 

@@ -199,7 +199,7 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         );
     }
     println!(
-        "  plain text keys  {} \u{2192} {}",
+        "  plain text keys  {} -> {}",
         strong(before),
         key(strong(after))
     );
@@ -266,11 +266,20 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
     for path in &undone.missing {
         println!("  {} {}", careful("Could not be changed:"), path.display());
     }
+    for name in &undone.gone {
+        println!(
+            "  {} {} is no longer in the vault, so hushkey:{name} still stands in its place.",
+            careful("Not put back:"),
+            key(name)
+        );
+    }
     println!(
         "  {}\n",
         quiet("The keys also stay in the vault. hushkey forget NAME removes one.")
     );
-    Ok(i32::from(!undone.missing.is_empty()))
+    Ok(i32::from(
+        !(undone.missing.is_empty() && undone.gone.is_empty()),
+    ))
 }
 
 /// Who used which key, newest last.
@@ -291,7 +300,7 @@ pub fn log(home: &Path) -> Result<(), Fail> {
         let at = line["at"].as_u64().unwrap_or_default();
         let who = match word("asker") {
             "" => word("program").to_owned(),
-            asker => format!("{asker} \u{203a} {}", word("program")),
+            asker => format!("{asker} > {}", word("program")),
         };
         println!(
             "  {}  {:<9}  {}  {}  {who}",

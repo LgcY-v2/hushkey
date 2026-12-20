@@ -26,7 +26,8 @@ const HELP: &str = "
   hushkey log               who used which key, and when
   hushkey lock              close the vault now
 
-  hushkey help COMMAND      options, and the commands for rare days
+  hushkey help COMMAND      options
+                            also: forget, export, hello, recover
 ";
 
 const MORE: [(&str, &str); 12] = [
@@ -69,7 +70,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "hello",
-        "hushkey hello\n\n  Locks the vault with Windows Hello, if it was made without it.",
+        "hushkey hello\n\n  Adds Windows Hello to a vault that was made without it.",
     ),
     (
         "recover",
@@ -122,7 +123,10 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         }
         ["recover"] => {
             tell(Order::Recover)?;
-            println!("{} Keep the new recovery code.", good("Open again."));
+            println!(
+                "{} Save the new recovery code from the window.",
+                good("The vault is open again.")
+            );
         }
         // Windows starts these.
         ["hatch", waiting, ..] => start::hatch(waiting, &args[2..])?,
@@ -130,8 +134,10 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         ["window"] => return Ok(window::serve()),
         ["hello-check"] => hello::check()?,
         [command, ..] => {
-            eprintln!("hushkey: '{command}' is not a command here, or it needs something else.");
-            eprintln!("{HELP}");
+            eprintln!(
+                "hushkey: '{command}' is not a command, or it needs a name after it. \
+                 See: hushkey help"
+            );
             return Ok(2);
         }
     }
@@ -218,6 +224,13 @@ fn run_command(mut command: &[String]) -> Result<i32, Fail> {
         command = rest;
     }
     let ended = run(&start::pipe()?, command, &with, |before| {
+        if before.names.is_empty() && before.missing.is_empty() && before.without_site.is_empty() {
+            eprintln!(
+                "hushkey: nothing here names a key from the vault, so {} starts as it is. \
+                 Find keys: hushkey scan",
+                command[0]
+            );
+        }
         for name in &before.missing {
             eprintln!("hushkey: {name} is not in the vault. Add it: hushkey add {name}");
         }
@@ -344,7 +357,7 @@ fn line(name: &str, entry: &Entry, width: usize) -> String {
 
 fn export(name: &str) -> Result<i32, Fail> {
     let Reply::Secret(secret) = tell(Order::Export { name: name.into() })? else {
-        return Err("The helper gave an answer that makes no sense.".into());
+        return Err(helper::UNKNOWN_ANSWER.into());
     };
     window::copy_key(&secret).ok_or("The clipboard is in use by another program. Try again.")?;
     println!("{name} is on the clipboard. It leaves no trace in the clipboard history.");

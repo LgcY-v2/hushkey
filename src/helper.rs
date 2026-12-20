@@ -79,6 +79,9 @@ pub enum Order {
     Lock,
 }
 
+pub const UNKNOWN_ANSWER: &str = "The helper answered in a way this version does not know. \
+                                  Run hushkey lock, then try again.";
+
 #[derive(Deserialize, Serialize)]
 pub enum Reply {
     Run(Opened),

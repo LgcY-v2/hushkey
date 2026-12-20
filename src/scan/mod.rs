@@ -45,7 +45,7 @@ impl Safe for InVault {
         };
         match self.ask(order)? {
             Reply::Name(name) => Ok(name),
-            _ => Err(nonsense()),
+            _ => Err(unknown()),
         }
     }
 
@@ -67,14 +67,14 @@ impl Safe for InVault {
         match self.ask(Order::LastChange)? {
             Reply::Change(None) => Ok(None),
             Reply::Change(Some(change)) => Ok(Some(serde_json::from_str(&change.details)?)),
-            _ => Err(nonsense()),
+            _ => Err(unknown()),
         }
     }
 
     fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail> {
         match self.ask(Order::GiveBack)? {
             Reply::Secrets(keys) => Ok(keys),
-            _ => Err(nonsense()),
+            _ => Err(unknown()),
         }
     }
 }
@@ -88,8 +88,8 @@ impl InVault {
     }
 }
 
-fn nonsense() -> Fail {
-    "The Hushkey helper gave an answer that makes no sense.".into()
+fn unknown() -> Fail {
+    helper::UNKNOWN_ANSWER.into()
 }
 
 pub struct NewKey {
@@ -550,6 +550,8 @@ pub struct Undone {
     /// Files that changed since. Only the keys were put back.
     pub newer: Vec<PathBuf>,
     pub missing: Vec<PathBuf>,
+    /// Keys that were forgotten since the scan.
+    pub gone: BTreeSet<String>,
 }
 
 /// Puts the keys of the last change back where their names stand now.
@@ -558,10 +560,15 @@ pub fn undo(safe: &mut dyn Safe) -> Result<Option<Undone>, Fail> {
         return Ok(None);
     };
     let keys = safe.give_back()?;
+    let names = change.files.iter().flat_map(|file| &file.names);
     let mut undone = Undone {
         same: 0,
         newer: Vec::new(),
         missing: Vec::new(),
+        gone: names
+            .filter(|&name| keys.iter().all(|(kept, _)| kept != name))
+            .cloned()
+            .collect(),
     };
     for file in change.files {
         let (path, format) = match &file.source {
