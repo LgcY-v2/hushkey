@@ -33,7 +33,7 @@ The vault's own key is protected by your Windows account. With Windows Hello it 
 
 ## Moving a key, and moving it back
 
-`hushkey scan` finds keys by position and changes only those bytes. First the key goes into the vault, with a list of the files that will change. Then each file is replaced in one step, and the old version stays beside it until the vault has shown that it can open the key. If the PC stops halfway, the key is in the file, in the vault, or in both, and `hushkey undo` finishes from the list.
+`hushkey scan` finds keys by position and changes only those bytes. First the key goes into the vault, with a list of the files that will change. Then each file is replaced in one step, and the old version stays beside it until the vault has shown that it can open the key. If the PC stops halfway, the key is in the file, in the vault, or in both, and `hushkey undo` finishes from the list. A key that undo could not write back exactly is not moved at all, and scan shows it as one that stays.
 
 `hushkey undo` follows one rule. A file that is as the move left it gets its old bytes back. In any other file, each `hushkey:NAME` that the move wrote becomes the key again, wherever that value stands by now. So it does not matter that an agent wrote its settings anew or that you added a line on top. The same words in an old chat stay words, and a reference that was in its place before the move stays one. `hushkey run` goes away from an MCP server once nothing in it names a key.
 
