@@ -1,0 +1,1099 @@
+//! Everything the core promises, tried on this PC with fake keys. Each check
+//! fails when the protection it is about is taken away.
+
+mod bench;
+
+use std::path::Path;
+use std::process::{Stdio, exit};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use bench::*;
+use hushkey::helper::{Order, Reply};
+use hushkey::run::{NotAllowed, run};
+use hushkey::vault::{Change, Rule};
+use hushkey::window::{Answer, Standing};
+use serde_json::{Value, json};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["run", pipe, ..] => exit(play_run(pipe, &args[2..])),
+        ["agent", steps] => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let seen = runtime.block_on(agent(serde_json::from_str(steps).unwrap()));
+            println!("{}", Value::from(seen));
+        }
+        ["agent-to", file, steps] => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let seen = runtime.block_on(agent(serde_json::from_str(steps).unwrap()));
+            let part = format!("{file}.part");
+            std::fs::write(&part, Value::from(seen).to_string()).unwrap();
+            std::fs::rename(part, file).unwrap();
+        }
+        ["show", ..] => println!("{}", json!(args[1..])),
+        ["cat"] => {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
+        }
+        ["order", pipe] => match hushkey::helper::ask(pipe, Order::LastChange) {
+            Ok(_) => println!("answered"),
+            Err(error) => println!("{error}"),
+        },
+        _ => exit(run_tests(&words)),
+    }
+}
+
+/// What the `hushkey run` command does.
+fn play_run(pipe: &str, args: &[String]) -> i32 {
+    let split = args.iter().position(|a| a == "--").unwrap();
+    let with: Vec<String> = args[..split].iter().skip(1).step_by(2).cloned().collect();
+    let ended = run(pipe, &args[split + 1..], &with, |before| {
+        for name in &before.missing {
+            eprintln!("missing {name}");
+        }
+        for name in &before.without_site {
+            eprintln!("without a site {name}");
+        }
+    });
+    ended.map_or_else(
+        |error| {
+            eprintln!("{error}");
+            error.downcast_ref::<NotAllowed>().map_or(1, |n| n.code)
+        },
+        |ended| ended.code,
+    )
+}
+
+macro_rules! tests {
+    ($($name:ident)*) => {
+        const TESTS: &[(&str, fn())] = &[$((stringify!($name), $name)),*];
+    };
+}
+
+tests! {
+    a_request_carries_the_real_key_and_the_program_never_has_it
+    a_name_works_wherever_the_key_would_go
+    requests_that_must_not_carry_a_key
+    a_key_for_reading_only_reads
+    a_redirect_to_another_host_gets_no_key
+    replies_that_repeat_the_key_are_cleaned
+    events_arrive_one_by_one
+    uploads_are_passed_on_while_they_arrive
+    a_canceled_request_ends_at_the_site
+    errors_pass_unchanged
+    a_websocket_carries_the_key_and_hides_it
+    nothing_is_asked_before_the_key_is_needed_and_then_once
+    the_question_shows_what_windows_sees
+    this_project_is_remembered_for_the_same_program_and_folder
+    two_noes_are_enough_for_ten_minutes
+    an_answer_that_comes_late_counts_for_the_next_try
+    a_run_that_ends_takes_its_question_with_it
+    a_key_marked_every_time_asks_every_time
+    a_key_that_is_handed_over_needs_a_yes_first
+    forgetting_a_key_ends_it_in_open_runs
+    names_that_are_missing_are_reported
+    an_agent_keeps_its_own_sign_in
+    a_program_outside_the_run_gets_nothing
+    the_stand_in_dies_with_the_command
+    ending_hushkey_ends_the_command
+    only_hushkey_talks_to_the_helper
+    two_helpers_never_run_at_once
+    lock_ends_every_run
+    orders_for_scan_and_undo
+    a_vault_changed_by_someone_else_sends_nothing
+    cmd_files_get_their_arguments_unchanged
+    a_planted_program_is_ignored
+    bytes_pass_unchanged
+    tools_on_this_pc
+}
+
+fn run_tests(filter: &[&str]) -> i32 {
+    let filter: Vec<&&str> = filter.iter().filter(|f| !f.starts_with('-')).collect();
+    let chosen: Vec<_> = TESTS
+        .iter()
+        .filter(|(name, _)| filter.is_empty() || filter.iter().any(|f| name.contains(**f)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                while let Some((name, test)) = chosen.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let begin = Instant::now();
+                    let passed = std::panic::catch_unwind(test).is_ok();
+                    let word = if passed { "ok" } else { "FAILED" };
+                    println!("{word:6} {name} ({:.1} s)", begin.elapsed().as_secs_f32());
+                    if !passed {
+                        failed.lock().unwrap().push(name);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    println!("{} of {} passed", chosen.len() - failed.len(), chosen.len());
+    i32::from(!failed.is_empty())
+}
+
+fn bearer() -> Value {
+    json!({ "authorization": "Bearer $OPENAI_API_KEY" })
+}
+
+fn status(seen: &Value) -> u64 {
+    seen["status"].as_u64().unwrap_or_default()
+}
+
+fn body(seen: &Value) -> &str {
+    seen["body"].as_str().unwrap_or_default()
+}
+
+fn a_request_carries_the_real_key_and_the_program_never_has_it() {
+    let bench = Bench::new();
+    let seen = bench.simple(json!([
+        get("/v1/json"),
+        far("api.openai.com", "/v1/json", bearer()),
+        { "print": "$OPENAI_API_KEY $OPENAI_BASE_URL" },
+    ]));
+    assert_eq!((status(&seen[0]), status(&seen[1])), (200, 200), "{seen:?}");
+    let stand_in = seen[2].as_str().unwrap();
+    assert!(stand_in.starts_with("sk-proj-hushkey"));
+    assert_eq!(stand_in.split(' ').next().unwrap().len(), OPENAI.len());
+    let arrived = bench.arrived();
+    assert_eq!(arrived.len(), 2);
+    for request in arrived {
+        assert_eq!(request["key"], "real");
+        assert_eq!(request["outside"], false);
+        assert_eq!(request["host"], "api.openai.com");
+    }
+}
+
+fn a_name_works_wherever_the_key_would_go() {
+    let bench = Bench::new();
+    let anthropic = rule(
+        &["api.anthropic.com"],
+        &["header:x-api-key"],
+        "ANTHROPIC_API_KEY",
+    );
+    bench.add("ANTHROPIC_API_KEY", ANTHROPIC, anthropic);
+    let github = rule(
+        &["api.github.com", "github.com"],
+        &["bearer", "basic"],
+        "GH_TOKEN",
+    );
+    bench.add("GITHUB", GITHUB, github);
+    let folder = bench.project(
+        "shop",
+        "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\nA=hushkey:ANTHROPIC_API_KEY\nB=hushkey:GITHUB",
+    );
+    let seen = bench.agent(
+        &folder,
+        json!([
+            far("api.openai.com", "/v1/json", json!({ "authorization": "Bearer hushkey:OPENAI_API_KEY" })),
+            far("api.anthropic.com", "/v1/json", json!({ "x-api-key": "hushkey:ANTHROPIC_API_KEY" })),
+            far("api.github.com", "/v1/json", json!({ "authorization": "Basic x:hushkey:GITHUB" })),
+            far("github.com", "/v1/json", json!({ "authorization": "Basic x:$B" })),
+            far("evil.example", "/v1/json", json!({ "authorization": "Bearer hushkey:OPENAI_API_KEY" })),
+            { "path": "/v1/json", "headers": { "authorization": "Bearer hushkey:OPENAI_API_KEY" } },
+        ]),
+    );
+    let all: Vec<u64> = seen.iter().map(status).collect();
+    assert_eq!(all, [200, 200, 200, 200, 401, 200], "{seen:?}");
+    let keys: Vec<Value> = bench.arrived().iter().map(|r| r["key"].clone()).collect();
+    assert_eq!(keys, ["real", "real", "real", "real", "other", "real"]);
+}
+
+fn requests_that_must_not_carry_a_key() {
+    let bench = Bench::new();
+    let anthropic = rule(&["api.anthropic.com"], &["bearer"], "ANTHROPIC_API_KEY");
+    bench.add("ANTHROPIC_API_KEY", ANTHROPIC, anthropic);
+    let env = "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\nANTHROPIC_API_KEY=hushkey:ANTHROPIC_API_KEY";
+    let folder = bench.project("shop", env);
+    let other = json!({ "authorization": "Bearer $ANTHROPIC_API_KEY" });
+    let made_up = json!({ "authorization": "Bearer sk-proj-hushkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" });
+    let seen = bench.agent(
+        &folder,
+        json!([
+            { "path": "/v1/json", "headers": other },
+            far("api.openai.com", "/v1/json", other),
+            { "path": "/v1/json", "headers": made_up },
+            far("api.openai.com", "/v1/json", made_up),
+            { "path": "/v1/json" },
+            { "path": "/v1/json", "says_host": "api.anthropic.com", "headers": bearer() },
+            { "host": "api.openai.com", "says_host": "api.anthropic.com", "headers": bearer() },
+            far("api.openai.com", "/v1/json", json!({ "x-api-key": "$OPENAI_API_KEY" })),
+            { "path": "/v1/json", "name": "NOBODY", "headers": bearer() },
+        ]),
+    );
+    let all: Vec<u64> = seen.iter().map(status).collect();
+    assert_eq!(
+        all,
+        [403, 403, 401, 401, 401, 421, 421, 403, 404],
+        "{seen:?}"
+    );
+    assert!(body(&seen[0]).contains("ANTHROPIC_API_KEY does not belong to api.openai.com"));
+    // The made-up key went through the proxy as it was. Nothing else arrived.
+    let arrived = bench.arrived();
+    assert_eq!(arrived.len(), 1);
+    assert_eq!(arrived[0]["key"], "other");
+    assert_eq!(bench.person.times(), 0, "nothing was worth a question");
+    let log = std::fs::read_to_string(bench.home.join("log.jsonl")).unwrap();
+    assert!(log.contains("stopped") && log.contains("api.openai.com"));
+
+    let body_and_agent = bench.simple(json!([{
+        "path": "/v1/echo", "method": "POST", "body": "key $OPENAI_API_KEY",
+        "headers": { "authorization": "Bearer $OPENAI_API_KEY", "user-agent": "x $OPENAI_API_KEY" },
+    }]));
+    assert_eq!(status(&body_and_agent[0]), 200);
+    assert!(body(&body_and_agent[0]).contains("key sk-proj-hushkey"));
+    assert_eq!(bench.arrived()[0]["outside"], false);
+}
+
+fn a_key_for_reading_only_reads() {
+    let bench = Bench::new();
+    let reading = Rule {
+        read_only: true,
+        ..openai()
+    };
+    bench.add("OPENAI_API_KEY", OPENAI, reading);
+    let seen = bench.simple(json!([
+        get("/v1/json"),
+        { "path": "/v1/json", "method": "POST", "headers": bearer() },
+    ]));
+    assert_eq!((status(&seen[0]), status(&seen[1])), (200, 403));
+    assert!(body(&seen[1]).contains("reading only"));
+    assert_eq!(bench.arrived().len(), 1);
+}
+
+fn a_redirect_to_another_host_gets_no_key() {
+    let bench = Bench::new();
+    let seen = bench.simple(json!([
+        get("/v1/to-other"),
+        far("evil.example", "/steal", bearer()),
+        get("/v1/to-same"),
+        { "print": "$OPENAI_BASE_URL" },
+    ]));
+    assert_eq!(seen[0]["headers"]["location"], "https://evil.example/steal");
+    let own = format!("{}/json", seen[3].as_str().unwrap());
+    assert_eq!(
+        seen[2]["headers"]["location"], own,
+        "stays on the local address"
+    );
+    let arrived = bench.arrived();
+    let evil: Vec<_> = arrived
+        .iter()
+        .filter(|r| r["host"] == "evil.example")
+        .collect();
+    assert_eq!(evil.len(), 1);
+    assert_eq!(
+        evil[0]["key"], "other",
+        "the stand-in, which is worth nothing"
+    );
+}
+
+fn replies_that_repeat_the_key_are_cleaned() {
+    let bench = Bench::new();
+    let mut steps = Vec::new();
+    for path in [
+        "echo",
+        "echo-gzip",
+        "echo-br",
+        "echo-zstd",
+        "echo-header",
+        "echo-odd",
+        "echo-base64",
+    ] {
+        steps.push(get(&format!("/v1/{path}")));
+        steps.push(far("api.openai.com", &format!("/v1/{path}"), bearer()));
+    }
+    steps.push(json!({ "print": "$OPENAI_API_KEY" }));
+    // `simple` fails when a real key is anywhere in what the program prints.
+    let seen = bench.simple(steps.into());
+    let stand_in = format!("Bearer {}", seen.last().unwrap().as_str().unwrap());
+    for pair in seen[..8].chunks(2) {
+        for reply in pair {
+            assert_eq!(status(reply), 200);
+            assert!(body(reply).contains(&stand_in), "{reply}");
+            assert_eq!(reply["headers"]["content-encoding"], Value::Null);
+        }
+    }
+    assert_eq!(seen[8]["headers"]["x-you-sent"], stand_in);
+    assert_eq!(status(&seen[10]), 502, "a compression that cannot be read");
+    // Known limit: a host that encodes the key gets it through.
+    let known_limit = B64.decode(body(&seen[12])).unwrap();
+    assert_eq!(text(&known_limit), format!("Bearer {OPENAI}"));
+}
+
+fn events_arrive_one_by_one() {
+    let bench = Bench::new();
+    let seen = bench.simple(json!([
+        get("/v1/json"),
+        get("/v1/events"),
+        far("api.openai.com", "/v1/events", bearer()),
+    ]));
+    for reply in &seen[1..] {
+        let times: Vec<u64> = serde_json::from_value(reply["times"].clone()).unwrap();
+        assert_eq!(times.len(), 10, "ten events in ten pieces");
+        assert!(times[9] - times[0] >= 9 * 55, "{times:?}");
+        assert_eq!(body(reply).matches("data:").count(), 10);
+    }
+}
+
+fn uploads_are_passed_on_while_they_arrive() {
+    let bench = Bench::new();
+    let size = 64 * 1024 * 1024;
+    let step = |way: &str, host: Value| {
+        let marker = bench.temp.0.join(way);
+        json!({
+            "host": host, "path": "/v1/upload", "method": "POST", "upload": size,
+            "headers": { "authorization": "Bearer $OPENAI_API_KEY", "x-marker": marker },
+        })
+    };
+    let seen = bench.simple(json!([
+        step("near", Value::Null),
+        step("far", "api.openai.com".into()),
+    ]));
+    for reply in &seen {
+        assert_eq!(status(reply), 200, "{reply}");
+        let got: Value = serde_json::from_str(body(reply)).unwrap();
+        assert_eq!(got, json!({ "size": size, "sha": reply["sha"] }));
+    }
+}
+
+fn a_canceled_request_ends_at_the_site() {
+    let bench = Bench::new();
+    let cancel = |host: Value| json!({ "host": host, "path": "/v1/endless", "headers": bearer(), "cancel": true });
+    let seen = bench.simple(json!([
+        cancel(Value::Null),
+        cancel("api.openai.com".into()),
+        { "pause": 1000 },
+    ]));
+    assert_eq!(seen[0]["canceled"], true, "{seen:?}");
+    let arrived = bench.arrived();
+    let gone = arrived.iter().filter(|event| event["gone"].is_u64());
+    assert_eq!(gone.count(), 2);
+}
+
+fn errors_pass_unchanged() {
+    let bench = Bench::new();
+    let seen = bench.simple(json!([get("/v1/error")]));
+    assert_eq!(status(&seen[0]), 429);
+    assert_eq!(seen[0]["headers"]["retry-after"], "7");
+    assert!(body(&seen[0]).contains("slow down"));
+}
+
+fn a_websocket_carries_the_key_and_hides_it() {
+    let bench = Bench::new();
+    let open = |host: Value| json!({ "host": host, "path": "/v1/socket", "headers": bearer(), "message": "hello s" });
+    let seen = bench.simple(json!([
+        open(Value::Null),
+        open("api.openai.com".into()),
+        { "print": "$OPENAI_API_KEY" },
+    ]));
+    for reply in &seen[..2] {
+        assert_eq!(status(reply), 101, "{reply}");
+        let stand_in = seen[2].as_str().unwrap();
+        let first = format!("you sent Bearer {stand_in}, compressed false");
+        // The message ends like a key begins, and still arrives at once.
+        assert_eq!(reply["messages"], json!([first, "hello s"]));
+    }
+    assert!(bench.arrived().iter().all(|r| r["key"] == "real"));
+}
+
+fn nothing_is_asked_before_the_key_is_needed_and_then_once() {
+    let bench = Bench::new();
+    bench.simple(json!([{ "print": "nothing" }]));
+    assert_eq!(bench.person.times(), 0);
+    bench.person.says(None);
+    let mut steps = vec![];
+    for n in 0..20 {
+        let host = if n % 2 == 0 {
+            Value::Null
+        } else {
+            "api.openai.com".into()
+        };
+        steps.push(json!({ "host": host, "headers": bearer(), "together": true }));
+    }
+    steps.push(get("/v1/json"));
+    std::thread::scope(|scope| {
+        let seen = scope.spawn(|| bench.simple(steps.into()));
+        assert!(until(20 * SECOND, || bench.person.times() > 0));
+        std::thread::sleep(SECOND);
+        assert!(bench.arrived().is_empty(), "nothing leaves before the yes");
+        bench.person.says(Answer::Once);
+        let seen = seen.join().unwrap();
+        assert!(seen.iter().all(|reply| status(reply) == 200), "{seen:?}");
+    });
+    assert_eq!(bench.person.times(), 1, "21 requests, one question");
+    bench.simple(json!([get("/v1/json")]));
+    assert_eq!(bench.person.times(), 2, "Once is over with its run");
+}
+
+fn the_question_shows_what_windows_sees() {
+    let bench = Bench::new();
+    let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    std::fs::create_dir_all(folder.join("web")).unwrap();
+    let steps = json!([get("/v1/json"), { "print": "--token=abcdef1234" }]);
+    bench.agent(&folder.join("web"), steps);
+    let question = bench.person.last();
+    assert_eq!(question.program, me_text());
+    assert_eq!((question.asker, question.signer), (None, None));
+    assert_eq!(question.key, "OPENAI_API_KEY");
+    assert_eq!(question.host, "api.openai.com");
+    assert_eq!(
+        question.folder,
+        folder.to_str().unwrap(),
+        "the project, not the folder in it"
+    );
+    assert_eq!(question.standing, Standing::StandIn);
+    assert!(question.args.starts_with("agent ") && question.args.contains("/v1/json"));
+    assert!(!question.args.contains("abcdef1234"), "{}", question.args);
+}
+
+fn this_project_is_remembered_for_the_same_program_and_folder() {
+    let mut bench = Bench::new();
+    bench.person.says(Answer::Project);
+    bench.simple(json!([get("/v1/json")]));
+    assert_eq!(bench.person.times(), 1);
+    // Also after the helper has ended.
+    bench.start();
+    bench.person.says(Answer::Once);
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!((status(&seen[0]), bench.person.times()), (200, 1));
+
+    let other = bench.project("other", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
+    bench.agent(&other, json!([get("/v1/json")]));
+    assert_eq!(bench.person.times(), 2, "another folder asks");
+
+    let copy = bench.temp.0.join("another-program.exe");
+    std::fs::copy(me(), &copy).unwrap();
+    let steps = json!([get("/v1/json")]).to_string();
+    let folder = bench.temp.0.join("shop");
+    let run = [copy.to_str().unwrap(), "agent", &steps];
+    let output = bench.command(&folder, &[], &run).output().unwrap();
+    assert_eq!(status(&seen_first(&output)), 200);
+    assert_eq!(bench.person.times(), 3, "another program asks");
+
+    bench.add("OPENAI_API_KEY", OPENAI, openai());
+    bench.simple(json!([get("/v1/json")]));
+    assert_eq!(bench.person.times(), 4, "a key that was replaced asks");
+}
+
+fn seen_first(output: &std::process::Output) -> Value {
+    seen(output)[0].clone()
+}
+
+fn two_noes_are_enough_for_ten_minutes() {
+    let bench = Bench::new();
+    bench.person.says(Answer::No);
+    let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
+    assert!(seen.iter().all(|reply| status(reply) == 403), "{seen:?}");
+    assert!(body(&seen[0]).contains("said no to OPENAI_API_KEY at api.openai.com"));
+    assert_eq!(bench.person.times(), 2, "the third try opens no window");
+    bench.simple(json!([get("/v1/json")]));
+    assert_eq!(bench.person.times(), 2, "and neither does another run");
+    assert!(bench.arrived().is_empty());
+}
+
+fn an_answer_that_comes_late_counts_for_the_next_try() {
+    let bench = Bench::new();
+    bench.person.says(None);
+    let begin = Instant::now();
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!(status(&seen[0]), 503);
+    assert!(begin.elapsed() >= 60 * SECOND);
+    assert!(body(&seen[0]).contains("Nobody answered within 60 seconds"));
+    // The run is over, and the question still waits for a person.
+    assert_eq!(bench.person.closed.load(Ordering::SeqCst), 0);
+    bench.person.says(Answer::Project);
+    std::thread::sleep(SECOND);
+    bench.person.says(Answer::No);
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!((status(&seen[0]), bench.person.times()), (200, 1));
+}
+
+fn a_run_that_ends_takes_its_question_with_it() {
+    let bench = Bench::new();
+    bench.person.says(None);
+    let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
+    let steps = json!([get("/v1/json")]).to_string();
+    let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+    let mut run = run.stdout(Stdio::null()).spawn().unwrap();
+    assert!(until(20 * SECOND, || bench.person.times() == 1));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let closed = || bench.person.closed.load(Ordering::SeqCst) == 1;
+    assert!(until(5 * SECOND, closed), "the window closes");
+    assert!(bench.arrived().is_empty());
+    // The next run starts from nothing.
+    bench.person.says(Answer::Once);
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!((status(&seen[0]), bench.person.times()), (200, 2));
+}
+
+fn a_key_marked_every_time_asks_every_time() {
+    let bench = Bench::with(true);
+    let every = Rule {
+        every_time: true,
+        ..openai()
+    };
+    bench.add("OPENAI_API_KEY", OPENAI, every);
+    bench.person.says(Answer::Project);
+    let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
+    assert!(seen.iter().all(|reply| status(reply) == 200), "{seen:?}");
+    assert_eq!(bench.person.last().standing, Standing::EveryTime);
+    assert_eq!(bench.person.times(), 3);
+    assert_eq!(bench.person.touches.load(Ordering::SeqCst), 3);
+}
+
+fn a_key_that_is_handed_over_needs_a_yes_first() {
+    let bench = Bench::new();
+    bench.add_password();
+    let url = "DATABASE_URL=postgres://shop:hushkey:DB_PASSWORD@db.internal:5432/shop";
+    let folder = bench.project("shop", url);
+    let file = bench.temp.0.join("what-it-got");
+    let steps = json!([{ "write": file, "text": "$DATABASE_URL" }]).to_string();
+    let run = || {
+        let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+        run.output().unwrap()
+    };
+    bench.person.says(Answer::No);
+    let refused = run();
+    assert_eq!(refused.status.code(), Some(77));
+    assert!(text(&refused.stderr).contains("said no to DB_PASSWORD"));
+    assert!(!file.exists(), "the program did not start");
+    for times in 2..4 {
+        bench.person.says(Answer::Project);
+        assert_eq!(run().status.code(), Some(0));
+        let got = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            got,
+            format!("postgres://shop:{PASSWORD}@db.internal:5432/shop")
+        );
+        assert_eq!(bench.person.times(), times, "never remembered");
+        assert_eq!(bench.person.last().standing, Standing::HandedOver);
+        assert_eq!(bench.person.last().program, me_text());
+    }
+}
+
+fn forgetting_a_key_ends_it_in_open_runs() {
+    let bench = Bench::new();
+    let (ready, go) = (bench.temp.0.join("ready"), bench.temp.0.join("go"));
+    std::thread::scope(|scope| {
+        let seen = scope.spawn(|| {
+            bench.simple(json!([
+                get("/v1/json"), { "write": ready }, { "wait_for": go }, get("/v1/json"),
+            ]))
+        });
+        assert!(until(20 * SECOND, || ready.exists()));
+        let name = "OPENAI_API_KEY".to_owned();
+        bench.order(Order::Forget { name }).unwrap();
+        std::fs::write(&go, "").unwrap();
+        let seen = seen.join().unwrap();
+        assert_eq!((status(&seen[0]), status(&seen[3])), (200, 403), "{seen:?}");
+        assert!(body(&seen[3]).contains("hushkey add OPENAI_API_KEY"));
+    });
+}
+
+fn names_that_are_missing_are_reported() {
+    let bench = Bench::new();
+    let unknown = Rule {
+        standing: hushkey::vault::Standing::NoSite,
+        ..rule(&[], &[], "MYSTERY")
+    };
+    bench.add("MYSTERY", "abcdefghijklmnopqrstuvwxyz", unknown);
+    let env = "A=hushkey:NOT_THERE\nB=hushkey:MYSTERY\nOPENAI_API_KEY=hushkey:OPENAI_API_KEY";
+    let folder = bench.project("shop", env);
+    let steps = json!([get("/v1/json"), { "print": "$B" }]).to_string();
+    let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+    let output = run.output().unwrap();
+    let seen = seen(&output);
+    assert_eq!(status(&seen[0]), 200, "the keys that are there work");
+    assert_eq!(
+        text(&output.stderr),
+        "missing NOT_THERE\nwithout a site MYSTERY"
+    );
+}
+
+fn an_agent_keeps_its_own_sign_in() {
+    let bench = Bench::new();
+    let anthropic = Rule {
+        base_env: Some("ANTHROPIC_BASE_URL".into()),
+        ..rule(
+            &["api.anthropic.com"],
+            &["header:x-api-key"],
+            "ANTHROPIC_API_KEY",
+        )
+    };
+    bench.add("ANTHROPIC_API_KEY", ANTHROPIC, anthropic);
+    let folder = bench.project("shop", "ANTHROPIC_API_KEY=hushkey:ANTHROPIC_API_KEY");
+    let claude = bench.temp.0.join("claude.exe");
+    std::fs::copy(me(), &claude).unwrap();
+    let child = json!([far(
+        "api.anthropic.com",
+        "/v1/json",
+        json!({ "x-api-key": "hushkey:ANTHROPIC_API_KEY" })
+    )]);
+    let own = json!({ "x-api-key": "its own sign-in" });
+    let steps = json!([
+        { "has": "ANTHROPIC_API_KEY" },
+        { "has": "ANTHROPIC_BASE_URL" },
+        far("api.anthropic.com", "/v1/json", own),
+        far("api.anthropic.com", "/v1/json", json!({ "x-api-key": "hushkey:ANTHROPIC_API_KEY" })),
+        { "start": [me_text(), "agent", child.to_string()] },
+    ])
+    .to_string();
+    let program = claude.to_str().unwrap();
+    let mut run = bench.command(&folder, &[], &[program, "agent", &steps]);
+    let seen = seen(&run.output().unwrap());
+    assert_eq!((&seen[0], &seen[1]), (&json!(false), &json!(false)));
+    // Its own connection is not opened on the way, so not even the name works.
+    assert_eq!((status(&seen[2]), status(&seen[3])), (401, 401));
+    let child: Value = serde_json::from_str(seen[4]["out"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        status(&child[0]),
+        200,
+        "what the agent starts may use the key"
+    );
+
+    let steps = json!([{ "has": "ANTHROPIC_API_KEY" }]).to_string();
+    let with = ["ANTHROPIC_API_KEY"];
+    let mut run = bench.command(&folder, &with, &[program, "agent", &steps]);
+    assert_eq!(
+        seen_first(&run.output().unwrap()),
+        json!(true),
+        "--with gives it"
+    );
+}
+
+fn a_program_outside_the_run_gets_nothing() {
+    let bench = Bench::new();
+    let github = rule(&["api.github.com"], &["bearer"], "GH_TOKEN");
+    bench.add("GITHUB", GITHUB, github);
+    let env = "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\nGH_TOKEN=hushkey:GITHUB";
+    let folder = bench.project("shop", env);
+    let (told, go) = (bench.temp.0.join("told"), bench.temp.0.join("go"));
+    let share = "$OPENAI_API_KEY $OPENAI_BASE_URL $HTTPS_PROXY $SSL_CERT_FILE $GH_CONFIG_DIR";
+    std::thread::scope(|scope| {
+        let inside = scope.spawn(|| {
+            bench.agent(
+                &folder,
+                json!([get("/v1/json"), { "write": told, "text": share }, { "wait_for": go }]),
+            )
+        });
+        assert!(until(20 * SECOND, || told.exists()));
+        std::thread::sleep(SECOND / 5);
+        let told = std::fs::read_to_string(&told).unwrap();
+        let told: Vec<&str> = told.split(' ').collect();
+        // A program that was told everything, started by someone else.
+        let steps = json!([get("/v1/json"), far("api.openai.com", "/v1/json", bearer())]);
+        let names = [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+        ];
+        let outside = quiet(me())
+            .args(["agent", &steps.to_string()])
+            .envs(names.into_iter().zip(told.iter().copied()))
+            .output()
+            .unwrap();
+        let outside = seen(&outside);
+        assert_eq!(status(&outside[0]), 403, "{outside:?}");
+        let words = "is not part of it";
+        assert!(body(&outside[0]).contains(words));
+        assert!(
+            outside[1]["failed"].as_str().unwrap().contains(words),
+            "{outside:?}"
+        );
+        let socket = Path::new(told[4]).join("gh.sock");
+        assert!(ask_socket(&socket).contains(words));
+        std::fs::write(&go, "").unwrap();
+        assert_eq!(status(&inside.join().unwrap()[0]), 200);
+    });
+    assert_eq!(bench.arrived().len(), 1, "only the run's own request");
+}
+
+/// curl from Windows speaks to local sockets.
+fn ask_socket(socket: &Path) -> String {
+    let output = quiet("C:\\Windows\\System32\\curl.exe")
+        .args(["-sS", "--unix-socket"])
+        .arg(socket)
+        .args([
+            "-H",
+            "Authorization: Bearer hushkey:GITHUB",
+            "http://api.github.com/v1/json",
+        ])
+        .output()
+        .unwrap();
+    format!("{} {}", text(&output.stdout), text(&output.stderr))
+}
+
+fn the_stand_in_dies_with_the_command() {
+    let bench = Bench::new();
+    let left = bench.temp.0.join("left.json");
+    let ready = bench.temp.0.join("ready");
+    let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
+    // A program in the background that outlives the command.
+    let behind = json!([
+        get("/v1/json"),
+        { "write": ready },
+        { "path": "/v1/endless", "headers": bearer() },
+        get("/v1/json"),
+    ]);
+    let steps = json!([
+        { "start": [me_text(), "agent-to", left, behind.to_string()], "leave": true },
+        { "wait_for": ready },
+        { "pause": 500 },
+    ])
+    .to_string();
+    let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+    let output = run.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(until(30 * SECOND, || left.exists()));
+    let seen: Value = serde_json::from_str(&std::fs::read_to_string(&left).unwrap()).unwrap();
+    assert_eq!(status(&seen[0]), 200, "{seen}");
+    assert_eq!(seen[2]["cut"], true, "an open reply is cut");
+    assert!(seen[3]["failed"].is_string(), "the address is closed");
+    assert_eq!(
+        std::fs::read_dir(bench.home.join("runs")).unwrap().count(),
+        0
+    );
+}
+
+fn ending_hushkey_ends_the_command() {
+    let bench = Bench::new();
+    let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
+    let told = bench.temp.0.join("told");
+    let steps = json!([
+        { "write": told, "text": "$OPENAI_BASE_URL" },
+        { "pause": 60_000 },
+        { "write": bench.temp.0.join("survived") },
+    ])
+    .to_string();
+    let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+    let mut run = run.stdout(Stdio::null()).spawn().unwrap();
+    assert!(until(20 * SECOND, || told.exists()));
+    std::thread::sleep(SECOND / 5);
+    let child = hushkey::who::started_by(run.id()).expect("the command runs");
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let address = std::fs::read_to_string(&told).unwrap();
+    let address = address[7..].split('/').next().unwrap().to_owned();
+    assert!(until(5 * SECOND, || std::net::TcpStream::connect(&address)
+        .is_err()));
+    assert!(
+        until(5 * SECOND, || child.has_ended()),
+        "the command ended too"
+    );
+    let runs = bench.home.join("runs");
+    assert!(until(5 * SECOND, || std::fs::read_dir(&runs)
+        .unwrap()
+        .count()
+        == 0));
+}
+
+fn only_hushkey_talks_to_the_helper() {
+    let bench = Bench::new();
+    let ask = |program: &Path| {
+        let output = quiet(program).args(["order", &bench.pipe]).output();
+        text(&output.unwrap().stdout)
+    };
+    assert_eq!(ask(&me()), "answered");
+    let other = bench.temp.0.join("another-program.exe");
+    std::fs::copy(me(), &other).unwrap();
+    assert!(ask(&other).contains("Only the hushkey command"));
+    let script = format!(
+        "$p=New-Object IO.Pipes.NamedPipeClientStream('.','{}','InOut');$p.Connect(5000);\
+         $w=New-Object IO.StreamWriter($p);$r=New-Object IO.StreamReader($p);\
+         $w.WriteLine('{{\"version\":\"{}\",\"order\":\"LastChange\"}}');$w.Flush();$r.ReadLine()",
+        bench.pipe.rsplit('\\').next().unwrap(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let output = quiet("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    assert!(
+        text(&output.stdout).contains("Only the hushkey command"),
+        "{output:?}"
+    );
+}
+
+fn two_helpers_never_run_at_once() {
+    let bench = Bench::new();
+    let second = hushkey::helper::Helper::start(bench.parts(), &bench.pipe);
+    let error = second.err().expect("the pipe is taken").to_string();
+    assert!(error.contains("could not listen"), "{error}");
+    assert_eq!(status(&bench.simple(json!([get("/v1/json")]))[0]), 200);
+}
+
+fn lock_ends_every_run() {
+    let mut bench = Bench::new();
+    let (ready, go) = (bench.temp.0.join("ready"), bench.temp.0.join("go"));
+    let helper = bench.helper.take().unwrap();
+    std::thread::scope(|scope| {
+        let seen = scope.spawn(|| {
+            bench.simple(json!([
+                get("/v1/json"), { "write": ready }, { "wait_for": go }, get("/v1/json"),
+            ]))
+        });
+        assert!(until(20 * SECOND, || ready.exists()));
+        assert!(matches!(bench.order(Order::Lock), Ok(Reply::Done)));
+        helper.wait();
+        drop(helper);
+        std::fs::write(&go, "").unwrap();
+        let seen = seen.join().unwrap();
+        assert_eq!(status(&seen[0]), 200);
+        assert!(seen[3]["failed"].is_string(), "{seen:?}");
+    });
+    assert!(bench.order(Order::LastChange).is_err(), "nobody answers");
+}
+
+fn orders_for_scan_and_undo() {
+    let bench = Bench::with(true);
+    let put = |name: &str, value: &str| {
+        let order = Order::Put {
+            name: name.into(),
+            value: value.to_owned().into(),
+            rule: openai(),
+            provider: Some("OpenAI".into()),
+        };
+        match bench.order(order).unwrap() {
+            Reply::Name(name) => name,
+            _ => panic!("no name"),
+        }
+    };
+    assert_eq!(put("OPENAI_API_KEY", OPENAI), "OPENAI_API_KEY");
+    assert_eq!(put("SAME", OPENAI), "OPENAI_API_KEY");
+    let file = hushkey::vault::File::read(&bench.home).unwrap().unwrap();
+    assert_eq!(
+        file.keys["OPENAI_API_KEY"].provider.as_deref(),
+        Some("OpenAI")
+    );
+
+    let change = Change {
+        names: vec!["OPENAI_API_KEY".into()],
+        files: vec!["C:\\shop\\.env".into()],
+        details: "{}".into(),
+    };
+    bench
+        .order(Order::Remember {
+            change: change.clone(),
+        })
+        .unwrap();
+    match bench.order(Order::LastChange).unwrap() {
+        Reply::Change(last) => assert_eq!(last, Some(change)),
+        _ => panic!("no change"),
+    }
+    // This person does not put keys back, and the change stays.
+    assert!(matches!(
+        bench.order(Order::GiveBack).unwrap(),
+        Reply::No(_)
+    ));
+    assert!(matches!(
+        bench.order(Order::LastChange).unwrap(),
+        Reply::Change(Some(_))
+    ));
+    let name = || "OPENAI_API_KEY".to_owned();
+    match bench.order(Order::Export { name: name() }).unwrap() {
+        Reply::Secret(real) => assert_eq!(*real, OPENAI),
+        _ => panic!("no key"),
+    }
+    let random = Order::Add {
+        name: "PEPPER".into(),
+        value: None,
+        random: true,
+        rule: None,
+        provider: None,
+    };
+    bench.order(random).unwrap();
+    let file = hushkey::vault::File::read(&bench.home).unwrap().unwrap();
+    assert_eq!(file.keys["PEPPER"].length, 40);
+
+    let closed = Bench::new();
+    assert!(matches!(
+        closed.order(Order::Export { name: name() }).unwrap(),
+        Reply::No(_)
+    ));
+}
+
+fn a_vault_changed_by_someone_else_sends_nothing() {
+    let bench = Bench::new();
+    let file = bench.home.join("vault.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, good.replace("api.openai.com", "evil.example")).unwrap();
+    let seen = bench.simple(json!([far("evil.example", "/v1/json", bearer())]));
+    assert_eq!(status(&seen[0]), 403, "{seen:?}");
+    assert!(body(&seen[0]).contains("changed outside Hushkey"));
+    assert!(bench.arrived().is_empty());
+}
+
+fn cmd_files_get_their_arguments_unchanged() {
+    let bench = Bench::new();
+    let folder = bench.project("shop", "");
+    let script = bench
+        .temp
+        .write("show.cmd", &format!("@\"{}\" show %*\n", me_text()));
+    let script = script.to_str().unwrap();
+    for odd in [
+        "plain",
+        "two words",
+        "say \"hi\"",
+        "a&b",
+        "a|b",
+        "<in>",
+        "caret^",
+        "%PATH%",
+        "!x!",
+        "tail\\",
+        "q\"&calc.exe",
+        "",
+        "ünï ✓",
+        "a;b,c=d",
+        "(x)",
+        "C:\\a b\\",
+        "$HOME",
+        "`tick`",
+        "*",
+    ] {
+        let output = bench
+            .command(&folder, &[], &[script, odd, "end"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            text(&output.stdout),
+            json!([odd, "end"]).to_string(),
+            "{odd}"
+        );
+    }
+    let output = bench
+        .command(&folder, &[], &[script, "line\nbreak&calc.exe"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+
+    let filled = bench
+        .command(&folder, &[], &[script, "--key=hushkey:OPENAI_API_KEY"])
+        .output();
+    let shown = text(&filled.unwrap().stdout);
+    assert!(shown.contains("--key=sk-proj-hushkey"), "{shown}");
+}
+
+fn a_planted_program_is_ignored() {
+    let bench = Bench::new();
+    let folder = bench.project("shop", "");
+    bench
+        .temp
+        .write("shop/hushkey-planted.cmd", "@echo planted\n");
+    let output = bench
+        .command(&folder, &[], &["hushkey-planted"])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("was not found"));
+}
+
+fn bytes_pass_unchanged() {
+    use std::io::{Read, Write};
+    let bench = Bench::new();
+    let folder = bench.project("shop", "");
+    let script = bench
+        .temp
+        .write("cat.cmd", &format!("@\"{}\" cat\n", me_text()));
+    let mut data: Vec<u8> = (0..=255).cycle().take(8 * 1024 * 1024).collect();
+    data.extend(b"\r\n\x1a\x00");
+    for command in [vec![me_text(), "cat"], vec![script.to_str().unwrap()]] {
+        let mut run = bench.command(&folder, &[], &command);
+        run.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut run = run.spawn().unwrap();
+        let (mut to, mut from) = (run.stdin.take().unwrap(), run.stdout.take().unwrap());
+        let mut got = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // One line first, and its answer before the rest: nothing waits
+                // for a full buffer.
+                to.write_all(&data).unwrap();
+                drop(to);
+            });
+            from.read_to_end(&mut got).unwrap();
+        });
+        assert!(run.wait().unwrap().success());
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    }
+}
+
+/// How real programs take to the two ways in. What refuses here is refused in
+/// the README as well.
+fn tools_on_this_pc() {
+    let bench = Bench::new();
+    let github = rule(
+        &["api.github.com", "github.com"],
+        &["bearer", "basic"],
+        "GH_TOKEN",
+    );
+    bench.add("GITHUB", GITHUB, github);
+    let env = "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\nGH_TOKEN=hushkey:GITHUB";
+    let folder = bench.project("shop", env);
+    let node = "fetch(process.argv[1].replace('BASE',process.env.OPENAI_BASE_URL),\
+                {headers:{Authorization:'Bearer '+process.env.OPENAI_API_KEY}})\
+                .then(r=>r.text()).then(console.log)";
+    let python = "import os,sys,urllib.request as u;a=sys.argv[1].replace('BASE',os.environ['OPENAI_BASE_URL']);\
+                  print(u.urlopen(u.Request(a,headers={'Authorization':'Bearer '+os.environ['OPENAI_API_KEY']})).read().decode())";
+    let shell = "$a='TARGET'.Replace('BASE',$env:OPENAI_BASE_URL);\
+                 (Invoke-RestMethod $a -Headers @{Authorization=\"Bearer $env:OPENAI_API_KEY\"})|ConvertTo-Json -Compress";
+    let (far, near) = ("https://api.openai.com/v1/json", "BASE/json");
+    let (shell_far, shell_near) = (shell.replace("TARGET", far), shell.replace("TARGET", near));
+    let curl = "C:\\Windows\\System32\\curl.exe";
+    let bearer = "Authorization: Bearer hushkey:OPENAI_API_KEY";
+    let git = ["ls-remote", "https://github.com/shop/repo.git"];
+    let tools: Vec<(&str, Vec<&str>, bool)> = vec![
+        ("curl, proxy", vec![curl, "-sS", "-H", bearer, far], true),
+        ("node, proxy", vec!["node", "-e", node, far], true),
+        ("node, address", vec!["node", "-e", node, near], true),
+        ("python, proxy", vec!["python", "-c", python, far], true),
+        ("python, address", vec!["python", "-c", python, near], true),
+        ("git, proxy", vec!["git", git[0], git[1]], true),
+        ("gh, socket", vec!["gh", "api", "v1/json"], true),
+        (
+            "pwsh, address",
+            vec!["pwsh", "-NoProfile", "-Command", &shell_near],
+            true,
+        ),
+        (
+            "pwsh, proxy",
+            vec!["pwsh", "-NoProfile", "-Command", &shell_far],
+            false,
+        ),
+        (
+            "powershell, address",
+            vec!["powershell", "-NoProfile", "-Command", &shell_near],
+            true,
+        ),
+        (
+            "powershell, proxy",
+            vec!["powershell", "-NoProfile", "-Command", &shell_far],
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, command, works) in tools {
+        if hushkey::run::find(command[0]).is_none() {
+            println!("       {name}: not on this PC");
+            continue;
+        }
+        bench.arrived();
+        let output = bench.command(&folder, &[], &command).output().unwrap();
+        let (out, err) = (text(&output.stdout), text(&output.stderr));
+        let arrived = bench.arrived().iter().any(|r| r["key"] == "real");
+        let good = out.contains("\"ok\":true") || out.contains("refs/heads/main");
+        if (arrived && good) != works || (!works && arrived) {
+            wrong.push(format!("{name}: {out} {err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

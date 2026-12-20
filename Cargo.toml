@@ -116,6 +116,13 @@ codegen-units = 16
 opt-level = 1
 incremental = true
 
+[dev-dependencies]
+futures-util = "0.3"
+
+[[test]]
+name = "core"
+harness = false
+
 [[example]]
 name = "window-states"
 path = "src/window/states.rs"

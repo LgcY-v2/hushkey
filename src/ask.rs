@@ -109,7 +109,9 @@ impl Person for AtThisPc {
 
 /// Tells a window that nobody needs its answer any more.
 #[derive(Default)]
-pub struct Stop(Mutex<(bool, Option<Box<dyn FnOnce() + Send>>)>);
+pub struct Stop(Mutex<(bool, Option<End>)>);
+
+type End = Box<dyn FnOnce() + Send>;
 
 impl Stop {
     pub fn set(&self) {

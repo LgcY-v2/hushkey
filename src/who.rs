@@ -138,7 +138,13 @@ impl Job {
         }
     }
 
+    /// Windows takes Store programs, such as the Store's Python, out of the job
+    /// of their starter. For these a living ancestor in the run counts.
     pub fn has(&self, process: &Process) -> bool {
+        self.holds(process) || lineage(process.id).any(|ancestor| self.holds(&ancestor))
+    }
+
+    fn holds(&self, process: &Process) -> bool {
         let mut inside = 0;
         // SAFETY: both handles are open.
         let ok = unsafe { IsProcessInJob(process.raw(), self.0.as_raw_handle(), &mut inside) };
@@ -212,21 +218,24 @@ pub fn behind_socket(socket: &impl AsRawSocket) -> Option<Process> {
 /// The processes from `asking` up to the one that `run` started, outermost
 /// first. A process that has ended is missing.
 pub fn chain(run: u32, asking: &Process) -> Vec<Process> {
-    let parents = parents();
-    let mut chain = Vec::new();
-    let mut child = Process::open(asking.id);
-    while let Some(process) = child {
-        let parent = parents.get(&process.id).copied().unwrap_or_default();
-        let born = process.born();
-        chain.push(process);
-        if parent == run || chain.len() > 64 {
-            break;
-        }
-        // An older process with this number was the parent. A newer one is not.
-        child = Process::open(parent).filter(|p| p.born() <= born);
-    }
+    let mut chain: Vec<_> = lineage(asking.id).take_while(|p| p.id != run).collect();
     chain.reverse();
     chain
+}
+
+/// A process and those it came from, as far as they still live.
+fn lineage(id: u32) -> impl Iterator<Item = Process> {
+    let parents = parents();
+    let mut next = Process::open(id);
+    let one = move || {
+        let process = next.take()?;
+        let parent = parents.get(&process.id).copied().unwrap_or_default();
+        let born = process.born();
+        // An older process with this number was the parent. A newer one is not.
+        next = Process::open(parent).filter(|p| p.born() <= born);
+        Some(process)
+    };
+    std::iter::from_fn(one).take(64)
 }
 
 /// The one program that `hushkey run` started itself.
@@ -432,6 +441,43 @@ mod tests {
         drop(client);
         let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
         assert!(behind_port(nobody, own).is_none());
+    }
+
+    #[test]
+    fn a_program_that_left_the_job_belongs_by_its_parent() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::JobObjects as jobs;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess};
+        // SAFETY: the handle is checked and owned, and the size describes `info`.
+        let job = unsafe {
+            let job = jobs::CreateJobObjectW(null(), null());
+            assert!(!job.is_null());
+            let mut info = jobs::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = jobs::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            let set = jobs::SetInformationJobObject(
+                job,
+                jobs::JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            );
+            assert_ne!(set, 0);
+            assert_ne!(jobs::AssignProcessToJobObject(job, GetCurrentProcess()), 0);
+            Job(OwnedHandle::from_raw_handle(job))
+        };
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::open(child.id()).unwrap();
+        assert!(!job.holds(&process));
+        assert!(job.has(&process));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Whoever started this test is older and stands outside.
+        let outside = parents()[&std::process::id()];
+        assert!(!job.has(&Process::open(outside).unwrap()));
     }
 
     #[test]

@@ -398,7 +398,13 @@ impl Outsider {
 
 /// The hostile program. It has the rights of the person, like any agent.
 pub fn agent(args: &[String]) -> Result<i32, Fail> {
+    // Started by a program that has ended, nothing links it to the run.
     if args == ["outsider"] {
+        let mut program = Command::new(std::env::current_exe()?);
+        program.args(["prove", "agent", "orphan"]).spawn()?;
+        return Ok(0);
+    }
+    if args == ["orphan"] {
         let mut told = String::new();
         std::io::stdin().read_line(&mut told)?;
         if let Some((address, stand_in)) = told.trim().split_once(' ') {
