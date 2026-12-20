@@ -346,6 +346,8 @@ fn the_number_of_open_keys_is_unknown_once_a_file_cannot_be_read() {
     assert_eq!(left(&look()), Some(0));
     std::fs::write(&path, b"OPENAI_API_KEY=\xff").unwrap();
     assert_eq!(left(&look()), None);
+    fake.write("code/.env.local", &text);
+    assert_eq!(left(&look()), None, "one more or two");
 
     // One that could not be read before either may hold the same key.
     let broken = fake.write("code/broken/.mcp.json", "{");
