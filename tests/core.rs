@@ -879,16 +879,15 @@ fn a_question_ends_with_the_key_it_is_about() {
     let of_password = bench.project("db", "URL=hushkey:DB_PASSWORD");
     person.lets_change.store(true, Ordering::SeqCst);
     person.is_late.store(true, Ordering::SeqCst);
-    for (name, value, rule) in [
-        ("OPENAI_API_KEY", NEWER, openai()),
-        (
-            "DB_PASSWORD",
-            "another password",
-            Rule {
-                standing: hushkey::vault::Standing::HandedOver,
-                ..rule(&[], &[], "DB_PASSWORD")
-            },
-        ),
+    let handed_over = Rule {
+        standing: hushkey::vault::Standing::HandedOver,
+        ..rule(&[], &[], "DB_PASSWORD")
+    };
+    for (name, change) in [
+        ("OPENAI_API_KEY", Some((NEWER, openai()))),
+        ("DB_PASSWORD", Some(("another password", handed_over))),
+        // Forgotten.
+        ("DB_PASSWORD", None),
     ] {
         person.says(None);
         let asked = person.times();
@@ -901,7 +900,10 @@ fn a_question_ends_with_the_key_it_is_about() {
             let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
             let output = scope.spawn(move || run.output().unwrap());
             assert!(until(20 * SECOND, || person.times() > asked));
-            bench.add(name, value, rule);
+            match change {
+                Some((value, rule)) => bench.add(name, value, rule),
+                None => drop(bench.order(Order::Forget { name: name.into() }).unwrap()),
+            }
             // The yes comes after the change.
             person.says(Answer::Project);
             let output = output.join().unwrap();
@@ -1266,7 +1268,10 @@ fn a_run_uses_the_proxy_of_the_person() {
             by_socks.to_vec(),
         ),
         (
-            vec![("HTTPS_PROXY", &http), ("NO_PROXY", "openai.com")],
+            vec![
+                ("HTTPS_PROXY", &http),
+                ("NO_PROXY", "shop.example openai.com"),
+            ],
             vec![by_http[1].clone()],
         ),
     ] {
@@ -1612,11 +1617,16 @@ fn a_helper_that_was_not_closed_at_birth_refuses() {
     let bench = Bench::with(false);
     let folder = bench.temp.0.to_str().unwrap();
     let pipe = bench.pipe.replace("test", "open");
-    let mut helper = quiet(me());
-    let helper = helper.args(["helper", folder, &pipe, "serve"]).output();
-    assert_eq!(helper.unwrap().status.code(), Some(1));
-    let error = std::fs::read_to_string(bench.temp.0.join("error")).unwrap();
-    assert!(error.contains("Windows starts the helper by itself"));
+    bench.temp.write("found", "");
+    // Started like any program, and then with one half of what it needs.
+    for how in ["serve", "only-closed", "only-policies"] {
+        let mut helper = quiet(me());
+        let helper = helper.args(["helper", folder, &pipe, how]).output();
+        assert_eq!(helper.unwrap().status.code(), Some(1), "{how}");
+        let error = std::fs::read_to_string(bench.temp.0.join("error")).unwrap();
+        let words = "Windows starts the helper by itself";
+        assert!(error.contains(words), "{how}: {error}");
+    }
 }
 
 fn libraries_beside_the_exe_are_ignored() {

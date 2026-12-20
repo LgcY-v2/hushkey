@@ -137,6 +137,7 @@ pub fn run(
 /// for a run inside the run, also when there is none.
 pub const OWN_PROXY: &str = "HUSHKEY_PROXY";
 
+/// `HTTP_PROXY` comes last. Claude Code uses it for https too, and curl does not.
 fn own_proxy() -> String {
     std::env::var(OWN_PROXY).unwrap_or_else(|_| {
         let names = ["HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"];

@@ -104,7 +104,7 @@ impl Roads {
     }
 
     /// The same roads, but through `proxy`, except to the hosts in `without`. Both
-    /// are written as in the variables that curl reads.
+    /// are written as in `HTTPS_PROXY` and `NO_PROXY`, with commas or spaces.
     pub fn through(&self, proxy: &str, without: &str) -> Result<Self, Fail> {
         if proxy.is_empty() {
             return Ok(self.clone());
@@ -118,7 +118,7 @@ impl Roads {
                         socks5://host:port.";
             return Err(text.into());
         }
-        let without = format!("127.0.0.1,localhost,{without}");
+        let without = format!("127.0.0.1,localhost,{without}").replace(' ', ",");
         let proxies = Matcher::builder().https(proxy).no(without).build();
         Ok(Self {
             proxies: Arc::new(proxies),

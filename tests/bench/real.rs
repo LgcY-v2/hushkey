@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hushkey::ask::{AtThisPc, Person, Stop};
-use hushkey::harden::{as_ordinary, is_administrator, start_ordinary};
+use hushkey::harden::{as_ordinary, is_administrator, protect_own, start_ordinary};
 use hushkey::helper::{self, Parts};
 use hushkey::roads::Roads;
 use hushkey::vault::{Vault, random_text};
@@ -163,11 +163,30 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
             rule: |_, _| Some(openai()),
         })
     };
+    match how {
+        "only-closed" => protect_own("D:P(A;;GA;;;SY)(A;;0x101001;;;OW)").unwrap(),
+        "only-policies" => take_policies(),
+        _ => {}
+    }
     let done = helper::main(parts, pipe);
     if let Err(error) = &done {
         note("error", error.to_string());
     }
     i32::from(done.is_err())
+}
+
+/// No extension points, and only Microsoft's libraries.
+fn take_policies() {
+    let policies = [
+        threads::ProcessExtensionPointDisablePolicy,
+        threads::ProcessSignaturePolicy,
+    ];
+    for policy in policies {
+        let on = 1u32;
+        // SAFETY: each of these policies is one 32-bit set of flags.
+        let ok = unsafe { threads::SetProcessMitigationPolicy(policy, (&raw const on).cast(), 4) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
 }
 
 fn dump_flags() -> u32 {
