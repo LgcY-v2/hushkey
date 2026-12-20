@@ -10,21 +10,18 @@ PARTS = ("license", "licence", "copying", "notice", "copyright")
 SAME = {"alloc-stdlib": "alloc-no-stdlib", "asn1-rs-impl": "asn1-rs"}
 
 
+def cargo(words):
+    command = ["cargo", *words.split(), "--locked"]
+    return subprocess.run(command, check=True, capture_output=True).stdout.decode()
+
+
 def crates():
     """Every crate that is built into the program, without those that only build or test it."""
-    command = "cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc"
-    found = json.loads(subprocess.run(command.split(), check=True, capture_output=True).stdout)
-    needs = {
-        node["id"]: [d["pkg"] for d in node["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
-        for node in found["resolve"]["nodes"]
-    }
-    own = found["resolve"]["root"]
-    inside, left = set(), [own]
-    while left:
-        if (crate := left.pop()) not in inside:
-            inside.add(crate)
-            left += needs[crate]
-    return [p for p in found["packages"] if p["id"] in inside - {own}]
+    tree = cargo("tree --target x86_64-pc-windows-msvc --edges normal --prefix none --format {p}")
+    inside = {tuple(line.split()[:2]) for line in tree.splitlines()}
+    found = json.loads(cargo("metadata --format-version 1"))["packages"]
+    # Only the program itself has no source.
+    return [p for p in found if p["source"] and (p["name"], f"v{p['version']}") in inside]
 
 
 def main():
@@ -33,7 +30,8 @@ def main():
     folders = {crate["name"]: Path(crate["manifest_path"]).parent for crate in found}
     for crate in sorted(found, key=lambda c: c["name"]):
         name = f"{crate['name']} {crate['version']} ({crate['license']})"
-        folder = folders[SAME.get(crate["name"], crate["name"])]
+        same = SAME.get(crate["name"])
+        folder = folders[same] if same else Path(crate["manifest_path"]).parent
         files = [f for f in sorted(folder.iterdir()) if f.is_file() and f.name.lower().startswith(PARTS)]
         if "MIT" in crate["license"] and " AND " not in crate["license"]:
             # Where there is a choice, MIT is the one that this program takes.
