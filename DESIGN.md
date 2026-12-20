@@ -43,7 +43,7 @@ The helper asks Windows which program made the request, who signed it, and what 
 
 You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. A program cannot make it up.
 
-The prompt of Windows Hello belongs to the window in front. Windows does not allow that for a window with more rights, such as an administrator's terminal, and would open the prompt behind it. There, Hushkey puts an invisible window of its own on top.
+The prompt of Windows Hello belongs to the window in front. Windows does not allow that for a window with more rights, such as an administrator's terminal, and would open the prompt behind it. There, Hushkey puts an invisible window of its own on top. When the prompt follows one of Hushkey's windows, that window passes on the right to come to the front as it closes, so the PIN goes into the prompt and not into the terminal. It closes only after the key or button is up, because Windows would give the repeats of a held key to the terminal.
 
 ## Choices and what they cost
 

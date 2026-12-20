@@ -52,7 +52,9 @@ impl Front {
             // SAFETY: the window and its messages stay on this thread.
             unsafe {
                 let mut at = RECT::default();
-                GetWindowRect(behind as HWND, &mut at);
+                if GetWindowRect(behind as HWND, &mut at) == 0 {
+                    GetWindowRect(GetDesktopWindow(), &mut at);
+                }
                 let window = CreateWindowExW(
                     // Nothing is ever drawn into a layered window like this one.
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
@@ -70,7 +72,8 @@ impl Front {
                 );
                 if !window.is_null() {
                     ShowWindow(window, SW_SHOWNA);
-                    // The command allowed this, so that the person can type at once.
+                    // The command or the window before this one allowed it, so that
+                    // the person can type at once.
                     if !cfg!(test) {
                         SetForegroundWindow(window);
                     }

@@ -11,6 +11,7 @@ use windows::{
         Foundation::*,
         Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
         System::{Console::*, Pipes::*, Threading::*},
+        UI::WindowsAndMessaging::AllowSetForegroundWindow,
     },
     core::{Error, PWSTR, Result},
 };
@@ -233,6 +234,14 @@ fn startup() -> Result<(HANDLE, HANDLE)> {
 pub fn connected(input: HANDLE) -> bool {
     let mut extra = 0;
     unsafe { PeekNamedPipe(input, None, 0, None, Some(&mut extra), None).is_ok() && extra == 0 }
+}
+
+/// Only the program in front may say who comes next. After an answer that may be
+/// the helper, with a Windows Hello prompt that has to get the keys.
+pub fn let_helper_follow(input: HANDLE) {
+    if let Ok(helper) = creator(input) {
+        let _ = unsafe { AllowSetForegroundWindow(helper) };
+    }
 }
 
 pub fn serve() -> i32 {

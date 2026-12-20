@@ -46,6 +46,7 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
             return Ok(no());
         };
         if let Some(reply) = open.handle(event)? {
+            pipe::let_helper_follow(input);
             return Ok(reply);
         }
     }
@@ -72,9 +73,14 @@ struct Open<'a> {
     /// When the question was asked, and when the window appeared.
     started: u64,
     opened: u64,
-    /// The answer, which stays on the window until this time.
+    /// The answer, which stays on the window until this time, and until the
+    /// hand has let go.
     done: Option<(Action, u64)>,
 }
+
+/// How long an answer stays on the window, and how long it waits for the hand.
+const SHOWN: u64 = 360;
+const HAND: u64 = 2000;
 
 impl<'a> Open<'a> {
     fn new(sheet: &'a Sheet, graphics: &'a Graphics, started: u64) -> Result<Self> {
@@ -115,7 +121,7 @@ impl<'a> Open<'a> {
 
     /// Ticks fast while something moves, and slowly to notice a closed pipe.
     fn keep_time(&mut self) -> Result<()> {
-        let moving = self.control.animating() && self.control.frame.result.is_none();
+        let moving = self.control.animating() || self.done.is_some();
         let interval = if moving { 16 } else { 120 };
         if interval != self.timer {
             self.timer = interval;
@@ -131,7 +137,9 @@ impl<'a> Open<'a> {
         let clock = now();
         if let Some((action, end)) = self.done {
             return match event {
-                _ if clock >= end => Ok(Some(self.reply(action))),
+                _ if clock >= end && (!hand_is_down() || clock >= end + HAND) => {
+                    Ok(Some((action, std::mem::take(&mut self.value))))
+                }
                 Event::Exit => Ok(Some(no())),
                 Event::Paint => self.window.present(&self.surface).map(|()| None),
                 _ => Ok(None),
@@ -159,10 +167,8 @@ impl<'a> Open<'a> {
         if self.control.hold.is_none() {
             self.window.release_capture();
         }
-        if let Some(action) = action
-            && let Some(reply) = self.act(action, clock)
-        {
-            return Ok(Some(reply));
+        if let Some(action) = action {
+            self.act(action, clock);
         }
         let frame = &self.control.frame;
         ui::redraw(&mut self.surface, self.sheet, frame, self.light, self.dpi)?;
@@ -186,10 +192,6 @@ impl<'a> Open<'a> {
     fn interrupt(&mut self) -> Change {
         self.control.interrupt();
         Change::Look(None)
-    }
-
-    fn reply(&mut self, action: Action) -> Reply {
-        (action, std::mem::take(&mut self.value))
     }
 
     fn age(&self, clock: u64) -> u64 {
@@ -312,8 +314,8 @@ impl<'a> Open<'a> {
     }
 
     /// Does what the person chose. Anything this sheet does not offer is a no.
-    fn act(&mut self, action: Action, clock: u64) -> Option<Reply> {
-        match (self.sheet, action) {
+    fn act(&mut self, action: Action, clock: u64) {
+        let answer = match (self.sheet, action) {
             (Sheet::Recovery { recovery }, Action::Copy) => {
                 let copied = clip::copy(self.window.0, recovery).is_some();
                 self.control.frame.copied = copied;
@@ -321,42 +323,29 @@ impl<'a> Open<'a> {
                     true => "",
                     false => "Clipboard unavailable. Write down the code or try again.",
                 };
-                None
+                return;
             }
-            (Sheet::Add { .. } | Sheet::Code { .. }, Action::Paste) => {
-                self.paste();
-                None
-            }
+            (Sheet::Add { .. } | Sheet::Code { .. }, Action::Paste) => return self.paste(),
             (Sheet::Ask(question), _) => {
                 let expired = self.control.frame.expired;
-                let action = match action {
-                    // Esc, and a No that came just too late.
-                    Action::No if expired => Action::Dismiss,
-                    action => action,
+                let answer = match action {
+                    // Also Esc, and a No that came just too late.
+                    Action::No | Action::Dismiss if expired => Action::Dismiss,
+                    Action::Once if !expired => action,
+                    Action::Project if question.project() => action,
+                    _ => Action::No,
                 };
-                let offered = match action {
-                    Action::No => true,
-                    Action::Dismiss => expired,
-                    Action::Once => !expired,
-                    Action::Project => question.project(),
-                    _ => false,
-                };
-                if !offered {
-                    return Some(no());
-                }
-                self.settle(action, clock);
-                None
+                return self.settle(answer, clock);
             }
             (Sheet::Recovery { .. }, Action::Saved)
             | (Sheet::Undo { .. }, Action::Restore)
             | (Sheet::Account { .. }, Action::Account)
             | (Sheet::Delete { .. }, Action::Delete)
-            | (Sheet::Export { .. }, Action::Export) => Some(self.reply(action)),
-            (_, Action::Add) if self.sheet.takes_text() && !self.value.is_empty() => {
-                Some(self.reply(action))
-            }
-            _ => Some(no()),
-        }
+            | (Sheet::Export { .. }, Action::Export) => action,
+            (_, Action::Add) if self.sheet.takes_text() && !self.value.is_empty() => action,
+            _ => Action::No,
+        };
+        self.done = Some((answer, clock));
     }
 
     fn paste(&mut self) {
@@ -384,6 +373,14 @@ impl<'a> Open<'a> {
             frame.progress = 1.;
         }
         self.window.release_capture();
-        self.done = Some((action, clock + 360));
+        self.done = Some((action, clock + SHOWN));
     }
+}
+
+/// Whether the key or button that chose may still be down. Windows would give
+/// its repeats to the window that comes next, which may be a terminal.
+fn hand_is_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_SPACE, VK_ESCAPE]
+        .into_iter()
+        .any(down)
 }
