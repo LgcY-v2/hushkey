@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::swap::{names_in, replace_names};
-use slots::{Edit, Spelling, apply};
+use slots::{Edit, Slot, Spelling, apply};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Change {
@@ -38,8 +38,33 @@ pub struct ChangedFile {
     strange: BTreeSet<PathBuf>,
 }
 
-/// The key, the field, and which of the references to that key in that field.
-type Reference = (String, String, usize);
+/// One `hushkey:NAME` in a file, told apart from others by the line it stands in.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Reference {
+    key: String,
+    field: String,
+    /// The fingerprint of the line.
+    line: String,
+    /// Which one of those that are the same up to here.
+    n: usize,
+}
+
+impl Reference {
+    fn is_in_field_of(&self, other: &Self) -> bool {
+        self.key == other.key && self.field == other.field
+    }
+
+    fn is_in_line_of(&self, other: &Self) -> bool {
+        self.is_in_field_of(other) && self.line == other.line
+    }
+}
+
+#[derive(PartialEq)]
+enum Whose {
+    Earlier,
+    Ours,
+    Unclear,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Begun {
@@ -121,20 +146,18 @@ impl ChangedFile {
             command.and_then(slots::Command::unwrap).is_some()
         };
         let is_wrapped = file.wrapped.iter().all(starts_through_us);
-        let mut seen = Seen::default();
-        for (field, slot) in reading.values() {
-            for (name, at) in references(&slot.value) {
+        let values = reading.values();
+        for ((_, slot), found) in values.iter().zip(file.references(&text, &values)) {
+            for (at, reference) in found {
                 let at = slot.place(&text, &at);
-                let is_ours = file
-                    .inverse
-                    .iter()
-                    .any(|patch| Some(&patch.at) == at.as_ref());
-                let reference = seen.next(name, &field);
-                if is_ours {
-                    file.ours.insert(reference);
-                } else if file.names.contains_key(name) {
-                    file.earlier.insert(reference);
-                }
+                let mut patches = file.inverse.iter();
+                let is_ours = patches.any(|patch| Some(&patch.at) == at.as_ref());
+                let list = if is_ours {
+                    &mut file.ours
+                } else {
+                    &mut file.earlier
+                };
+                list.insert(reference);
             }
         }
         let written = file.inverse.iter().filter_map(Patch::key).count();
@@ -142,6 +165,61 @@ impl ChangedFile {
             return Err("it has a spelling that Hushkey could not put back".into());
         }
         Ok((file, text))
+    }
+
+    /// The references to the keys of this file in each of its values.
+    fn references(
+        &self,
+        text: &str,
+        values: &[(String, Slot)],
+    ) -> Vec<Vec<(Range<usize>, Reference)>> {
+        let mut seen = BTreeMap::new();
+        let mut in_value = |(field, slot): &(String, Slot)| {
+            let mut all = references(&slot.value);
+            all.retain(|(name, _)| self.names.contains_key(*name));
+            let line = all.first().map(|_| fingerprint(line(text, &slot.at)));
+            let number = |(name, at): (&str, Range<usize>)| {
+                let mut reference = Reference {
+                    key: name.to_owned(),
+                    field: field.clone(),
+                    line: line.clone().unwrap_or_default(),
+                    n: 0,
+                };
+                let count = seen.entry(reference.clone()).or_insert(0);
+                *count += 1;
+                reference.n = *count;
+                (at, reference)
+            };
+            all.into_iter().map(number).collect()
+        };
+        values.iter().map(&mut in_value).collect()
+    }
+
+    /// Who wrote a reference that stands in the file now. `all` are all of them.
+    fn whose(&self, this: &Reference, all: &[&Reference]) -> Whose {
+        let in_field = |other: &&Reference| other.is_in_field_of(this);
+        let in_line = |other: &&Reference| other.is_in_line_of(this);
+        let earlier: Vec<_> = self.earlier.iter().filter(in_field).collect();
+        if earlier.is_empty() {
+            return Whose::Ours;
+        }
+        let now = all.iter().copied().filter(in_field).count();
+        if !self.ours.iter().any(|ours| in_field(&ours)) && now <= earlier.len() {
+            return Whose::Earlier;
+        }
+        let before = self.earlier.iter().filter(in_line).count();
+        let written = self.ours.iter().filter(in_line).count();
+        match (before, written) {
+            // A line that is new or changed. It can be an earlier one if one is missing.
+            (0, 0) if earlier.iter().all(|earlier| all.contains(earlier)) => Whose::Ours,
+            (0, 0) => Whose::Unclear,
+            (_, 0) => Whose::Earlier,
+            (0, _) => Whose::Ours,
+            // Lines that are the same. With one of them gone, nothing says which is left.
+            _ if all.iter().copied().filter(in_line).count() != before + written => Whose::Unclear,
+            _ if self.earlier.contains(this) => Whose::Earlier,
+            _ => Whose::Ours,
+        }
     }
 
     /// The text of `now` with the keys back in it, and what stays there.
@@ -158,15 +236,27 @@ impl ChangedFile {
         let mut text = Zeroizing::new(now.to_owned());
         let mut all = values(now).map_err(|why| format!("{why} Repair it first."))?;
         let (mut deleted, mut unfit) = (BTreeSet::new(), BTreeSet::new());
-        let mut seen = Seen::default();
-        for index in 0..all.len() {
-            let (field, slot) = &all[index];
+        let mut unclear = BTreeSet::new();
+        let found = self.references(now, &all);
+        let found: Vec<Vec<&Reference>> = found
+            .iter()
+            .map(|value| value.iter().map(|(_, reference)| reference).collect())
+            .collect();
+        let everywhere = found.concat();
+        for (index, found) in found.iter().enumerate() {
+            let slot = &all[index].1;
+            let mut found = found.iter();
             let (mut edits, mut names) = (Vec::new(), Vec::new());
             let wanted = replace_names(&slot.value, |at| {
                 let name = &slot.value[at.clone()];
                 let (name, version) = self.names.get_key_value(name)?;
-                if self.earlier.contains(&seen.next(name, field)) {
-                    return None;
+                match self.whose(found.next()?, &everywhere) {
+                    Whose::Earlier => return None,
+                    Whose::Unclear => {
+                        unclear.insert(name);
+                        return None;
+                    }
+                    Whose::Ours => {}
                 }
                 let Some((now, key)) = keys.get(name) else {
                     deleted.insert(name);
@@ -198,15 +288,6 @@ impl ChangedFile {
                 _ => unfit.extend(names),
             }
         }
-        // With one of them gone, nothing says which one is left.
-        let is_unclear = |name: &String| {
-            let mut ours = self.ours.iter().filter(|(ours, ..)| ours == name);
-            ours.any(|(name, field, n)| {
-                let left = seen.count(name, field);
-                let is_earlier = |n| self.earlier.contains(&(name.clone(), field.clone(), n));
-                left < *n && (1..=left).any(is_earlier)
-            })
-        };
         let mut stay = Vec::new();
         for name in self.names.keys() {
             let in_values = || -> usize { all.iter().map(|(_, s)| count(&s.value, name)).sum() };
@@ -214,7 +295,7 @@ impl ChangedFile {
                 "because you deleted the key"
             } else if unfit.contains(name) {
                 "because Hushkey cannot write this key there safely. Put it there yourself"
-            } else if is_unclear(name) {
+            } else if unclear.contains(name) {
                 "because Hushkey cannot tell whether it was there before the move"
             } else if count(&text, name) > in_values() {
                 "in a comment or a setting that Hushkey does not change"
@@ -313,22 +394,11 @@ impl ChangedFile {
     }
 }
 
-/// Counts the references to each key in each field.
-#[derive(Default)]
-struct Seen(BTreeMap<(String, String), usize>);
-
-impl Seen {
-    fn next(&mut self, name: &str, field: &str) -> Reference {
-        let place = (name.to_owned(), field.to_owned());
-        let count = self.0.entry(place.clone()).or_default();
-        *count += 1;
-        (place.0, place.1, *count)
-    }
-
-    fn count(&self, name: &str, field: &str) -> usize {
-        let place = (name.to_owned(), field.to_owned());
-        self.0.get(&place).copied().unwrap_or_default()
-    }
+/// The whole lines that a value stands in, without the space around them.
+fn line<'a>(text: &'a str, at: &Range<usize>) -> &'a str {
+    let start = text[..at.start].rfind('\n').map_or(0, |end| end + 1);
+    let end = text[at.end..].find('\n').map_or(text.len(), |n| at.end + n);
+    text[start..end].trim()
 }
 
 /// Every `hushkey:NAME` in a value: the name, and where all of it stands.

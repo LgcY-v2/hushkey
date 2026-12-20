@@ -1523,6 +1523,7 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
     let url = "DATABASE_URL=postgres://hushkey:Abcdef123@db/app\n";
     let headers = r#"{"servers":{"a":{"env":{"DB_PASSWORD":"Abcdef123"},"headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}}"#;
     let twice = "DB_PASSWORD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n";
+    let noted = "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n";
     let projects = r#"{"projects":{"a":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}},"b":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"Abcdef123"}}}},"c":{}}}"#;
     let third = r#""c":{"mcpServers":{"s":{"url":"https://x.test","headers":{"DB_PASSWORD":"hushkey:DB_PASSWORD"}}}}"#;
     let cases = [
@@ -1570,7 +1571,7 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
                 &third.replace("hushkey:DB_PASSWORD", "Abcdef123"),
             ),
         ),
-        // The same field twice, and one that gets a second reference.
+        // The same field twice.
         (
             JSON,
             headers,
@@ -1583,11 +1584,27 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
             twice.replace("Abcdef123", "hushkey:DB_PASSWORD") + "PORT=1\n",
             twice.to_owned() + "PORT=1\n",
         ),
+        // The same field twice, and then in another order, or with only one of them.
         (
             ENV,
-            two,
-            "OTHER=hushkey:DB_PASSWORD,hushkey:DB_PASSWORD\n".to_owned(),
-            "OTHER=hushkey:DB_PASSWORD,Abcdef123\n".to_owned(),
+            noted,
+            "DB_PASSWORD=hushkey:DB_PASSWORD # moved\nDB_PASSWORD=hushkey:DB_PASSWORD # kept\n"
+                .to_owned(),
+            "DB_PASSWORD=Abcdef123 # moved\nDB_PASSWORD=hushkey:DB_PASSWORD # kept\n".to_owned(),
+        ),
+        (
+            ENV,
+            noted,
+            "DB_PASSWORD=hushkey:DB_PASSWORD # moved\n".to_owned(),
+            "DB_PASSWORD=Abcdef123 # moved\n".to_owned(),
+        ),
+        // The line that the move wrote has another comment now.
+        (
+            ENV,
+            noted,
+            "DB_PASSWORD=hushkey:DB_PASSWORD # new\nDB_PASSWORD=hushkey:DB_PASSWORD # kept\n"
+                .to_owned(),
+            "DB_PASSWORD=Abcdef123 # new\nDB_PASSWORD=hushkey:DB_PASSWORD # kept\n".to_owned(),
         ),
         // A user with our name.
         (
@@ -1694,16 +1711,38 @@ fn undo_names_the_wrapper_of_a_copied_server() {
     assert!(undone.stay[0].contains("in front of b"));
 }
 
-/// Of two references in one field, the older one is gone.
+/// A key in the wrong line would look like a file that is as before.
 #[test]
 fn undo_names_a_reference_that_it_cannot_tell_apart() {
-    let old = "DB_PASSWORD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n";
-    let (_fake, mut safe, path, _) = moved(ENV, old);
-    let left = "DB_PASSWORD=hushkey:DB_PASSWORD\n";
-    std::fs::write(&path, left).unwrap();
-    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
-    assert!(undone.stay[0].contains("cannot tell"));
-    assert_eq!(read(&path), left);
+    let reference = "hushkey:DB_PASSWORD";
+    let cases = [
+        // One of two lines that look the same is gone, whichever was first.
+        (
+            "DB_PASSWORD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
+            format!("DB_PASSWORD={reference}\n"),
+        ),
+        (
+            "DB_PASSWORD=Abcdef123\nDB_PASSWORD=hushkey:DB_PASSWORD\n",
+            format!("DB_PASSWORD={reference}\n"),
+        ),
+        // The earlier line and the new one were both written anew.
+        (
+            "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
+            format!("DB_PASSWORD={reference} # a\nDB_PASSWORD={reference} # b\n"),
+        ),
+        // A second reference beside an earlier one.
+        (
+            "OTHER=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
+            format!("OTHER={reference},{reference}\n"),
+        ),
+    ];
+    for (old, left) in cases {
+        let (_fake, mut safe, path, _) = moved(ENV, old);
+        std::fs::write(&path, &left).unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+        assert!(undone.stay[0].contains("cannot tell"), "{left}");
+        assert_eq!(read(&path), left);
+    }
 }
 
 /// Only its first line would move, and the key would stay.
