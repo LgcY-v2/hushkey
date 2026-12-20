@@ -18,8 +18,8 @@ The helper loads only libraries that Microsoft signed, writes no crash dumps, an
 
 ## What happens to a request
 
-1. `hushkey run` reads the `hushkey:NAME` entries in the folder's `.env` files and agent settings, and asks the helper for a stand-in for each. A stand-in has the key's beginning and length. In between stands the word `hushkey`, so that nobody takes it for a real key, and then random letters.
-2. The helper opens a port on `127.0.0.1` for this run only. It serves two ways in: an address for each key, such as `OPENAI_BASE_URL`, and an HTTPS proxy with a certificate that only this command trusts. `gh` accepts neither and gets a local socket.
+1. `hushkey run` reads the `hushkey:NAME` entries in the folder's `.env` files and agent settings, and asks the helper for a stand-in for each. A stand-in has the public beginning of the key, such as `sk-proj-`, then the word `hushkey`, so that nobody takes it for a real key, and then at least 22 random letters. It is as long as the key, or longer if the key is short.
+2. The helper opens a port on `127.0.0.1` for this run only. It serves two ways in: an HTTPS proxy with a certificate that only this command trusts, and an address for each key, for programs that do not accept that certificate. The address is `HUSHKEY_URL` with the name of the key behind it, and also stands in `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL`. `gh` accepts neither and gets a local socket.
 3. For each connection, the helper asks Windows which process is at the other end, and whether it belongs to this run. Everything a run starts is held in one job object. Windows takes programs from the Microsoft Store out of it, so those count through the program that started them.
 4. The helper swaps the stand-in for the key only if the site, the place in the request (such as `Authorization: Bearer`), and the method are the ones the key is set to. Anything else is refused or passes unchanged, with the stand-in in it.
 5. The reply streams back. If the key appears in it, the stand-in takes its place, also when it is split over two chunks, compressed, or written in base64, hex, URL, or JSON form.
@@ -27,13 +27,15 @@ The helper loads only libraries that Microsoft signed, writes no crash dumps, an
 
 ## The vault
 
-`~\.hushkey\vault.json` holds names, sites, and rules in plain text, and each key encrypted with ChaCha20-Poly1305. A key is bound to its name, its sites, and its rules. Change any of them in the file and the key no longer opens.
+`~\.hushkey\vault.json` holds names, sites, rules, and what `hushkey list` shows of each key (its public beginning and last four letters) in plain text, and each key encrypted with ChaCha20-Poly1305. A key is bound to its name, its sites, and its rules. Change any of them in the file and the key no longer opens.
 
-The vault's own key is protected by your Windows account. With Windows Hello it is also wrapped by a key that Windows opens only after your PIN, face, or fingerprint. Without Hello, a program that runs as you can open the vault file itself, and `hushkey prove` says so.
+The vault's own key is locked twice: by a key that Windows opens only after your PIN, face, or fingerprint, and by your recovery code. Either one opens it. Without Windows Hello there is no code, and only your Windows account protects the vault. Then a program that runs as you can open the file itself, and `hushkey prove` says so.
+
+Once open, the vault serves every run until you lock it or sign out of Windows.
 
 ## Moving a key, and moving it back
 
-`hushkey scan` finds keys by position and changes only those bytes. First the key goes into the vault, with a list of the files that will change. Then each file is replaced in one step, and the old version stays beside it until the vault has shown that it can open the key. If the PC stops halfway, the key is in the file, in the vault, or in both, and `hushkey undo` finishes from the list. A key that undo could not write back exactly is not moved at all, and the report names it.
+`hushkey scan` finds keys by position and changes only those bytes, and the start command of an MCP server that uses one. First the key goes into the vault, with a list of the files that will change. Then each file is replaced in one step, and the old version stays beside it until the vault has shown that it can open the key. If the PC stops halfway, the key is in the file, in the vault, or in both, and `hushkey undo` finishes from the list. A key that undo could not write back exactly is not moved at all, and the report names it.
 
 `hushkey undo` follows one rule. A file that is as the move left it gets its old bytes back. In any other file, each `hushkey:NAME` that the move wrote becomes the key again, wherever that value stands by now. So it does not matter that an agent wrote its settings anew or that you added a line on top. The same words in an old chat stay words, and a reference that was in its place before the move stays one. `hushkey run` goes away from an MCP server it was put in front of once nothing in that server names a key. If you copied or renamed the server since, the report tells you where to take it away.
 
@@ -41,9 +43,9 @@ Undo writes a key only where the file still means the same afterwards. A passwor
 
 ## The window
 
-The helper asks Windows which program made the request, who signed it, and what its arguments are. The program that asks supplies none of them. The folder is the one `hushkey run` was started in. For a key that is handed over, the program is the one `hushkey run` is about to start, because nothing has asked yet. Arguments are cleaned of secrets and of characters that could change how the text looks. A window closes when the command that needs it is gone, for example because you closed the terminal. Only a question that has been open for a minute stays, so that you can come back and allow the key for this project.
+The helper asks Windows which program made the request, who signed it, and what it was started with. The program that asks cannot answer for itself. The folder is the project: the nearest one with `.git`, from the folder where you started `hushkey run` upward, or that folder itself. For a key that is handed over, the program is the one `hushkey run` is about to start, because nothing has asked yet. Arguments are shortened, and cleaned of what looks like a secret and of characters that could change how the text looks. A window closes when the command that needs it is gone, for example because you closed the terminal. Only a question that has been open for a minute stays, so that you can come back and allow the key for this project.
 
-You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. A program cannot make it up.
+You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. Windows marks what a program sends.
 
 The prompt of Windows Hello belongs to the window in front. Windows does not allow that for a window with more rights, such as an administrator's terminal, and would open the prompt behind it. There, Hushkey puts an invisible window of its own on top. When the prompt follows one of Hushkey's windows, that window passes on the right to come to the front as it closes, so the PIN goes into the prompt and not into the terminal. It closes only after the key or button is up, because Windows would give the repeats of a held key to the terminal.
 
@@ -70,4 +72,4 @@ Windows gives no way to take its prompt back. When the command behind it ends, t
 | `src/ask.rs`, `src/who.rs`, `src/window/` | Questions, who asks, and the window |
 | `src/scan/`, `providers.toml` | Finding and moving keys, and the known services |
 | `src/prove.rs` | The hostile program |
-| `tests/core.rs` | Every promise above, as a check that fails without its protection |
+| `tests/core.rs` | The promises above, as checks that fail without their protection. [SECURITY.md](SECURITY.md#windows-hello-by-design) says how to check Windows Hello itself |

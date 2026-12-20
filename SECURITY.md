@@ -34,10 +34,10 @@ Run `cargo test` on Windows. The following checks use fake keys.
 
 ## Where trust starts and ends, by design
 
-- The agent gets a stand-in, which is worth nothing and dies with the run. Only the helper on this PC and the site you allowed get the real key.
+- The agent gets a stand-in, which is worth nothing and dies with the run. Only the helper on this PC and the site you allowed get the real key. The exception are keys that `hushkey list` marks with "programs get the real value".
 - "Once" allows the program, and what it starts, to use the key until the run ends. At that site they can do what the key allows, which can include spending money.
 - A yes is for one site. A key with three sites asks for each of them.
-- "This project" remembers the program you started, by its place and signer, the project folder, the site, and this version of the key. Replace the key, and Hushkey asks again.
+- "This project" remembers the program you started, by its place and signer, the project (the nearest folder with `.git`, or the folder you started in), the site, and this version of the key. Replace the key, and Hushkey asks again. `hushkey lock` closes the vault and forgets none of this.
 - "This project" does not remember the rest of the command. After a yes for `python`, every script that is started with it in that project can use the key. The next run may also start other programs in between.
 - If you replace or forget a key during a run, its open question and its WebSockets end. The run asks again for the new key, or gets nothing if its rule is another.
 - Hushkey goes through the first proxy it finds in `HTTPS_PROXY`, `ALL_PROXY`, and `HTTP_PROXY`, also for a program that would ignore it, and leaves out the sites in `NO_PROXY`. The proxy sees the name of the site and encrypted bytes. If it fails, the request fails.
@@ -50,7 +50,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - The helper never has administrator rights, also when an administrator starts it. Programs started from an administrator's terminal have them and can read every key.
 - Every program you start has the same rights as you. One that takes control of a program inside a run counts as that program. One that changes `hushkey run` in memory as it starts can name another folder or program for that run. Windows gives an ordinary program no way to tell.
 - A program that puts the whole old `vault.json` back also brings back the old keys and the old yeses.
-- `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. Check a file you doubt with `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
+- `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. `Get-Command hushkey` shows which file starts. Check it with `gh attestation verify "$HOME\.hushkey\bin\hushkey.exe" --repo LgcY-v2/hushkey`.
 - With [Windows account protection alone](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), another program running as you can also open the vault.
 
 ## Windows Hello, by design
