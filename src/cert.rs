@@ -4,34 +4,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
     GeneralSubtree, KeyPair, KeyUsagePurpose, NameConstraints, date_time_ymd,
 };
 use rustls::ServerConfig;
-use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+use crate::ask::lock;
 use crate::vault::Fail;
 
 pub struct SessionCa {
     issuer: CertifiedIssuer<'static, KeyPair>,
     configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
 }
-
-/// The Mozilla roots as PEM, for tools whose setting replaces their own list.
-static MOZILLA: LazyLock<String> = LazyLock::new(|| {
-    let mut text = String::new();
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        text.push_str("-----BEGIN CERTIFICATE-----\n");
-        for line in B64.encode(cert).as_bytes().chunks(64) {
-            text.push_str(std::str::from_utf8(line).expect("base64 is text"));
-            text.push('\n');
-        }
-        text.push_str("-----END CERTIFICATE-----\n");
-    }
-    text
-});
 
 impl SessionCa {
     pub fn new<'a>(hosts: impl Iterator<Item = &'a str>) -> Result<Self, Fail> {
@@ -59,12 +45,12 @@ impl SessionCa {
         self.issuer.pem()
     }
 
-    pub fn bundle(&self) -> String {
-        format!("{}{}", self.pem(), *MOZILLA)
+    pub fn der(&self) -> CertificateDer<'static> {
+        self.issuer.der().clone()
     }
 
     pub fn server(&self, host: &str) -> Result<Arc<ServerConfig>, Fail> {
-        let mut configs = self.configs.lock().expect("no panic while held");
+        let mut configs = lock(&self.configs);
         if let Some(config) = configs.get(host) {
             return Ok(config.clone());
         }

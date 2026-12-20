@@ -31,18 +31,51 @@ const HELP: &str = "
 ";
 
 const MORE: [(&str, &str); 12] = [
-    ("scan", "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. Without --move it asks before it changes anything."),
-    ("run", "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and agent settings works for the\n  command, until it ends. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it."),
-    ("add", "hushkey add NAME [--site HOST] [--place PLACE] [OPTIONS]\n\n  --site HOST       the only place the key is sent to. Repeat it for more\n  --place PLACE     bearer (normal), token, basic, or header:NAME\n  --read-only       allow only GET and HEAD\n  --every-time      ask for Windows Hello at every use\n  --as-it-is        for secrets a program needs itself, such as a password.\n                    It gets the real value, and you approve each run\n  --random          make a new secret that nobody sees\n  --stdin           read the key from a pipe in place of the window\n\n  Keys of known services need only the name. Their site is known."),
+    (
+        "scan",
+        "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. Without --move it asks before it changes anything.",
+    ),
+    (
+        "run",
+        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and agent settings works for the\n  command, until it ends. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it.",
+    ),
+    (
+        "add",
+        "hushkey add NAME [--site HOST] [--place PLACE] [OPTIONS]\n\n  --site HOST       the only place the key is sent to. Repeat it for more\n  --place PLACE     bearer (normal), token, basic, or header:NAME\n  --read-only       allow only GET and HEAD\n  --every-time      ask for Windows Hello at every use\n  --as-it-is        for secrets a program needs itself, such as a password.\n                    It gets the real value, and you approve each run\n  --random          make a new secret that nobody sees\n  --stdin           read the key from a pipe in place of the window\n\n  Keys of known services need only the name. Their site is known.",
+    ),
     ("list", "hushkey list"),
-    ("prove", "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. Ends with code 1 if anything gets through."),
-    ("undo", "hushkey undo\n\n  Opens the window, then writes the keys of the last scan back into their files.\n  Anything else that changed in those files since then stays."),
-    ("log", "hushkey log\n\n  The last 40 lines. The whole log is ~\\.hushkey\\log.jsonl."),
-    ("lock", "hushkey lock\n\n  Ends every run's keys at once. The next use needs Windows Hello again."),
-    ("forget", "hushkey forget NAME\n\n  Deletes a key from the vault. There is no way back."),
-    ("export", "hushkey export NAME\n\n  Opens the window, then copies the real key to the clipboard."),
-    ("hello", "hushkey hello\n\n  Locks the vault with Windows Hello, if it was made without it."),
-    ("recover", "hushkey recover\n\n  Opens the vault with your recovery code, after a new PIN or a repaired PC."),
+    (
+        "prove",
+        "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. Ends with code 1 if anything gets through.",
+    ),
+    (
+        "undo",
+        "hushkey undo\n\n  Opens the window, then writes the keys of the last scan back into their files.\n  Anything else that changed in those files since then stays.",
+    ),
+    (
+        "log",
+        "hushkey log\n\n  The last 40 lines. The whole log is ~\\.hushkey\\log.jsonl.",
+    ),
+    (
+        "lock",
+        "hushkey lock\n\n  Ends every run's keys at once. The next use needs Windows Hello again.",
+    ),
+    (
+        "forget",
+        "hushkey forget NAME\n\n  Deletes a key from the vault. There is no way back.",
+    ),
+    (
+        "export",
+        "hushkey export NAME\n\n  Opens the window, then copies the real key to the clipboard.",
+    ),
+    (
+        "hello",
+        "hushkey hello\n\n  Locks the vault with Windows Hello, if it was made without it.",
+    ),
+    (
+        "recover",
+        "hushkey recover\n\n  Opens the vault with your recovery code, after a new PIN or a repaired PC.",
+    ),
 ];
 
 fn main() {
@@ -72,7 +105,9 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         ["undo"] => return report::undo_command(&mut InVault(start::pipe()?)),
         ["log"] => report::log(&start::home()?)?,
         ["forget" | "delete", name] => {
-            tell(Order::Forget { name: (*name).into() })?;
+            tell(Order::Forget {
+                name: (*name).into(),
+            })?;
             println!("{name} is gone from the vault.");
         }
         ["export", name] => return export(name),
@@ -148,10 +183,16 @@ fn import_old_vault() -> Result<(), Fail> {
         return Ok(());
     }
     let reply = tell(Order::Import { old: old.clone() })?;
-    if let Reply::Imported { moved, without_site } = reply {
+    if let Reply::Imported {
+        moved,
+        without_site,
+    } = reply
+    {
         std::fs::write(done, "")?;
         let all = moved.len() + without_site.len();
-        println!("\n  Your old vault's {all} keys are in Hushkey now. The old file is still there:");
+        println!(
+            "\n  Your old vault's {all} keys are in Hushkey now. The old file is still there:"
+        );
         println!("  {}", quiet(old.display()));
         if !without_site.is_empty() {
             let names = without_site.join(", ");
@@ -237,7 +278,10 @@ fn add(name: &str, options: &[&str]) -> Result<i32, Fail> {
     let file = File::read(&start::home()?)?;
     if let Some(entry) = file.as_ref().and_then(|f| f.keys.get(name)) {
         println!("{} {}", good("Saved."), line(name, entry, 0));
-        println!("Write {} where a program expects it.", key(format!("hushkey:{name}")));
+        println!(
+            "Write {} where a program expects it.",
+            key(format!("hushkey:{name}"))
+        );
     }
     Ok(0)
 }
@@ -256,7 +300,10 @@ fn read_key() -> Result<zeroize::Zeroizing<String>, Fail> {
 
 fn list() -> Result<(), Fail> {
     let Some(file) = File::read(&start::home()?)?.filter(|f| !f.keys.is_empty()) else {
-        println!("\n  The vault is empty. Find your keys:  {}\n", strong("hushkey scan"));
+        println!(
+            "\n  The vault is empty. Find your keys:  {}\n",
+            strong("hushkey scan")
+        );
         return Ok(());
     };
     let width = file.keys.keys().map(|name| name.len()).max().unwrap_or(0);
@@ -286,14 +333,18 @@ fn line(name: &str, entry: &Entry, width: usize) -> String {
     if rule.every_time {
         notes.push_str("  asks every time");
     }
-    format!("{name:<width$}  {}  {to}{}", key(format!("{:<20}", entry.hint)), quiet(notes))
+    format!(
+        "{name:<width$}  {}  {to}{}",
+        key(format!("{:<20}", entry.hint)),
+        quiet(notes)
+    )
 }
 
 fn export(name: &str) -> Result<i32, Fail> {
     let Reply::Secret(secret) = tell(Order::Export { name: name.into() })? else {
         return Err("The helper gave an answer that makes no sense.".into());
     };
-    window::copy(&secret)?;
+    window::copy_key(&secret).ok_or("The clipboard is in use by another program. Try again.")?;
     println!("{name} is on the clipboard. It leaves no trace in the clipboard history.");
     Ok(0)
 }

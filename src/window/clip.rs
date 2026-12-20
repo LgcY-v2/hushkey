@@ -3,6 +3,9 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{DataExchange::*, Memory::*},
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        },
     },
     core::w,
 };
@@ -82,5 +85,31 @@ pub fn copy(hwnd: HWND, code: &str) -> Option<()> {
         put(exclude, &[1, 0])?;
         let text = Zeroizing::new(code.encode_utf16().chain([0]).collect::<Vec<_>>());
         put(UNICODE_TEXT, &text)
+    }
+}
+
+/// Copies an exported key for the command line. The clipboard needs an owner,
+/// so a window without a screen stands in for one.
+pub fn copy_key(key: &str) -> Option<()> {
+    // SAFETY: the window belongs to this thread and goes away before returning.
+    unsafe {
+        let owner = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        let copied = copy(owner, key);
+        let _ = DestroyWindow(owner);
+        copied
     }
 }

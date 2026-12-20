@@ -1,73 +1,104 @@
-//! One command's doorway to the network: a loopback port that swaps stand-ins
-//! for real keys on the way to the hosts those keys belong to.
+//! One run's doorway to the network: a local port that swaps stand-ins for
+//! real keys on the way to the hosts those keys belong to.
 
 use std::convert::Infallible;
 use std::io;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::http::uri::{Authority, PathAndQuery, Scheme};
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::{
-    Client,
-    connect::{Connected, Connection},
-};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use rustls::pki_types::ServerName;
+use hyper::upgrade::OnUpgrade;
+use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+use tokio_rustls::TlsAcceptor;
 
-use crate::cert::{SessionCa, tls_provider};
+use crate::ask::{Refusal, lock};
+use crate::cert::SessionCa;
+use crate::decode::decode;
+use crate::roads::{Roads, Upstream};
+use crate::session::Run;
 use crate::socket::LocalSocket;
-use crate::swap::{Grant, Hidden, Pairs, Refused, hide_in_headers, swap_request};
+use crate::swap::{Found, Hidden, HiddenMessages, Pairs, Refused, find, hide_in_headers};
+use crate::vault::Fail;
+use crate::who::{Process, behind_port, behind_socket};
 
-type Reply = Response<BoxBody<Bytes, hyper::Error>>;
-pub type Upstream = Client<Dialer, Incoming>;
+type Reply = Response<BoxBody<Bytes, Fail>>;
+type Refuse = (StatusCode, String);
 
 pub struct Gate {
-    pub grants: Vec<Grant>,
+    pub run: Run,
     pub ca: SessionCa,
+    pub roads: Roads,
     pub upstream: Upstream,
     pub port: u16,
-    /// Refuse hosts without a key instead of passing them through untouched.
-    pub only: bool,
-    pub fake: Fake,
+    /// Open WebSockets. They end with the gate.
+    pub relays: Mutex<JoinSet<()>>,
 }
 
 /// Serves until the returned future is dropped. Dropping it closes the port
 /// and cuts every open request, which is what makes a stand-in die.
-pub async fn serve(listener: TcpListener, mut socket: LocalSocket, gate: Arc<Gate>) {
+pub async fn serve(listener: TcpListener, mut socket: Option<LocalSocket>, gate: Arc<Gate>) {
     let mut open = JoinSet::new();
     loop {
+        // A failed connection ends only itself. The program sees it close.
         tokio::select! {
-            accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
-                    let gate = gate.clone();
-                    // A failed connection ends only itself; the program sees it close.
-                    open.spawn(async move { gate.connection(stream).await.ok() });
-                }
+            Ok((stream, _)) = listener.accept() => {
+                let gate = gate.clone();
+                open.spawn(async move { gate.connection(stream).await.ok() });
             }
-            accepted = socket.accept() => {
-                if let Ok(stream) = accepted {
-                    let gate = gate.clone();
-                    open.spawn(async move { gate.http(stream, Way::Socket).await.ok() });
-                }
+            Ok(stream) = accept(&mut socket) => {
+                let gate = gate.clone();
+                open.spawn(async move {
+                    let asking = behind_socket(&stream);
+                    match asking.filter(|process| gate.run.has(process)) {
+                        Some(asking) => gate.http(stream, Way::Socket, asking).await.ok(),
+                        None => refuse_stranger(stream).await.ok(),
+                    }
+                });
             }
             Some(_) = open.join_next() => {}
         }
     }
 }
 
+async fn accept(socket: &mut Option<LocalSocket>) -> io::Result<TcpStream> {
+    match socket {
+        Some(socket) => socket.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn refuse_stranger(stream: TcpStream) -> io::Result<()> {
+    let text = "This address belongs to one hushkey run, and this program is not part of it. \
+                Start the program with: hushkey run";
+    refuse(stream, "403 Forbidden", text).await
+}
+
+async fn refuse(mut stream: TcpStream, status: &str, text: &str) -> io::Result<()> {
+    let length = text.len() + "Hushkey: \n".len();
+    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close");
+    let reply = format!("{head}\r\n\r\nHushkey: {text}\n");
+    stream.write_all(reply.as_bytes()).await?;
+    stream.shutdown().await?;
+    // Closing with unread bytes would reset the connection and lose the reply.
+    let mut rest = [0u8; 1024];
+    let drain = async { while matches!(stream.read(&mut rest).await, Ok(1..)) {} };
+    tokio::time::timeout(Duration::from_millis(200), drain)
+        .await
+        .ok();
+    Ok(())
+}
+
 enum Way {
-    /// Plain HTTP on the loopback port: a base address.
+    /// Plain HTTP on the local port: a base address.
     Local,
     /// Plain HTTP on the local socket, for any host the request names.
     Socket,
@@ -77,63 +108,54 @@ enum Way {
 
 impl Gate {
     fn has_host(&self, host: &String) -> bool {
-        self.grants.iter().any(|g| g.hosts.contains(host))
+        self.run.grants.iter().any(|g| g.hosts.contains(host))
     }
 
     async fn connection(self: Arc<Self>, mut stream: TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
-        let Some(target) = connect_target(&mut stream).await? else {
-            return self.http(stream, Way::Local).await;
+        let asking = behind_port(stream.peer_addr()?, stream.local_addr()?);
+        let Some(asking) = asking.filter(|process| self.run.has(process)) else {
+            return refuse_stranger(stream).await;
         };
+        let Some(target) = connect_target(&mut stream).await? else {
+            return self.http(stream, Way::Local, asking).await;
+        };
+        const READY: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
         let host = canonical(&target);
-        if self.has_host(&host) {
+        if self.has_host(&host) && !self.run.signs_in(&host, &asking) {
             let config = self.ca.server(&host).map_err(io::Error::other)?;
-            stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await?;
+            stream.write_all(READY).await?;
             let tls = TlsAcceptor::from(config).accept(stream).await?;
-            return self.http(tls, Way::Tunnel(host)).await;
+            return self.http(tls, Way::Tunnel(host), asking).await;
         }
-        if self.only {
-            let text = format!("Hushkey: no key in this command belongs to {host}\n");
-            let head = format!(
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                text.len()
-            );
-            return stream.write_all(head.as_bytes()).await;
-        }
-        match TcpStream::connect(address(&target, self.fake)).await {
+        match self.roads.connect(&target).await {
             Ok(mut far) => {
-                far.set_nodelay(true)?;
-                stream
-                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    .await?;
-                tokio::io::copy_bidirectional(&mut stream, &mut far)
-                    .await
-                    .map(|_| ())
+                stream.write_all(READY).await?;
+                tokio::io::copy_bidirectional(&mut stream, &mut far).await?;
+                Ok(())
             }
-            Err(_) => {
-                stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await
+            Err(error) => {
+                let text = format!("{target} could not be reached ({error}).");
+                refuse(stream, "502 Bad Gateway", &text).await
             }
         }
     }
 
-    async fn http<S>(self: Arc<Self>, stream: S, way: Way) -> io::Result<()>
+    async fn http<S>(self: Arc<Self>, stream: S, way: Way, asking: Process) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let way = Arc::new(way);
+        let from = Arc::new((way, asking));
         let service = service_fn(move |request| {
-            let (gate, way) = (self.clone(), way.clone());
+            let (gate, from) = (self.clone(), from.clone());
             async move {
-                let reply = gate.forward(&way, request).await;
+                let reply = gate.forward(&from.0, &from.1, request).await;
                 Ok::<_, Infallible>(reply.unwrap_or_else(|(status, text)| say(status, &text)))
             }
         });
         hyper::server::conn::http1::Builder::new()
             .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
             .await
             .map_err(io::Error::other)
     }
@@ -141,188 +163,291 @@ impl Gate {
     async fn forward(
         &self,
         way: &Way,
-        request: Request<Incoming>,
-    ) -> Result<Reply, (StatusCode, String)> {
+        asking: &Process,
+        mut request: Request<Incoming>,
+    ) -> Result<Reply, Refuse> {
+        let to = self.destination(way, &request)?;
+        let host = &to.host;
+        let near = is_websocket(request.headers()).then(|| hyper::upgrade::on(&mut request));
         let (mut parts, body) = request.into_parts();
-        let asked = asked_host(&parts.headers, &parts.uri).ok_or((
-            StatusCode::BAD_REQUEST,
-            "the request names no host".to_owned(),
-        ))?;
-        let path = parts
-            .uri
-            .path_and_query()
-            .map_or("/", PathAndQuery::as_str)
-            .to_owned();
 
-        let local = [
-            format!("127.0.0.1:{}", self.port),
-            format!("localhost:{}", self.port),
-        ];
-        let (host, path, prefix) = match way {
-            // The tunnel, the Host header and an absolute address must name one
-            // host. Otherwise a shared CDN could hand the key to someone else.
-            Way::Tunnel(host) if *host == asked => (host.clone(), path, None),
-            Way::Tunnel(host) => {
-                let text = format!("the tunnel goes to {host} but the request names {asked}");
-                return Err((StatusCode::MISDIRECTED_REQUEST, text));
-            }
-            Way::Local if local.contains(&asked) => {
-                let name = path[1..].split(['/', '?']).next().unwrap_or_default();
-                let grant = self.grants.iter().find(|g| g.name == name).ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("no key called '{name}' in this command"),
-                    )
-                })?;
-                let rest = &path[1 + name.len()..];
-                let rest = if rest.starts_with('/') {
-                    rest.to_owned()
-                } else {
-                    format!("/{rest}")
-                };
-                (
-                    grant.hosts[0].clone(),
-                    rest,
-                    Some(format!("http://{asked}/{name}")),
-                )
-            }
-            Way::Socket if !self.only || self.has_host(&asked) => (asked, path, None),
-            Way::Local | Way::Socket => {
-                let text = format!("no key in this command belongs to {asked}");
-                return Err((StatusCode::MISDIRECTED_REQUEST, text));
-            }
-        };
-
+        let found = find(&self.run.grants, host, &parts.method, &parts.headers);
+        let found = found.map_err(|refused| self.refused(refused, host, asking))?;
+        if found.is_empty() && matches!(way, Way::Local) {
+            let text = "The request has no stand-in from this run.";
+            return Err((StatusCode::UNAUTHORIZED, text.into()));
+        }
+        // Keep-alive headers name others to remove, so nothing may be put in
+        // before they are gone, and nothing found may move.
+        let mut pairs = Pairs::new();
+        for found in found {
+            self.put(found, host, asking, &mut parts.headers, &mut pairs)
+                .await?;
+        }
         remove_hop_headers(&mut parts.headers);
         parts.headers.remove(header::EXPECT);
-        // A compressed reply could carry the key past the check below.
-        parts.headers.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("identity"),
-        );
-        let pairs = swap_request(&self.grants, &host, &mut parts.headers).map_err(|r| {
-            let text = match r {
-                Refused::WrongHost { key } => format!("the key '{key}' does not belong to {host}"),
-                Refused::WrongPlace { key } => {
-                    format!("the key '{key}' is not used in this header")
-                }
-            };
-            (StatusCode::FORBIDDEN, text)
-        })?;
-        if pairs.is_empty() && matches!(way, Way::Local) {
-            let text = "the request has no stand-in from this command".to_owned();
-            return Err((StatusCode::UNAUTHORIZED, text));
+        // Plain replies can be read for the key as they are.
+        let plain = HeaderValue::from_static("identity");
+        parts.headers.insert(header::ACCEPT_ENCODING, plain);
+        if near.is_some() {
+            ask_for_websocket(&mut parts.headers);
         }
-
-        parts.headers.insert(
-            header::HOST,
-            host.parse()
-                .map_err(|_| (StatusCode::BAD_REQUEST, "bad host".to_owned()))?,
-        );
+        let bad = |what: &str| (StatusCode::BAD_REQUEST, format!("The {what} is not valid."));
+        let name = host.parse().map_err(|_| bad("host"))?;
+        parts.headers.insert(header::HOST, name);
         parts.version = hyper::Version::HTTP_11;
         parts.uri = Uri::builder()
             .scheme(Scheme::HTTPS)
             .authority(host.as_str())
-            .path_and_query(path)
+            .path_and_query(to.path)
             .build()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "bad address".to_owned()))?;
-        let reply = self
-            .upstream
-            .request(Request::from_parts(parts, body))
-            .await
-            .map_err(|e| {
-                let cause = std::error::Error::source(&e)
-                    .map(|c| format!(": {c}"))
-                    .unwrap_or_default();
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("could not reach {host}{cause}"),
-                )
-            })?;
-        self.hide(reply, pairs, &host, prefix)
+            .map_err(|_| bad("address"))?;
+
+        let is_head = parts.method == Method::HEAD;
+        let reply = self.upstream.request(Request::from_parts(parts, body));
+        let mut reply = reply.await.map_err(|error| {
+            let cause = std::error::Error::source(&error);
+            let cause = cause.map(|c| format!(" ({c})")).unwrap_or_default();
+            let text = format!("{host} could not be reached{cause}.");
+            (StatusCode::BAD_GATEWAY, text)
+        })?;
+        if reply.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let far = hyper::upgrade::on(&mut reply);
+            let near = near.ok_or((
+                StatusCode::BAD_GATEWAY,
+                format!("{host} changed the protocol without being asked."),
+            ))?;
+            let messages = HiddenMessages::new(&pairs);
+            lock(&self.relays).spawn(async move {
+                relay(near, far, messages).await.ok();
+            });
+        }
+        hide(reply, pairs, host, to.prefix, is_head)
     }
 
-    /// Turns the real key back into the stand-in if the host repeats it.
-    fn hide(
+    /// Asks for the real key, which may take a person, and writes it in.
+    async fn put(
         &self,
-        reply: Response<Incoming>,
-        pairs: Pairs,
+        found: Found,
         host: &str,
-        prefix: Option<String>,
-    ) -> Result<Reply, (StatusCode, String)> {
-        let (mut parts, body) = reply.into_parts();
-        remove_hop_headers(&mut parts.headers);
-        if pairs.is_empty() {
-            return Ok(Response::from_parts(parts, body.boxed()));
-        }
-        let encoded = parts.headers.get(header::CONTENT_ENCODING);
-        if encoded.is_some_and(|v| v != "identity") {
-            let text = format!("{host} sent a compressed reply that cannot be checked");
-            return Err((StatusCode::BAD_GATEWAY, text));
-        }
-        hide_in_headers(&pairs, &mut parts.headers);
-        if let (Some(prefix), Some(to)) = (prefix, parts.headers.get_mut(header::LOCATION)) {
-            let own = format!("https://{host}/");
-            if let Some(rest) = to.to_str().ok().and_then(|t| t.strip_prefix(&own)) {
-                *to = format!("{prefix}/{rest}")
-                    .parse()
-                    .expect("was a valid header");
+        asking: &Process,
+        headers: &mut HeaderMap,
+        pairs: &mut Pairs,
+    ) -> Result<(), Refuse> {
+        let grant = found.grant;
+        let real = self.run.key(grant, host, asking).await;
+        let real = real.map_err(|refusal| {
+            let status = match refusal {
+                // SDKs try again by themselves after a 503, and not after a 403.
+                Refusal::NoAnswer(_) => StatusCode::SERVICE_UNAVAILABLE,
+                Refusal::No(_) | Refusal::Failed(_) => StatusCode::FORBIDDEN,
+            };
+            (status, refusal.text().to_owned())
+        })?;
+        found.put(&self.run.grants[grant], &real, headers, pairs);
+        Ok(())
+    }
+
+    fn refused(&self, refused: Refused, host: &str, asking: &Process) -> Refuse {
+        let (key, text) = match refused {
+            Refused::Host(key) => {
+                let text = format!("{key} does not belong to {host}, so nothing was sent.");
+                (key, text)
+            }
+            Refused::Place(key) => {
+                let text = format!("{key} is not used in this header, so nothing was sent.");
+                (key, text)
+            }
+            Refused::Method(key) => {
+                let text = format!("{key} is for reading only, so nothing was sent.");
+                (key, text)
+            }
+        };
+        self.run.stopped(&key, host, asking);
+        (StatusCode::FORBIDDEN, text)
+    }
+
+    fn destination(&self, way: &Way, request: &Request<Incoming>) -> Result<Destination, Refuse> {
+        let asked = asked_host(request.headers(), request.uri());
+        let asked = asked.ok_or((
+            StatusCode::BAD_REQUEST,
+            "The request does not name one host.".to_owned(),
+        ))?;
+        let path = request.uri().path_and_query();
+        let path = path.map_or("/", PathAndQuery::as_str).to_owned();
+        let same_host = |host: String| Destination {
+            host,
+            path: path.clone(),
+            prefix: None,
+        };
+        match way {
+            // The tunnel, the Host header, and an absolute address must name one
+            // host. Otherwise a shared CDN could hand the key to someone else.
+            Way::Tunnel(host) if *host == asked => Ok(same_host(asked)),
+            Way::Tunnel(host) => Err((
+                StatusCode::MISDIRECTED_REQUEST,
+                format!("The tunnel goes to {host}, but the request names {asked}."),
+            )),
+            Way::Socket => Ok(same_host(asked)),
+            Way::Local => {
+                let own = [
+                    format!("127.0.0.1:{}", self.port),
+                    format!("localhost:{}", self.port),
+                ];
+                if !own.contains(&asked) {
+                    let text = format!("The local address does not lead to {asked}.");
+                    return Err((StatusCode::MISDIRECTED_REQUEST, text));
+                }
+                let name = path[1..].split(['/', '?']).next().unwrap_or_default();
+                let mut grants = self.run.grants.iter();
+                let grant = grants.find(|g| g.name == name).ok_or_else(|| {
+                    let text = format!("This run has no key called '{name}'.");
+                    (StatusCode::NOT_FOUND, text)
+                })?;
+                let rest = &path[1 + name.len()..];
+                let slash = if rest.starts_with('/') { "" } else { "/" };
+                Ok(Destination {
+                    host: grant.hosts[0].clone(),
+                    path: format!("{slash}{rest}"),
+                    prefix: Some(format!("http://{asked}/{name}")),
+                })
             }
         }
-        if pairs
-            .iter()
-            .any(|(real, stand_in)| real.len() != stand_in.len())
-        {
-            parts.headers.remove(header::CONTENT_LENGTH);
-        }
-        Ok(Response::from_parts(
-            parts,
-            Hidden::new(body, pairs).boxed(),
-        ))
     }
+}
+
+struct Destination {
+    host: String,
+    path: String,
+    /// What the local address begins with, for redirects on the same host.
+    prefix: Option<String>,
+}
+
+/// Turns the real key back into the stand-in if the host repeats it.
+fn hide(
+    reply: Response<Incoming>,
+    pairs: Pairs,
+    host: &str,
+    prefix: Option<String>,
+    is_head: bool,
+) -> Result<Reply, Refuse> {
+    let (mut parts, body) = reply.into_parts();
+    let switched = parts.status == StatusCode::SWITCHING_PROTOCOLS;
+    remove_hop_headers(&mut parts.headers);
+    if switched {
+        ask_for_websocket(&mut parts.headers);
+        hide_in_headers(&pairs, &mut parts.headers);
+        let empty = Empty::new().map_err(|never| match never {}).boxed();
+        return Ok(Response::from_parts(parts, empty));
+    }
+    let body = body.map_err(Fail::from);
+    if pairs.is_empty() {
+        return Ok(Response::from_parts(parts, body.boxed()));
+    }
+    let encoding = parts.headers.get(header::CONTENT_ENCODING).cloned();
+    let encoding = encoding.filter(|e| e != "identity" && !is_head && !body.is_end_stream());
+    let body = match encoding {
+        None => body.boxed(),
+        Some(encoding) => {
+            let name = encoding.to_str().unwrap_or("?");
+            let plain = decode(name, body.into_inner()).ok_or_else(|| {
+                let text = format!("{host} sent a reply in '{name}' that cannot be checked.");
+                (StatusCode::BAD_GATEWAY, text)
+            })?;
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(header::CONTENT_LENGTH);
+            plain
+        }
+    };
+    hide_in_headers(&pairs, &mut parts.headers);
+    if let (Some(prefix), Some(to)) = (prefix, parts.headers.get_mut(header::LOCATION)) {
+        let own = format!("https://{host}/");
+        let local = to
+            .to_str()
+            .ok()
+            .and_then(|t| t.strip_prefix(&own))
+            .and_then(|rest| format!("{prefix}/{rest}").parse().ok());
+        if let Some(local) = local {
+            *to = local;
+        }
+    }
+    if pairs.iter().any(|(real, new)| real.len() != new.len()) {
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
+    let body = Hidden::new(body, pairs).boxed();
+    Ok(Response::from_parts(parts, body))
+}
+
+/// Carries a WebSocket. What the host says is read for the key, frame by frame.
+async fn relay(near: OnUpgrade, far: OnUpgrade, mut messages: HiddenMessages) -> io::Result<()> {
+    let near = near.await.map_err(io::Error::other)?;
+    let far = far.await.map_err(io::Error::other)?;
+    let (mut near_in, mut near_out) = tokio::io::split(TokioIo::new(near));
+    let (mut far_in, mut far_out) = tokio::io::split(TokioIo::new(far));
+    let out = async {
+        tokio::io::copy(&mut near_in, &mut far_out).await?;
+        far_out.shutdown().await
+    };
+    let back = async {
+        let mut chunk = vec![0u8; 16 * 1024];
+        loop {
+            match far_in.read(&mut chunk).await? {
+                0 => return near_out.shutdown().await,
+                n => near_out.write_all(&messages.pass(&chunk[..n])).await?,
+            }
+        }
+    };
+    tokio::try_join!(out, back).map(|_| ())
+}
+
+fn is_websocket(headers: &HeaderMap) -> bool {
+    let upgrade = headers.get(header::UPGRADE);
+    upgrade.is_some_and(|u| u.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+/// Without extensions, because compressed messages could not be read.
+fn ask_for_websocket(headers: &mut HeaderMap) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
 }
 
 fn say(status: StatusCode, text: &str) -> Reply {
-    let body = serde_json::json!({ "error": { "message": format!("Hushkey: {text}"), "type": "hushkey" } });
+    let message = format!("Hushkey: {text}");
+    let body = serde_json::json!({ "error": { "message": message, "type": "hushkey" } });
+    let body = Full::from(body.to_string()).map_err(|never| match never {});
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(
-            Full::from(body.to_string())
-                .map_err(|never| match never {})
-                .boxed(),
-        )
+        .body(body.boxed())
         .expect("a fixed reply is valid")
 }
 
-/// Reads a CONNECT request head. Any other first bytes stay in the socket.
+/// Reads the head of a CONNECT request. Any other first bytes stay in the socket.
 async fn connect_target(stream: &mut TcpStream) -> io::Result<Option<String>> {
     const WORD: &[u8] = b"CONNECT ";
     let mut seen = [0u8; 8192];
     for _ in 0..10_000 {
         let n = stream.peek(&mut seen).await?;
-        if n == 0 || !seen[..n.min(WORD.len())].eq(&WORD[..n.min(WORD.len())]) {
+        let word = n.min(WORD.len());
+        if n == 0 || seen[..word] != WORD[..word] {
             return Ok(None);
         }
         if let Some(end) = seen[..n].windows(4).position(|w| w == b"\r\n\r\n") {
             stream.read_exact(&mut seen[..end + 4]).await?;
-            let line = seen[..end]
-                .split(|b| *b == b'\r')
-                .next()
-                .unwrap_or_default();
-            let target = std::str::from_utf8(line)
-                .ok()
-                .and_then(|l| l.split(' ').nth(1));
-            return target
-                .filter(|t| t.parse::<Authority>().is_ok_and(|a| a.port().is_some()))
-                .map(|t| Some(t.to_owned()))
-                .ok_or_else(|| io::ErrorKind::InvalidData.into());
+            let line = seen[..end].split(|b| *b == b'\r').next();
+            let target = line
+                .and_then(|l| std::str::from_utf8(l).ok())
+                .and_then(|l| l.split(' ').nth(1))
+                .filter(|t| t.parse::<Authority>().is_ok_and(|a| a.port().is_some()));
+            let target = target.ok_or(io::ErrorKind::InvalidData)?;
+            return Ok(Some(target.to_owned()));
         }
         if n == seen.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         // `peek` returns at once while a partial head waits in the socket.
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     Err(io::ErrorKind::TimedOut.into())
 }
@@ -360,111 +485,5 @@ fn remove_hop_headers(headers: &mut HeaderMap) {
         "upgrade",
     ]) {
         headers.remove(name);
-    }
-}
-
-/// Opens verified TLS connections to real hosts.
-#[derive(Clone)]
-pub struct Dialer {
-    tls: TlsConnector,
-    fake: Fake,
-}
-
-/// Proof only: names under `.fake.test` live on this PC, and their port 443 is
-/// the port given here.
-pub type Fake = Option<u16>;
-
-fn address(target: &str, fake: Fake) -> String {
-    match (target.rsplit_once(':'), fake) {
-        (Some((name, port)), Some(https)) if name.ends_with(".fake.test") => {
-            let port = if port == "443" {
-                https
-            } else {
-                port.parse().unwrap_or(https)
-            };
-            format!("127.0.0.1:{port}")
-        }
-        _ => target.to_owned(),
-    }
-}
-
-pub fn upstream(
-    extra_root: Option<&std::path::Path>,
-    fake: Fake,
-) -> Result<Upstream, crate::vault::Fail> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if let Some(path) = extra_root {
-        use rustls::pki_types::{CertificateDer, pem::PemObject};
-        roots.add(CertificateDer::from_pem_file(path)?)?;
-    }
-    let config = rustls::ClientConfig::builder_with_provider(tls_provider())
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let dialer = Dialer {
-        tls: Arc::new(config).into(),
-        fake,
-    };
-    Ok(Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(std::time::Duration::from_secs(60))
-        .build(dialer))
-}
-
-impl tower_service::Service<Uri> for Dialer {
-    type Response = Far;
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = io::Result<Far>> + Send>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let dialer = self.clone();
-        Box::pin(async move {
-            let host = uri.host().unwrap_or_default().to_owned();
-            let port = uri.port_u16().unwrap_or(443);
-            let stream =
-                TcpStream::connect(address(&format!("{host}:{port}"), dialer.fake)).await?;
-            stream.set_nodelay(true)?;
-            let name = ServerName::try_from(host).map_err(io::Error::other)?;
-            Ok(Far(TokioIo::new(dialer.tls.connect(name, stream).await?)))
-        })
-    }
-}
-
-pub struct Far(TokioIo<TlsStream<TcpStream>>);
-
-impl Connection for Far {
-    fn connected(&self) -> Connected {
-        Connected::new()
-    }
-}
-
-impl hyper::rt::Read for Far {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl hyper::rt::Write for Far {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }

@@ -1,0 +1,462 @@
+//! Which program is asking, read from Windows. The program supplies no text,
+//! except its own arguments, which are cleaned before anyone sees them.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, WSAIoctl};
+use windows_sys::Win32::Security::Cryptography::{
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+};
+use windows_sys::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain,
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+
+use crate::ask::file_name;
+use crate::swap::known_start;
+
+/// A process that cannot be mistaken for a later one, because the open handle
+/// keeps Windows from using its number again.
+pub struct Process {
+    pub id: u32,
+    handle: OwnedHandle,
+}
+
+impl Process {
+    pub fn open(id: u32) -> Option<Self> {
+        // SAFETY: the handle is checked and then owned.
+        let handle = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))?
+        };
+        Some(Self { id, handle })
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.handle.as_raw_handle()
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        let mut text = vec![0u16; 32768];
+        let mut length = text.len() as u32;
+        // SAFETY: the buffer and its length belong together.
+        let ok =
+            unsafe { QueryFullProcessImageNameW(self.raw(), 0, text.as_mut_ptr(), &mut length) };
+        (ok != 0).then(|| OsString::from_wide(&text[..length as usize]).into())
+    }
+
+    /// The whole command line, as it was when the program began.
+    pub fn command_line(&self) -> Option<String> {
+        let mut data = vec![0usize; 9000];
+        let size = size_of_val(&*data) as u32;
+        // SAFETY: Windows writes a UNICODE_STRING that points into `data`.
+        unsafe {
+            let status = NtQueryInformationProcess(
+                self.raw(),
+                ProcessCommandLineInformation,
+                data.as_mut_ptr().cast(),
+                size,
+                null_mut(),
+            );
+            if status != 0 {
+                return None;
+            }
+            let text = &*data.as_ptr().cast::<UNICODE_STRING>();
+            let wide = std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2);
+            Some(String::from_utf16_lossy(wide))
+        }
+    }
+
+    pub fn has_ended(&self) -> bool {
+        const STILL_ACTIVE: u32 = 259;
+        let mut code = 0;
+        // SAFETY: writes one number.
+        let ok = unsafe { GetExitCodeProcess(self.raw(), &mut code) };
+        ok != 0 && code != STILL_ACTIVE
+    }
+
+    fn born(&self) -> u64 {
+        let mut times = [FILETIME::default(); 4];
+        let [born, ended, kernel, user] = &mut times;
+        // SAFETY: four valid places for four times. A failure leaves zeros.
+        unsafe { GetProcessTimes(self.raw(), born, ended, kernel, user) };
+        u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime)
+    }
+}
+
+/// The job that holds every program of one run.
+pub struct Job(OwnedHandle);
+
+impl Job {
+    pub fn open(name: &str) -> Option<Self> {
+        const JOB_OBJECT_QUERY: u32 = 4;
+        // SAFETY: the name ends with a zero, and the handle is checked and owned.
+        unsafe {
+            let handle = OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name.as_ref()).as_ptr());
+            (!handle.is_null()).then(|| Self(OwnedHandle::from_raw_handle(handle)))
+        }
+    }
+
+    pub fn has(&self, process: &Process) -> bool {
+        let mut inside = 0;
+        // SAFETY: both handles are open.
+        let ok = unsafe { IsProcessInJob(process.raw(), self.0.as_raw_handle(), &mut inside) };
+        ok != 0 && inside != 0
+    }
+}
+
+/// The program at the other end of a connection to this PC's own address. The
+/// owner is read again after the process is held, so it cannot be a newer one.
+pub fn behind_port(peer: SocketAddr, own: SocketAddr) -> Option<Process> {
+    let process = Process::open(port_owner(peer, own)?)?;
+    (port_owner(peer, own)? == process.id).then_some(process)
+}
+
+fn port_owner(peer: SocketAddr, own: SocketAddr) -> Option<u32> {
+    let port = |p: u16| u32::from(p.to_be());
+    let home = u32::from(Ipv4Addr::LOCALHOST).to_be();
+    let mut table = vec![0u32; 16 * 1024];
+    loop {
+        let mut size = size_of_val(&*table) as u32;
+        // SAFETY: the buffer is aligned for the rows and its size is given.
+        let status = unsafe {
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                AF_INET.into(),
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        };
+        match status {
+            0 => break,
+            ERROR_INSUFFICIENT_BUFFER => table.resize(size as usize / 4 + 1024, 0),
+            _ => return None,
+        }
+    }
+    // SAFETY: the first number counts the rows that follow it.
+    let rows = unsafe {
+        let first = table.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>();
+        std::slice::from_raw_parts(first, table[0] as usize)
+    };
+    let row = rows.iter().find(|r| {
+        (r.dwLocalAddr, r.dwRemoteAddr) == (home, home)
+            && (r.dwLocalPort, r.dwRemotePort) == (port(peer.port()), port(own.port()))
+    })?;
+    Some(row.dwOwningPid)
+}
+
+/// The program at the other end of a local socket.
+pub fn behind_socket(socket: &impl AsRawSocket) -> Option<Process> {
+    const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
+    let (mut id, mut written) = (0u32, 0);
+    // SAFETY: the answer is one number, and its size is given.
+    let status = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_AF_UNIX_GETPEERPID,
+            null(),
+            0,
+            (&raw mut id).cast(),
+            size_of::<u32>() as u32,
+            &mut written,
+            null_mut(),
+            None,
+        )
+    };
+    (status == 0).then(|| Process::open(id))?
+}
+
+/// The processes from `asking` up to the one that `run` started, outermost
+/// first. A process that has ended is missing.
+pub fn chain(run: u32, asking: &Process) -> Vec<Process> {
+    let parents = parents();
+    let mut chain = Vec::new();
+    let mut child = Process::open(asking.id);
+    while let Some(process) = child {
+        let parent = parents.get(&process.id).copied().unwrap_or_default();
+        let born = process.born();
+        chain.push(process);
+        if parent == run || chain.len() > 64 {
+            break;
+        }
+        // An older process with this number was the parent. A newer one is not.
+        child = Process::open(parent).filter(|p| p.born() <= born);
+    }
+    chain.reverse();
+    chain
+}
+
+/// The one program that `hushkey run` started itself.
+pub fn started_by(run: u32) -> Option<Process> {
+    let born = Process::open(run)?.born();
+    let mut children = parents();
+    children.retain(|_, parent| *parent == run);
+    let children = children.into_keys().filter_map(Process::open);
+    children.filter(|p| p.born() >= born).find(|p| {
+        // A console program has a console host of its own beside it.
+        p.path().is_some_and(|path| !path.ends_with("conhost.exe"))
+    })
+}
+
+fn parents() -> HashMap<u32, u32> {
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut parents = HashMap::new();
+    // SAFETY: `entry` has its size set, and the snapshot is owned.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return parents;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot);
+        let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while more != 0 {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    parents
+}
+
+/// Who signed a file, if Windows trusts the signature. Files that came with
+/// Windows are often signed in a catalog instead. Only an administrator can
+/// write where they live, so they are named by their place.
+pub fn signer(path: &Path) -> Option<String> {
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from)?;
+    embedded_signer(path).or_else(|| {
+        let inside = path.starts_with(system.join("System32"));
+        inside.then(|| "Windows".to_owned())
+    })
+}
+
+fn embedded_signer(path: &Path) -> Option<String> {
+    let name = wide(path.as_os_str());
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: name.as_ptr(),
+        hFile: null_mut(),
+        pgKnownSubject: null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+    let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: the structures outlive both calls, and every pointer Windows
+    // returns is checked before it is read. The second call frees its state.
+    unsafe {
+        let verify = |data: &mut WINTRUST_DATA| {
+            WinVerifyTrust(INVALID_HANDLE_VALUE, &mut policy, (&raw mut *data).cast())
+        };
+        let mut verify = verify;
+        let trusted = verify(&mut data) == 0;
+        let name = trusted.then(|| {
+            let state = WTHelperProvDataFromStateData(data.hWVTStateData);
+            let signer = WTHelperGetProvSignerFromChain(state.as_mut()?, 0, 0, 0);
+            let cert = WTHelperGetProvCertFromChain(signer.as_mut()?, 0).as_ref()?;
+            let mut name = [0u16; 256];
+            let length = CertGetNameStringW(
+                cert.pCert,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                null(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            );
+            // The length counts the zero at the end.
+            (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1]))
+        });
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        verify(&mut data);
+        name.flatten()
+    }
+}
+
+/// The name people know an agent by, for a file its maker signed.
+pub fn agent(path: &Path) -> Option<&'static str> {
+    const KNOWN: [(&str, &str, &str); 6] = [
+        ("claude.exe", "Anthropic", "Claude Code"),
+        ("codex.exe", "OpenAI", "Codex"),
+        ("cursor.exe", "Anysphere", "Cursor"),
+        ("code.exe", "Microsoft Corporation", "VS Code"),
+        ("windsurf.exe", "Exafunction", "Windsurf"),
+        ("zed.exe", "Zed Industries", "Zed"),
+    ];
+    let file = path.file_name()?.to_str()?;
+    let known = KNOWN.iter().find(|k| file.eq_ignore_ascii_case(k.0))?;
+    embedded_signer(path)?
+        .starts_with(known.1)
+        .then_some(known.2)
+}
+
+/// The arguments in a command line.
+pub fn without_program(line: &str) -> &str {
+    let line = line.trim_start();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"'),
+        None => line.split_once(char::is_whitespace),
+    };
+    rest.map_or("", |(_, rest)| rest)
+}
+
+/// A program's arguments for a person to read: without anything that looks like
+/// a secret, and without characters that could change how the rest looks.
+pub fn shown_arguments(arguments: &str) -> String {
+    const LONGEST: usize = 300;
+    let between = |c: char| c.is_whitespace() || "\"'=:,;()[]{}<>@".contains(c);
+    let (mut out, mut after_secret_name) = (String::new(), false);
+    for piece in arguments.trim().split_inclusive(between) {
+        let word = piece.trim_end_matches(between);
+        if !word.is_empty() {
+            let hide = (after_secret_name && word.len() >= 6) || looks_secret(word);
+            out.push_str(if hide { "•••" } else { word });
+            let names = [
+                "key", "apikey", "token", "secret", "password", "bearer", "basic",
+            ];
+            let last = word.rsplit(['-', '_']).next().unwrap_or(word);
+            after_secret_name = names.iter().any(|n| last.eq_ignore_ascii_case(n));
+        }
+        out.push_str(&piece[word.len()..]);
+    }
+    let mut clean = String::new();
+    for c in out.chars() {
+        if clean.chars().count() >= LONGEST {
+            clean.push('…');
+            break;
+        }
+        match c {
+            '\n' | '\r' | '\t' => clean.push(' '),
+            c if c.is_control() || is_invisible(c) => clean.extend(c.escape_unicode()),
+            c => clean.push(c),
+        }
+    }
+    clean
+}
+
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+fn looks_secret(word: &str) -> bool {
+    let mixed = |test: fn(&char) -> bool| word.chars().any(|c| test(&c));
+    let long = word.len() >= 24
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/_-.~%".contains(&b))
+        && mixed(char::is_ascii_digit)
+        && mixed(char::is_ascii_alphabetic)
+        && !word.contains("://")
+        && file_name(word).len() >= 24;
+    long || (word.len() >= 16 && !known_start(word).is_empty() && !word.contains("hushkey"))
+}
+
+pub fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+pub fn last_error(what: &str) -> crate::vault::Fail {
+    format!("{what}: {}", io::Error::last_os_error()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sees_this_process_as_windows_does() {
+        let me = Process::open(std::process::id()).unwrap();
+        assert_eq!(me.path().unwrap(), std::env::current_exe().unwrap());
+        assert!(me.command_line().unwrap().contains("hushkey"));
+        assert!(me.born() > 0);
+    }
+
+    #[test]
+    fn finds_who_opened_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let own = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(own).unwrap();
+        let peer = client.local_addr().unwrap();
+        assert_eq!(behind_port(peer, own).unwrap().id, std::process::id());
+        drop(client);
+        let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
+        assert!(behind_port(nobody, own).is_none());
+    }
+
+    #[test]
+    fn names_a_signer_only_when_windows_trusts_it() {
+        assert_eq!(signer(&std::env::current_exe().unwrap()), None);
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let notepad = system.join("System32").join("notepad.exe");
+        assert!(signer(&notepad).unwrap().contains("Windows"));
+        // The name alone makes nobody an agent.
+        let folder = std::env::temp_dir().join(format!("hushkey-who-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let fake = folder.join("claude.exe");
+        std::fs::copy(&notepad, &fake).unwrap();
+        assert_eq!(agent(&fake), None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn arguments_are_shown_without_secrets_or_tricks() {
+        for (line, want) in [
+            ("python deploy.py --prod", "deploy.py --prod"),
+            ("\"C:\\My Tools\\x.exe\"  a \"b c\"", "a \"b c\""),
+            ("x", ""),
+            ("\"unfinished", ""),
+            (
+                "curl -H \"Authorization: Bearer abcdef123\" https://api.openai.com/v1/models",
+                "-H \"Authorization: Bearer •••\" https://api.openai.com/v1/models",
+            ),
+            (
+                "x --password=hunter22 --port=8080",
+                "--password=••• --port=8080",
+            ),
+            ("x sk-proj-abcdefgh12345678", "•••"),
+            ("x 8f14e45fceea167a5a36dedd4bea2543", "•••"),
+            ("x hushkey:OPENAI_API_KEY", "hushkey:OPENAI_API_KEY"),
+            ("x a\u{202e}b\u{7}c\nd", "a\\u{202e}b\\u{7}c d"),
+        ] {
+            assert_eq!(shown_arguments(without_program(line)), want, "{line}");
+        }
+        let long = shown_arguments(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), 301);
+    }
+}

@@ -6,15 +6,56 @@ use std::task::{Context, Poll, ready};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
+use hyper::Method;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use zeroize::Zeroizing;
 
+use crate::vault::is_name_byte;
+
+/// What stands in files, variables, and settings instead of a key.
+pub const REFERENCE: &str = "hushkey:";
+
+/// The names in a text such as `postgres://shop:hushkey:DB_PASSWORD@db:5432`.
+pub fn names_in(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    replace_names(text, |name| {
+        names.push(&text[name]);
+        None
+    });
+    names
+}
+
+/// Puts something else in the place of every `hushkey:NAME`.
+pub fn replace_names(
+    text: &str,
+    mut with: impl FnMut(std::ops::Range<usize>) -> Option<String>,
+) -> String {
+    let (mut out, mut done) = (String::new(), 0);
+    while let Some(at) = text[done..].find(REFERENCE).map(|at| done + at) {
+        let start = at + REFERENCE.len();
+        let length = text[start..].bytes().take_while(|b| is_name_byte(*b));
+        let end = start + length.count();
+        out.push_str(&text[done..at]);
+        // `hushkey:8080` is a port, not a key.
+        let is_name = text[start..end].bytes().any(|b| b.is_ascii_alphabetic());
+        match is_name.then(|| with(start..end)).flatten() {
+            Some(new) => out.push_str(&new),
+            None => out.push_str(&text[at..end]),
+        }
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
 /// Where a key may be written. Nothing outside these places is ever swapped,
-/// so a stand-in sent in a body, a path or another header stays worthless.
+/// so a stand-in sent in a body, a path, or another header stays worthless.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
     Bearer,
+    /// Alone in `Authorization`, without a scheme.
+    Token,
     Basic,
     Header(HeaderName),
 }
@@ -23,6 +64,7 @@ impl Place {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "bearer" => Some(Self::Bearer),
+            "token" => Some(Self::Token),
             "basic" => Some(Self::Basic),
             _ => text
                 .strip_prefix("header:")
@@ -32,98 +74,172 @@ impl Place {
     }
 }
 
+/// A key that programs in one run may use by its stand-in or its name.
 pub struct Grant {
     pub name: String,
-    pub real: Zeroizing<String>,
     pub stand_in: String,
     pub hosts: Vec<String>,
     pub places: Vec<Place>,
+    pub read_only: bool,
+}
+
+/// A stand-in or a name found where a key belongs. `put` writes the real key.
+#[derive(Debug, PartialEq)]
+pub struct Found {
+    /// Index of the grant.
+    pub grant: usize,
+    header: usize,
+    shape: Shape,
+}
+
+#[derive(Debug, PartialEq)]
+enum Shape {
+    Alone,
+    After { scheme: String },
+    Password { scheme: String, user: String },
+    User { scheme: String, password: String },
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Refused {
-    /// The stand-in is valid, but not for this host.
-    WrongHost { key: String },
-    /// The stand-in is valid here, but not in this header.
-    WrongPlace { key: String },
+    /// The key belongs to other hosts.
+    Host(String),
+    /// The key is not used in this header.
+    Place(String),
+    /// The key may only read.
+    Method(String),
 }
 
-/// Text that must not reach the child, and what it is replaced with.
+/// Text that must not reach the program, and what it is replaced with.
 pub type Pairs = Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>;
 
-/// Swaps stand-ins in the authentication headers. Returns what has to be
-/// hidden in the reply, empty when nothing was swapped.
-pub fn swap_request(
+/// Finds the keys a request asks for and checks each against its rule. The
+/// request is not changed.
+pub fn find(
     grants: &[Grant],
     host: &str,
-    headers: &mut HeaderMap,
-) -> Result<Pairs, Refused> {
-    let mut pairs = Pairs::new();
-    for (name, value) in headers.iter_mut() {
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Vec<Found>, Refused> {
+    let mut all = Vec::new();
+    for (header, (name, value)) in headers.iter().enumerate() {
         let Ok(text) = value.to_str() else { continue };
-        let Some((grant, place, new, pair)) = find(grants, name, text) else {
+        let Some((grant, place, shape)) = find_in(grants, name, text) else {
             continue;
         };
-        if !grant.hosts.iter().any(|h| h == host) {
-            return Err(Refused::WrongHost {
-                key: grant.name.clone(),
-            });
+        let Grant {
+            name,
+            hosts,
+            places,
+            read_only,
+            ..
+        } = &grants[grant];
+        if !hosts.iter().any(|h| h == host) {
+            return Err(Refused::Host(name.clone()));
         }
-        if !grant.places.contains(&place) {
-            return Err(Refused::WrongPlace {
-                key: grant.name.clone(),
-            });
+        if !places.contains(&place) {
+            return Err(Refused::Place(name.clone()));
         }
-        let mut swapped = HeaderValue::from_str(&new).expect("a checked key is a valid header");
-        swapped.set_sensitive(true);
-        *value = swapped;
-        pairs.push((
-            Zeroizing::new(grant.real.as_bytes().to_vec()),
-            grant.stand_in.clone().into_bytes(),
-        ));
-        pairs.extend(pair);
+        if *read_only && method != Method::GET && method != Method::HEAD {
+            return Err(Refused::Method(name.clone()));
+        }
+        all.push(Found {
+            grant,
+            header,
+            shape,
+        });
     }
-    Ok(pairs)
+    Ok(all)
 }
 
-type Found<'a> = (
-    &'a Grant,
-    Place,
-    Zeroizing<String>,
-    Option<(Zeroizing<Vec<u8>>, Vec<u8>)>,
-);
-
-fn find<'a>(grants: &'a [Grant], name: &HeaderName, text: &str) -> Option<Found<'a>> {
-    let by_stand_in = |candidate: &str| grants.iter().find(|g| g.stand_in == candidate);
+fn find_in(grants: &[Grant], name: &HeaderName, text: &str) -> Option<(usize, Place, Shape)> {
+    let whole = |text: &str| {
+        grants.iter().position(|g| {
+            text == g.stand_in || text.strip_prefix(REFERENCE).is_some_and(|n| n == g.name)
+        })
+    };
+    let text = text.trim();
     if name != AUTHORIZATION {
-        let grant = by_stand_in(text.trim())?;
-        return Some((grant, Place::Header(name.clone()), grant.real.clone(), None));
+        return Some((whole(text)?, Place::Header(name.clone()), Shape::Alone));
     }
-    let (scheme, rest) = text.split_once(' ')?;
-    let rest = rest.trim();
+    let Some((scheme, rest)) = text.split_once(' ') else {
+        return Some((whole(text)?, Place::Token, Shape::Alone));
+    };
+    let (scheme, rest) = (scheme.to_owned(), rest.trim());
     if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token") {
-        let grant = by_stand_in(rest)?;
-        let new = Zeroizing::new(format!("{scheme} {}", grant.real.as_str()));
-        return Some((grant, Place::Bearer, new, None));
+        return Some((whole(rest)?, Place::Bearer, Shape::After { scheme }));
     }
-    if scheme.eq_ignore_ascii_case("basic") {
-        let decoded = String::from_utf8(B64.decode(rest).ok()?).ok()?;
-        let (user, password) = decoded.split_once(':')?;
-        let (grant, plain) = if let Some(g) = by_stand_in(password) {
-            (g, Zeroizing::new(format!("{user}:{}", g.real.as_str())))
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let login = String::from_utf8(B64.decode(rest).ok()?).ok()?;
+    // A name has a colon of its own, so try every way to cut the login in two.
+    let cuts = login.match_indices(':').map(|(at, _)| login.split_at(at));
+    cuts.filter_map(|(user, password)| {
+        let password = &password[1..];
+        let shape = if let Some(grant) = whole(password) {
+            let user = user.to_owned();
+            (
+                grant,
+                Place::Basic,
+                Shape::Password {
+                    scheme: scheme.clone(),
+                    user,
+                },
+            )
         } else {
-            let g = by_stand_in(user)?;
-            (g, Zeroizing::new(format!("{}:{password}", g.real.as_str())))
+            let password = password.to_owned();
+            (
+                whole(user)?,
+                Place::Basic,
+                Shape::User {
+                    scheme: scheme.clone(),
+                    password,
+                },
+            )
         };
-        let encoded = Zeroizing::new(B64.encode(plain.as_bytes()));
-        let new = Zeroizing::new(format!("{scheme} {}", encoded.as_str()));
-        let pair = (
-            Zeroizing::new(encoded.as_bytes().to_vec()),
-            rest.as_bytes().to_vec(),
-        );
-        return Some((grant, Place::Basic, new, Some(pair)));
+        Some(shape)
+    })
+    .next()
+}
+
+impl Found {
+    /// Writes the real key into the request and adds what the reply must hide.
+    pub fn put(
+        self,
+        grant: &Grant,
+        real: &Zeroizing<String>,
+        headers: &mut HeaderMap,
+        pairs: &mut Pairs,
+    ) {
+        let stand_in = &grant.stand_in;
+        let login = |user: &str, password: &str| {
+            Zeroizing::new(B64.encode(Zeroizing::new(format!("{user}:{password}")).as_bytes()))
+        };
+        let mut encoded = None;
+        let new = Zeroizing::new(match &self.shape {
+            Shape::Alone => real.to_string(),
+            Shape::After { scheme } => format!("{scheme} {}", real.as_str()),
+            Shape::Password { scheme, user } => {
+                let (new, old) = (login(user, real), login(user, stand_in));
+                let text = format!("{scheme} {}", new.as_str());
+                encoded = Some((new, old));
+                text
+            }
+            Shape::User { scheme, password } => {
+                let (new, old) = (login(real, password), login(stand_in, password));
+                let text = format!("{scheme} {}", new.as_str());
+                encoded = Some((new, old));
+                text
+            }
+        });
+        let mut value = HeaderValue::from_str(&new).expect("a checked key is a valid header");
+        value.set_sensitive(true);
+        *headers.iter_mut().nth(self.header).expect("found above").1 = value;
+        let bytes = |text: &str| text.as_bytes().to_vec();
+        pairs.push((Zeroizing::new(bytes(real)), bytes(stand_in)));
+        pairs.extend(encoded.map(|(new, old)| (Zeroizing::new(bytes(&new)), bytes(&old))));
     }
-    None
 }
 
 pub fn hide_in_headers(pairs: &Pairs, headers: &mut HeaderMap) {
@@ -155,6 +271,14 @@ struct Hider {
 }
 
 impl Hider {
+    fn new(real: Zeroizing<Vec<u8>>, stand_in: Vec<u8>) -> Self {
+        Self {
+            real,
+            stand_in,
+            held: Vec::new(),
+        }
+    }
+
     fn push(&mut self, chunk: &[u8], last: bool) -> Vec<u8> {
         let mut input = std::mem::take(&mut self.held);
         input.extend_from_slice(chunk);
@@ -193,11 +317,7 @@ impl<B> Hidden<B> {
     pub fn new(inner: B, pairs: Pairs) -> Self {
         let hiders = pairs
             .iter()
-            .map(|(real, stand_in)| Hider {
-                real: real.clone(),
-                stand_in: stand_in.clone(),
-                held: Vec::new(),
-            })
+            .map(|(real, stand_in)| Hider::new(real.clone(), stand_in.clone()))
             .collect();
         Self {
             inner,
@@ -270,14 +390,79 @@ where
     }
 }
 
-/// Public key prefixes that SDKs check for. Only these are copied into a
-/// stand-in, because any other start could be part of the secret.
+/// The real key in the messages a host sends over a WebSocket. Their length is
+/// already announced, so the stand-in is cut or filled to the same length.
+pub struct HiddenMessages {
+    hiders: Vec<Hider>,
+    head: Vec<u8>,
+    /// Bytes of the current frame that have not arrived yet.
+    left: u64,
+}
+
+impl HiddenMessages {
+    pub fn new(pairs: &Pairs) -> Self {
+        let hiders = pairs.iter().map(|(real, stand_in)| {
+            let mut same = stand_in.clone();
+            same.resize(real.len(), b'*');
+            Hider::new(real.clone(), same)
+        });
+        Self {
+            hiders: hiders.collect(),
+            head: Vec::new(),
+            left: 0,
+        }
+    }
+
+    pub fn pass(&mut self, mut chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len());
+        while !chunk.is_empty() {
+            if self.left == 0 {
+                self.head.push(chunk[0]);
+                chunk = &chunk[1..];
+                if let Some(length) = frame_length(&self.head) {
+                    out.append(&mut self.head);
+                    self.left = length;
+                }
+                continue;
+            }
+            let here = chunk
+                .len()
+                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            self.left -= here as u64;
+            let mut data = chunk[..here].to_vec();
+            for hider in &mut self.hiders {
+                data = hider.push(&data, self.left == 0);
+            }
+            out.extend(data);
+            chunk = &chunk[here..];
+        }
+        out
+    }
+}
+
+/// The payload length once a frame's head is complete. Hosts never mask.
+fn frame_length(head: &[u8]) -> Option<u64> {
+    let wide = match head.get(1)? & 0x7f {
+        126 => 2,
+        127 => 8,
+        short => return Some(short.into()),
+    };
+    let bytes = head.get(2..2 + wide)?;
+    Some(bytes.iter().fold(0, |sum, b| sum << 8 | u64::from(*b)))
+}
+
+/// Public starts that SDKs check for. Only these are copied into a stand-in,
+/// because any other start could be part of the secret.
 const KNOWN_STARTS: &[&str] = &[
     "sk-ant-api03-",
     "sk-ant-",
     "sk-proj-",
     "sk-svcacct-",
     "sk-or-v1-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
     "sk-",
     "github_pat_",
     "ghp_",
@@ -286,20 +471,28 @@ const KNOWN_STARTS: &[&str] = &[
     "glpat-",
     "hf_",
     "xoxb-",
+    "xoxp-",
     "AIza",
+    "gsk_",
+    "lin_api_",
+    "ntn_",
+    "pplx-",
+    "r8_",
+    "re_",
 ];
 
-/// A worthless token with the length and public prefix of the real key and at
+pub fn known_start(key: &str) -> &'static str {
+    let known = KNOWN_STARTS.iter().filter(|s| key.starts_with(**s));
+    known.max_by_key(|s| s.len()).unwrap_or(&"")
+}
+
+/// A worthless token with the length and the public start of the real key and at
 /// least 22 random letters or digits (130 bits).
-pub fn make_stand_in(real: &str) -> String {
+pub fn make_stand_in(start: &str, length: usize) -> String {
     const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let start = KNOWN_STARTS
-        .iter()
-        .find(|p| real.starts_with(**p))
-        .unwrap_or(&"");
     let mut text = format!("{start}hushkey");
-    let random = real.len().saturating_sub(text.len()).max(22);
-    while text.len() < start.len() + 7 + random {
+    let full = length.max(text.len() + 22);
+    while text.len() < full {
         let mut byte = [0u8; 1];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut byte)
             .expect("Windows random source");
@@ -316,92 +509,145 @@ mod tests {
     use super::*;
 
     const REAL: &str = "sk-proj-REALREALREALREALREALREALREALREAL1234";
+    const HOST: &str = "api.openai.com";
+
+    fn real() -> Zeroizing<String> {
+        Zeroizing::new(REAL.into())
+    }
 
     fn grant() -> Grant {
         Grant {
-            name: "openai".into(),
-            real: Zeroizing::new(REAL.into()),
-            stand_in: make_stand_in(REAL),
-            hosts: vec!["api.openai.com".into()],
-            places: vec![Place::Bearer, Place::Basic],
+            name: "OPENAI_API_KEY".into(),
+            stand_in: make_stand_in(known_start(REAL), REAL.len()),
+            hosts: vec![HOST.into()],
+            places: ["bearer", "token", "basic", "header:x-api-key"]
+                .map(|p| Place::parse(p).unwrap())
+                .to_vec(),
+            read_only: false,
         }
     }
 
     fn headers(name: &'static str, value: &str) -> HeaderMap {
         let mut map = HeaderMap::new();
+        map.insert("accept", "*/*".parse().unwrap());
         map.insert(name, value.parse().unwrap());
         map
     }
 
+    /// Swaps one header the way the gate does.
+    fn swap(grant: &Grant, name: &'static str, value: &str) -> (String, Pairs) {
+        let mut map = headers(name, value);
+        let grants = std::slice::from_ref(grant);
+        let mut pairs = Pairs::new();
+        for found in find(grants, HOST, &Method::POST, &map).unwrap() {
+            found.put(grant, &real(), &mut map, &mut pairs);
+        }
+        (map[name].to_str().unwrap().to_owned(), pairs)
+    }
+
     #[test]
-    fn stand_in_has_shape_but_no_secret() {
-        let one = make_stand_in(REAL);
+    fn a_stand_in_has_the_shape_but_no_secret() {
+        let one = make_stand_in("sk-proj-", REAL.len());
         assert_eq!(one.len(), REAL.len());
         assert!(one.starts_with("sk-proj-hushkey"));
-        assert_ne!(one, make_stand_in(REAL));
-        assert_eq!(make_stand_in("short-secret").len(), 29);
-        assert!(!make_stand_in("my-own-secret-format").contains("my-"));
+        assert_ne!(one, make_stand_in("sk-proj-", REAL.len()));
+        assert_eq!(make_stand_in("", 12).len(), 29);
+        assert_eq!(known_start("sk-proj-abc"), "sk-proj-");
+        assert_eq!(known_start("my-own-secret-format"), "");
     }
 
     #[test]
-    fn swaps_only_for_its_host_and_place() {
-        let g = [grant()];
-        let token = format!("Bearer {}", g[0].stand_in);
-
-        let mut ok = headers("authorization", &token);
-        assert_eq!(
-            swap_request(&g, "api.openai.com", &mut ok).unwrap().len(),
-            1
-        );
-        assert_eq!(ok["authorization"], format!("Bearer {REAL}"));
-
-        let mut other = headers("authorization", &token);
-        let refused = swap_request(&g, "evil.example", &mut other);
-        assert_eq!(
-            refused.unwrap_err(),
-            Refused::WrongHost {
-                key: "openai".into()
+    fn a_name_works_wherever_the_stand_in_does() {
+        let g = grant();
+        let stand_in = g.stand_in.clone();
+        let b64 = |text: &str| B64.encode(text);
+        for key in [stand_in.as_str(), "hushkey:OPENAI_API_KEY"] {
+            for (name, sent, want) in [
+                (
+                    "authorization",
+                    format!("Bearer {key}"),
+                    format!("Bearer {REAL}"),
+                ),
+                (
+                    "authorization",
+                    format!("token {key}"),
+                    format!("token {REAL}"),
+                ),
+                ("authorization", key.to_owned(), REAL.to_owned()),
+                ("x-api-key", key.to_owned(), REAL.to_owned()),
+                (
+                    "authorization",
+                    format!("Basic {}", b64(&format!("x:{key}"))),
+                    format!("Basic {}", b64(&format!("x:{REAL}"))),
+                ),
+                (
+                    "authorization",
+                    format!("Basic {}", b64(&format!("{key}:"))),
+                    format!("Basic {}", b64(&format!("{REAL}:"))),
+                ),
+            ] {
+                let (got, pairs) = swap(&g, name, &sent);
+                assert_eq!(got, want, "{name}: {sent}");
+                assert_eq!(pairs[0].1, stand_in.as_bytes());
+                assert_eq!(pairs.len(), 1 + usize::from(sent.starts_with("Basic")));
             }
+        }
+        let longer = swap(&g, "x-api-key", "hushkey:OPENAI_API_KEY_2");
+        assert!(longer.1.is_empty(), "names compare exactly");
+    }
+
+    #[test]
+    fn a_key_stays_with_its_host_place_and_method() {
+        let mut g = [grant()];
+        let token = format!("Bearer {}", g[0].stand_in);
+        let name = || "OPENAI_API_KEY".to_owned();
+        let ok = headers("authorization", &token);
+        let look =
+            |g: &[Grant], host: &str, method: Method, map: &HeaderMap| find(g, host, &method, map);
+        assert_eq!(
+            look(&g, "evil.example", Method::GET, &ok),
+            Err(Refused::Host(name()))
         );
-        assert_eq!(other["authorization"], token);
-
-        let mut agent = headers("user-agent", &g[0].stand_in);
-        assert!(swap_request(&g, "api.openai.com", &mut agent).is_err());
-
-        let mut inside = headers("user-agent", &format!("x {} y", g[0].stand_in));
-        assert!(
-            swap_request(&g, "api.openai.com", &mut inside)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            look(
+                &g,
+                HOST,
+                Method::GET,
+                &headers("user-agent", &g[0].stand_in)
+            ),
+            Err(Refused::Place(name()))
+        );
+        let inside = headers("user-agent", &format!("x {} y", g[0].stand_in));
+        assert_eq!(look(&g, HOST, Method::GET, &inside), Ok(vec![]));
+        g[0].read_only = true;
+        assert_eq!(look(&g, HOST, Method::HEAD, &ok).unwrap().len(), 1);
+        assert_eq!(
+            look(&g, HOST, Method::DELETE, &ok),
+            Err(Refused::Method(name()))
         );
     }
 
     #[test]
-    fn basic_password_is_swapped_and_both_forms_are_hidden() {
-        let g = [grant()];
-        let sent = B64.encode(format!("x-access-token:{}", g[0].stand_in));
-        let mut map = headers("authorization", &format!("Basic {sent}"));
-        let pairs = swap_request(&g, "api.openai.com", &mut map).unwrap();
-        let real = B64.encode(format!("x-access-token:{REAL}"));
-        assert_eq!(map["authorization"], format!("Basic {real}"));
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(
-            pairs[1],
-            (Zeroizing::new(real.into_bytes()), sent.into_bytes())
-        );
+    fn finds_names_inside_longer_values() {
+        let url = "postgres://shop:hushkey:DB_PASSWORD@db.internal:5432/shop";
+        assert_eq!(names_in(url), ["DB_PASSWORD"]);
+        assert_eq!(names_in("http://hushkey:8080/ hushkey: x"), [""; 0]);
+        let filled = replace_names(url, |name| {
+            (&url[name] == "DB_PASSWORD").then(|| "real".into())
+        });
+        assert_eq!(filled, "postgres://shop:real@db.internal:5432/shop");
+        let two = "a=hushkey:A.b, hushkey:C-2 hushkey:D";
+        assert_eq!(names_in(two), ["A.b", "C-2", "D"]);
+        assert_eq!(replace_names(two, |_| None), two);
     }
 
     #[test]
     fn hides_the_key_at_every_split() {
-        let stand_in = make_stand_in(REAL);
+        let stand_in = grant().stand_in;
         let text = format!("a{REAL}b sk-proj-REAL {REAL}{REAL}s");
         let want = text.replace(REAL, &stand_in);
         for size in 1..text.len() {
-            let mut hider = Hider {
-                real: Zeroizing::new(REAL.into()),
-                stand_in: stand_in.clone().into_bytes(),
-                held: Vec::new(),
-            };
+            let mut hider = Hider::new(Zeroizing::new(REAL.into()), stand_in.clone().into());
             let mut out = Vec::new();
             for chunk in text.as_bytes().chunks(size) {
                 out.extend(hider.push(chunk, false));
@@ -413,14 +659,35 @@ mod tests {
 
     #[test]
     fn holds_nothing_back_at_the_end_of_an_event() {
-        let mut hider = Hider {
-            real: Zeroizing::new(REAL.into()),
-            stand_in: make_stand_in(REAL).into_bytes(),
-            held: Vec::new(),
+        let mut hider = Hider::new(Zeroizing::new(REAL.into()), grant().stand_in.into());
+        let event = b"data: {\"n\":1}\n\n";
+        assert_eq!(hider.push(event, false), event);
+    }
+
+    #[test]
+    fn hides_the_key_in_messages_and_never_delays_one() {
+        let frame = |text: &str| {
+            let mut frame = vec![0x81, 126, 0, 0];
+            frame[2..4].copy_from_slice(&(text.len() as u16).to_be_bytes());
+            frame.extend(text.bytes());
+            frame
         };
-        assert_eq!(
-            hider.push(b"data: {\"n\":1}\n\n", false),
-            b"data: {\"n\":1}\n\n"
-        );
+        let short = grant().stand_in[..20].to_owned();
+        let pairs = vec![(Zeroizing::new(REAL.into()), short.clone().into_bytes())];
+        let filled = format!("{short}{}", "*".repeat(REAL.len() - 20));
+        // The second message ends like the start of the key, and still arrives.
+        let (one, two) = (format!("you sent {REAL}!"), "ends with sk-proj-".to_owned());
+        let sent = [vec![0x89, 0], frame(&one), frame(&two)].concat();
+        let want = [
+            vec![0x89, 0],
+            frame(&one.replace(REAL, &filled)),
+            frame(&two),
+        ]
+        .concat();
+        for size in 1..sent.len() {
+            let mut messages = HiddenMessages::new(&pairs);
+            let out: Vec<u8> = sent.chunks(size).flat_map(|c| messages.pass(c)).collect();
+            assert_eq!(out, want, "chunk size {size}");
+        }
     }
 }

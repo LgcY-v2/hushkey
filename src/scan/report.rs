@@ -13,10 +13,7 @@ use crate::vault::Fail;
 use crate::words::{careful, count, good, key, mask, quiet, strong};
 
 /// `--move` is for agents and scripts. A person at a terminal is asked.
-pub fn scan_command(
-    move_now: bool,
-    safe: &mut dyn Safe,
-) -> Result<i32, Fail> {
+pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
     let pc = Pc::this()?;
     let start = Instant::now();
     let found = scan(&pc, &std::env::current_dir()?);
@@ -325,6 +322,13 @@ fn local_time(seconds: u64) -> String {
         FileTimeToSystemTime(&file_time, &mut world);
         SystemTimeToTzSpecificLocalTime(std::ptr::null(), &world, &mut local);
     }
-    let SYSTEMTIME { wYear, wMonth, wDay, wHour, wMinute, .. } = local;
+    let SYSTEMTIME {
+        wYear,
+        wMonth,
+        wDay,
+        wHour,
+        wMinute,
+        ..
+    } = local;
     format!("{wYear}-{wMonth:02}-{wDay:02} {wHour:02}:{wMinute:02}")
 }

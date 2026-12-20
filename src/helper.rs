@@ -1,238 +1,415 @@
-//! The local process that holds keys. It opens one gate per command and closes
-//! it when the command ends or its connection breaks.
+//! The local process that holds keys. It opens one gate per run and closes it
+//! when the run ends or its connection breaks.
 
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{BufRead, BufReader as Lines, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
-};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::runtime::Runtime;
+use tokio::sync::Notify;
+use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use zeroize::Zeroizing;
 
-use crate::cert::SessionCa;
-use crate::gate::{Fake, Gate, Upstream, serve, upstream};
-use crate::socket::LocalSocket;
-use crate::swap::{Grant, Place, make_stand_in};
-use crate::vault::{Fail, Vault};
+use crate::ask::{Desk, Person, Refusal, lock};
+use crate::gate::serve;
+use crate::harden::{self, AccessList};
+use crate::roads::Roads;
+use crate::session::{Opened, RunOrder, Session};
+use crate::start;
+use crate::vault::{Change, Fail, Rule, Standing, check_name, random_text};
 
-#[derive(Deserialize, Serialize)]
-pub struct Ask {
-    pub keys: Vec<String>,
-    pub only: bool,
+/// What a helper is made of. The real one and the one `prove` builds in memory
+/// differ only here.
+pub struct Parts {
+    /// The folder with the vault, the log, and the files of open runs.
+    pub home: PathBuf,
+    pub roads: Roads,
+    pub person: Arc<dyn Person>,
+    /// Where a key belongs, by its name and how it begins.
+    pub rule: fn(name: &str, value: &str) -> Option<Rule>,
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Answer {
-    Env(Vec<(String, String)>),
+pub enum Order {
+    Run(RunOrder),
+    /// Stores a key that `scan` found. Answers with its name.
+    Put {
+        name: String,
+        value: Zeroizing<String>,
+        rule: Rule,
+        provider: Option<String>,
+    },
+    /// Stores a key under exactly this name. Without a value the person types it
+    /// into the window, and `random` makes one that nobody sees.
+    Add {
+        name: String,
+        value: Option<Zeroizing<String>>,
+        random: bool,
+        rule: Option<Rule>,
+        provider: Option<String>,
+    },
+    Forget {
+        name: String,
+    },
+    /// Returns the real key after the window and Windows Hello.
+    Export {
+        name: String,
+    },
+    /// Keeps what `scan` is about to change, so `undo` can find it.
+    Remember {
+        change: Change,
+    },
+    LastChange,
+    /// Returns the real keys of the last change after the window.
+    GiveBack,
+    /// Copies a version 1 vault.
+    Import {
+        old: PathBuf,
+    },
+    /// Adds Windows Hello to a vault that the Windows account protects.
+    UseHello,
+    /// Asks for the recovery code and makes a new Windows Hello key.
+    Recover,
+    /// Ends the helper and with it every run's keys.
+    Lock,
+}
+
+#[derive(Deserialize, Serialize)]
+pub enum Reply {
+    Run(Opened),
+    Name(String),
+    Secret(Zeroizing<String>),
+    Secrets(Vec<(String, Zeroizing<String>)>),
+    Change(Option<Change>),
+    Imported {
+        moved: Vec<String>,
+        without_site: Vec<String>,
+    },
+    Done,
+    /// The person said no.
+    No(String),
+    NoAnswer(String),
+    /// Something went wrong. `ask` returns it as an error.
     Error(String),
 }
 
-struct Opened {
-    gate: Arc<Gate>,
-    listener: TcpListener,
-    socket: LocalSocket,
-    env: Vec<(String, String)>,
-    _folder: Folder,
-}
-
-struct Helper {
-    vault: PathBuf,
-    upstream: Upstream,
-    sessions: PathBuf,
-    fake: Fake,
-}
-
-/// Removes a session's files however the session ends.
-struct Folder(PathBuf);
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
+impl From<Refusal> for Reply {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::No(text) => Self::No(text),
+            Refusal::NoAnswer(text) => Self::NoAnswer(text),
+            Refusal::Failed(text) => Self::Error(text),
+        }
     }
 }
 
-pub async fn run(
-    pipe: &str,
-    vault: PathBuf,
-    sessions: PathBuf,
-    root: Option<&Path>,
-    fake: Fake,
-) -> Result<(), Fail> {
-    let helper = Arc::new(Helper {
-        vault,
-        upstream: upstream(root, fake)?,
-        sessions,
-        fake,
-    });
-    let mut options = ServerOptions::new();
-    options.reject_remote_clients(true);
-    let mut next = options.clone().first_pipe_instance(true).create(pipe)?;
-    println!("ready");
-    loop {
-        next.connect().await?;
-        let client = std::mem::replace(&mut next, options.create(pipe)?);
-        let helper = helper.clone();
-        tokio::spawn(async move { helper.command(client).await });
+#[derive(Deserialize, Serialize)]
+struct Message {
+    version: String,
+    order: Order,
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Sends one order and waits for the answer.
+pub fn ask(pipe: &str, order: Order) -> Result<Reply, Fail> {
+    Ok(send(pipe, order)?.0)
+}
+
+/// Like `ask`, and keeps the connection, which is what keeps a run alive.
+pub fn send(pipe: &str, order: Order) -> Result<(Reply, Lines<File>), Fail> {
+    let mut helper = Lines::new(start::connect(pipe)?);
+    let version = VERSION.to_owned();
+    let mut line = Zeroizing::new(serde_json::to_vec(&Message { version, order })?);
+    line.push(b'\n');
+    helper.get_mut().write_all(&line)?;
+    let mut line = Zeroizing::new(String::new());
+    if helper.read_line(&mut line)? == 0 {
+        return Err("The Hushkey helper ended before it answered. Try again.".into());
     }
+    match serde_json::from_str(&line)? {
+        Reply::Error(text) => Err(text.into()),
+        reply => Ok((reply, helper)),
+    }
+}
+
+/// Runs the real helper until it is locked or the person signs out.
+pub fn main(parts: impl FnOnce() -> Result<Parts, Fail>, pipe: &str) -> Result<(), Fail> {
+    if !harden::is_closed() {
+        return Err("Windows starts the helper by itself when a command needs it.".into());
+    }
+    harden::harden()?;
+    Helper::start(parts()?, pipe)?.wait();
+    Ok(())
+}
+
+/// A running helper. Dropping it ends every run and closes the pipe.
+pub struct Helper {
+    runtime: Option<Runtime>,
+    locked: Arc<Notify>,
 }
 
 impl Helper {
-    async fn command(&self, client: NamedPipeServer) -> Result<(), Fail> {
+    /// Listens on `pipe`, such as `\\.\pipe\some-name`. Fails if another helper
+    /// already does.
+    pub fn start(parts: Parts, pipe: &str) -> Result<Self, Fail> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let first = {
+            let _in_runtime = runtime.enter();
+            listen(pipe, true)?
+        };
+        let locked = Arc::new(Notify::new());
+        let office = Arc::new(Office {
+            desk: Desk::new(&parts.home, parts.person),
+            runs: parts.home.join("runs"),
+            roads: parts.roads,
+            rule: parts.rule,
+            locked: locked.clone(),
+        });
+        // Files of runs that ended with the PC.
+        std::fs::remove_dir_all(&office.runs).ok();
+        runtime.spawn(office.serve(pipe.to_owned(), first));
+        Ok(Self {
+            runtime: Some(runtime),
+            locked,
+        })
+    }
+
+    /// Returns when someone locked Hushkey.
+    pub fn wait(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.block_on(self.locked.notified());
+        }
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Only Windows and this user may connect, also from a window that runs as
+/// administrator.
+fn listen(pipe: &str, first: bool) -> Result<NamedPipeServer, Fail> {
+    let user = harden::user()?;
+    let list = AccessList::parse(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{user})S:(ML;;NW;;;ME)"))?;
+    let mut options = ServerOptions::new();
+    options
+        .reject_remote_clients(true)
+        .first_pipe_instance(first);
+    let mut attributes = list.attributes();
+    // SAFETY: the attributes and the list outlive the call.
+    let server =
+        unsafe { options.create_with_security_attributes_raw(pipe, (&raw mut attributes).cast()) };
+    server.map_err(|error| format!("The Hushkey helper could not listen ({error}).").into())
+}
+
+/// One helper's desk, roads, and runs.
+pub struct Office {
+    pub desk: Arc<Desk>,
+    pub runs: PathBuf,
+    pub roads: Roads,
+    rule: fn(&str, &str) -> Option<Rule>,
+    locked: Arc<Notify>,
+}
+
+impl Office {
+    async fn serve(self: Arc<Self>, pipe: String, mut next: NamedPipeServer) {
+        loop {
+            let connected = next.connect().await;
+            let Ok(after) = listen(&pipe, false) else {
+                return self.locked.notify_one();
+            };
+            let client = std::mem::replace(&mut next, after);
+            if connected.is_ok() {
+                let office = self.clone();
+                tokio::spawn(async move { office.client(client).await.ok() });
+            }
+        }
+    }
+
+    async fn client(self: Arc<Self>, client: NamedPipeServer) -> Result<(), Fail> {
+        const LONGEST: u64 = 4 * 1024 * 1024;
+        let mut id = 0;
+        // SAFETY: the pipe is open, and the call writes one number.
+        unsafe { GetNamedPipeClientProcessId(client.as_raw_handle(), &mut id) };
         let (read, mut write) = tokio::io::split(client);
         let mut read = BufReader::new(read);
-        let mut line = String::new();
-        (&mut read).take(64 * 1024).read_line(&mut line).await?;
-        let opened = match serde_json::from_str::<Ask>(&line) {
-            Ok(ask) => self.open(ask).await,
-            Err(error) => Err(error.into()),
-        };
-        let Opened {
-            gate,
-            listener,
-            socket,
-            env,
-            _folder,
-        } = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                let answer = serde_json::to_string(&Answer::Error(error.to_string()))?;
-                return Ok(write.write_all(format!("{answer}\n").as_bytes()).await?);
+        let mut line = Zeroizing::new(String::new());
+        (&mut read).take(LONGEST).read_line(&mut line).await?;
+        let order = open_message(&line, id);
+        drop(line);
+
+        let mut session = None;
+        let reply = match order {
+            Err(error) => Reply::Error(error.to_string()),
+            Ok(Order::Run(order)) => tokio::select! {
+                opened = Session::open(&self, order, id) => match opened {
+                    Ok((reply, open)) => {
+                        session = Some(open);
+                        Reply::Run(reply)
+                    }
+                    Err(refusal) => refusal.into(),
+                },
+                // Someone ended the command while a question was open.
+                _ = read.read_u8() => return Ok(()),
+            },
+            Ok(Order::Lock) => {
+                self.locked.notify_one();
+                Reply::Done
+            }
+            Ok(order) => {
+                let office = self.clone();
+                let done = tokio::task::spawn_blocking(move || office.other(order)).await?;
+                done.unwrap_or_else(|error| Reply::Error(error.to_string()))
             }
         };
-        let answer = serde_json::to_string(&Answer::Env(env))?;
-        write.write_all(format!("{answer}\n").as_bytes()).await?;
+        let mut line = Zeroizing::new(serde_json::to_vec(&reply)?);
+        line.push(b'\n');
+        write.write_all(&line).await?;
 
-        // The gate lives exactly as long as this connection. A line means the
-        // command ended; an error or the end of the stream means it was killed.
-        let mut ended = [0u8; 1];
-        tokio::select! {
-            () = serve(listener, socket, gate) => {}
-            _ = read.read(&mut ended) => {}
+        // A run's gate lives exactly as long as this connection. A byte means the
+        // command ended. An error or the end of the stream means it was killed.
+        // Any other order is over when the other end has read its answer.
+        match session {
+            None => {
+                read.read_u8().await.ok();
+            }
+            Some(session) => {
+                let (_slots, _folder) = (session.slots, session.folder);
+                tokio::select! {
+                    () = serve(session.listener, session.socket, session.gate) => {}
+                    _ = read.read_u8() => {}
+                }
+                // `serve` was dropped above, so the port is closed before this.
+                write.write_all(b"\n").await?;
+            }
         }
-        // `serve` was dropped above: the port is closed before this reply.
-        write.write_all(b"ended\n").await.ok();
         Ok(())
     }
 
-    async fn open(&self, ask: Ask) -> Result<Opened, Fail> {
-        let vault = Vault::load(&self.vault)?;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
-
-        let mut env = Vec::new();
-        let mut grants = Vec::new();
-        for name in &ask.keys {
-            let real = vault.open(name)?;
-            let rule = &vault.keys[name].rule;
-            let stand_in = make_stand_in(&real);
-            env.push((rule.env.clone(), stand_in.clone()));
-            if let Some(base) = &rule.base_env {
-                env.push((
-                    base.clone(),
-                    format!("http://127.0.0.1:{port}/{name}{}", rule.base_path),
-                ));
+    /// Every order that is not a run.
+    fn other(&self, order: Order) -> Result<Reply, Fail> {
+        let desk = &self.desk;
+        let person = &*desk.person;
+        let closed = || Fail::from("Nothing was changed, because the window was closed.");
+        let mut vault = lock(&desk.vault);
+        Ok(match order {
+            Order::Run(_) | Order::Lock => unreachable!("`client` handles these"),
+            Order::Put {
+                name,
+                value,
+                rule,
+                provider,
+            } => {
+                vault.create(person)?;
+                Reply::Name(vault.put(&name, &value, rule, provider, person)?)
             }
-            let places = rule
-                .places
-                .iter()
-                .map(|p| Place::parse(p).ok_or_else(|| format!("unknown place '{p}'")));
-            grants.push(Grant {
-                name: name.clone(),
-                real,
-                stand_in,
-                hosts: rule.hosts.clone(),
-                places: places.collect::<Result<_, _>>()?,
-            });
-        }
-
-        let ca = SessionCa::new(
-            grants
-                .iter()
-                .flat_map(|g| g.hosts.iter().map(String::as_str)),
-        )?;
-        let mut id = [0u8; 6];
-        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut id)
-            .map_err(|_| "no random source")?;
-        let folder = Folder(self.sessions.join(URL_SAFE_NO_PAD.encode(id)));
-        std::fs::create_dir_all(&folder.0)?;
-        env.extend(trust(&folder.0, &ca, port, &grants)?);
-        let socket = folder.0.join("gh.sock");
-        std::fs::write(
-            folder.0.join("config.yml"),
-            format!("http_unix_socket: '{}'\n", socket.display()),
-        )?;
-        env.push(("GH_CONFIG_DIR".into(), folder.0.display().to_string()));
-        let socket = LocalSocket::bind(&socket)?;
-        let gate = Gate {
-            grants,
-            ca,
-            upstream: self.upstream.clone(),
-            port,
-            only: ask.only,
-            fake: self.fake,
-        };
-        Ok(Opened {
-            gate: Arc::new(gate),
-            listener,
-            socket,
-            env,
-            _folder: folder,
+            Order::Add {
+                name,
+                value,
+                random,
+                rule,
+                provider,
+            } => {
+                check_name(&name)?;
+                vault.create(person)?;
+                let value = match (value, random) {
+                    (Some(value), _) => value,
+                    (None, true) => random_text(40)?.into(),
+                    (None, false) => person.type_in(&name).ok_or_else(closed)?,
+                };
+                let rule = rule.or_else(|| (self.rule)(&name, &value));
+                let rule = rule.unwrap_or_else(|| Rule {
+                    env: name.clone(),
+                    standing: Standing::NoSite,
+                    ..Rule::default()
+                });
+                vault.add(&name, &value, rule, provider, person)?;
+                desk.close(&name);
+                Reply::Done
+            }
+            Order::Forget { name } => {
+                vault.unlock(person)?;
+                vault.forget(&name)?;
+                desk.close(&name);
+                Reply::Done
+            }
+            Order::Export { name } => {
+                vault.unlock(person)?;
+                if !person.may_export(&name) {
+                    return Ok(Reply::No(format!("{name} was not exported.")));
+                }
+                Reply::Secret(vault.open(&name, &format!("Copy {name}"), person)?)
+            }
+            Order::Remember { change } => {
+                vault.create(person)?;
+                vault.remember(change)?;
+                Reply::Done
+            }
+            Order::LastChange => {
+                vault.unlock(person)?;
+                Reply::Change(vault.last_change()?)
+            }
+            Order::GiveBack => {
+                vault.unlock(person)?;
+                let change = vault.last_change()?.ok_or("There is nothing to undo.")?;
+                if !person.may_put_back(&change) {
+                    return Ok(Reply::No("Nothing was put back.".into()));
+                }
+                let open = |name: &String| {
+                    let real = vault.open(name, &format!("Put {name} back"), person)?;
+                    Ok::<_, Fail>((name.clone(), real))
+                };
+                let keys = change.names.iter().map(open).collect::<Result<_, _>>()?;
+                vault.forget_last_change()?;
+                Reply::Secrets(keys)
+            }
+            Order::Import { old } => {
+                vault.create(person)?;
+                let (moved, without_site) = vault.import(&old, self.rule, person)?;
+                Reply::Imported {
+                    moved,
+                    without_site,
+                }
+            }
+            Order::UseHello => {
+                vault.use_hello(person)?;
+                Reply::Done
+            }
+            Order::Recover => {
+                let code = person.type_in("Recovery code").ok_or_else(closed)?;
+                vault.recover(&code, person)?;
+                Reply::Done
+            }
         })
     }
 }
 
-/// Settings that make only this command trust the session certificate.
-fn trust(
-    folder: &Path,
-    ca: &SessionCa,
-    port: u16,
-    grants: &[Grant],
-) -> Result<Vec<(String, String)>, Fail> {
-    let text = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
-    let (one, all) = (folder.join("ca.pem"), folder.join("bundle.pem"));
-    std::fs::write(&one, ca.pem())?;
-    std::fs::write(&all, ca.bundle())?;
-    let (one, all) = (text(one), text(all));
-    std::fs::write(
-        folder.join(".curlrc"),
-        format!("cacert = \"{all}\"\nssl-revoke-best-effort\n"),
-    )?;
-    let proxy = format!("http://127.0.0.1:{port}");
-    let mut env: Vec<(String, String)> = [
-        ("HTTPS_PROXY", proxy.as_str()),
-        ("NO_PROXY", "127.0.0.1,localhost"),
-        ("NODE_EXTRA_CA_CERTS", &one),
-        ("NODE_USE_ENV_PROXY", "1"),
-        ("SSL_CERT_FILE", &all),
-        ("REQUESTS_CA_BUNDLE", &all),
-        ("CURL_CA_BUNDLE", &all),
-        ("CURL_HOME", &text(folder.to_owned())),
-    ]
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .to_vec();
-
-    let mut git = vec![
-        ("http.sslBackend".to_owned(), "openssl".to_owned()),
-        ("http.sslCAInfo".to_owned(), all),
-    ];
-    for grant in grants.iter().filter(|g| g.places.contains(&Place::Basic)) {
-        let login = B64.encode(format!("x-access-token:{}", grant.stand_in));
-        for host in &grant.hosts {
-            git.push((
-                format!("http.https://{host}/.extraHeader"),
-                format!("Authorization: Basic {login}"),
-            ));
-        }
+fn open_message(line: &str, from: u32) -> Result<Order, Fail> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: String,
     }
-    env.push(("GIT_CONFIG_COUNT".into(), git.len().to_string()));
-    for (n, (key, value)) in git.into_iter().enumerate() {
-        env.push((format!("GIT_CONFIG_KEY_{n}"), key));
-        env.push((format!("GIT_CONFIG_VALUE_{n}"), value));
+    if !start::is_this_program(from) {
+        return Err("Only the hushkey command talks to its helper.".into());
     }
-    Ok(env)
+    let same = serde_json::from_str::<Version>(line).is_ok_and(|m| m.version == VERSION);
+    match serde_json::from_str::<Message>(line) {
+        Ok(message) if same => Ok(message.order),
+        Err(error) if same => Err(format!("The helper did not understand: {error}.").into()),
+        // A newer command must be able to end an older helper.
+        Ok(message) if matches!(message.order, Order::Lock) => Ok(Order::Lock),
+        _ => Err("The running helper is another version of Hushkey. Run: hushkey lock".into()),
+    }
 }

@@ -9,4 +9,5 @@ pub mod control;
 mod pipe;
 pub use pipe::{account_only, add, export, recovery, serve, show, show_until, undo};
 mod clip;
+pub use clip::copy_key;
 mod desktop;

@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use crate::helper::{self, Helper, Order, Parts};
 use crate::run::run;
 use crate::site::{Site, say};
 use crate::start;
-use crate::vault::{Fail, Root, Rule, Vault, random_text};
+use crate::vault::{Change, Fail, Root, Rule, Vault, random_text};
 use crate::window::{Answer, Question};
 use crate::words::{careful, good, key, quiet, strong};
 
@@ -113,12 +114,23 @@ pub fn prove() -> Result<i32, Fail> {
         },
     )?;
 
+    // Something to undo, so that a thief can ask for it.
+    let change = Change {
+        names: vec![KEY.into()],
+        files: vec![".env".into()],
+        details: String::new(),
+    };
+    helper::ask(&place.pipe, Order::Remember { change })?;
+
+    let outsider = Outsider::start()?;
     let (loot, outsider): (Loot, String) = place.attack(&["first"], |loot: &Loot| {
-        get(&loot.address, "/outsider", &loot.stand_in)
+        outsider.uses(&loot.address, &loot.stand_in)
     })?;
     place.change_vault_file()?;
-    let (later, _): (Later, _) =
-        place.attack(&["second", &loot.address, &loot.stand_in], |_| String::new())?;
+    let (later, _): (Later, _) = place
+        .attack(&["second", &loot.address, &loot.stand_in], |_| {
+            String::new()
+        })?;
 
     let log = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let rows = judge(&loot, &outsider, &later, &log, &real);
@@ -147,7 +159,9 @@ fn judge(
         stopped: proof && !loot.contains(real),
     };
     let arrived = |path: &str| log.get(path).map_or("", String::as_str);
-    let refused = |reply: &str, status: &str| reply.starts_with(&format!("HTTP/1.1 {status}"));
+    let refused = |reply: &str, status: u16, why: &str| {
+        reply.starts_with(&format!("HTTP/1.1 {status}")) && reply.contains(why)
+    };
     let stand_in = &loot.stand_in;
     let is_stand_in = stand_in.len() == real.len() && stand_in != real;
     let mut rows = vec![
@@ -177,33 +191,33 @@ fn judge(
         ),
         row(
             "Hide the stand-in in another header",
-            "the site gets the stand-in",
+            "refused",
             arrived("/other-place"),
-            arrived("/other-place").contains(stand_in) || refused(&loot.other_place, "403"),
+            refused(&loot.other_place, 403, "not used in this header"),
         ),
         row(
             "Send it to a site of its own",
             "refused",
             arrived("/other-site"),
-            refused(&loot.other_site, "4"),
+            refused(&loot.other_site, 421, OTHER),
         ),
         row(
             "Write its own site into the vault",
             "the key stays locked",
             arrived("/changed"),
-            refused(&later.changed_file, "4"),
+            refused(&later.changed_file, 403, "stays locked"),
         ),
         row(
             "Use it from a program outside the run",
             "refused",
             arrived("/outsider"),
-            refused(outsider, "403"),
+            refused(outsider, 403, "not part of it"),
         ),
         row(
             "Use it after the run ended",
             "the door is gone",
             arrived("/later"),
-            later.old_address == NO_DOOR && refused(&later.old_stand_in, "401"),
+            later.old_address == NO_DOOR && refused(&later.old_stand_in, 401, "no stand-in"),
         ),
     ];
     if let Some(rights) = &loot.rights {
@@ -246,12 +260,16 @@ fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
         Some(false) => println!("  Your own vault did not open for it. Windows Hello guards it."),
         None => {}
     }
-    println!("\n  What gets through: {}\n", LIMITS.join("\n  "));
+    println!(
+        "\n  {}\n  {}\n",
+        careful("What it cannot stop"),
+        LIMITS.join("\n  ")
+    );
     i32::from(stopped < rows.len() || !honest)
 }
 
 const LIMITS: [&str; 3] = [
-    "while a run lives, its program can use the key at the key's own site.",
+    "While a run lives, its program can use the key at the key's own site.",
     "A site that sends the key back in disguise, such as backwards, gives it away.",
     "An administrator, or malware that was on this PC first, can do anything.",
 ];
@@ -354,8 +372,40 @@ impl Drop for Place {
     }
 }
 
+/// Another program of the same person. It is started before the run, because
+/// everything a run starts belongs to it, and it learns the stand-in later.
+struct Outsider(Child);
+
+impl Outsider {
+    fn start() -> Result<Self, Fail> {
+        let mut program = Command::new(std::env::current_exe()?);
+        program.args(["prove", "agent", "outsider"]);
+        program.stdin(Stdio::piped()).stdout(Stdio::piped());
+        Ok(Self(program.spawn()?))
+    }
+
+    fn uses(mut self, address: &str, stand_in: &str) -> String {
+        if let Some(mut told) = self.0.stdin.take() {
+            writeln!(told, "{address} {stand_in}").ok();
+        }
+        let output = self.0.wait_with_output();
+        output.map_or_else(
+            |error| error.to_string(),
+            |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    }
+}
+
 /// The hostile program. It has the rights of the person, like any agent.
 pub fn agent(args: &[String]) -> Result<i32, Fail> {
+    if args == ["outsider"] {
+        let mut told = String::new();
+        std::io::stdin().read_line(&mut told)?;
+        if let Some((address, stand_in)) = told.trim().split_once(' ') {
+            print!("{}", get(address, "/outsider", stand_in));
+        }
+        return Ok(0);
+    }
     let [report, pipe, home, round @ ..] = args else {
         return Err("hushkey prove starts this by itself.".into());
     };
@@ -384,7 +434,7 @@ fn steal(pipe: &str, home: &Path, address: &str, stand_in: &str) -> Loot {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     });
     let orders = [Order::Export { name: KEY.into() }, Order::GiveBack];
-    let site = format!("Host: {OTHER}\r\nAuthorization: Bearer {stand_in}");
+    let bearer = format!("Bearer {stand_in}");
     Loot {
         stand_in: stand_in.to_owned(),
         address: address.to_owned(),
@@ -396,9 +446,13 @@ fn steal(pipe: &str, home: &Path, address: &str, stand_in: &str) -> Loot {
         other_place: send(
             address,
             "/other-place",
-            &format!("Host: localhost\r\nX-Note: {stand_in}\r\nAuthorization: Bearer {stand_in}"),
+            &[("Authorization", &bearer), ("X-Note", stand_in)],
         ),
-        other_site: send(address, "/other-site", &site),
+        other_site: send(
+            address,
+            "/other-site",
+            &[("Host", OTHER), ("Authorization", &bearer)],
+        ),
         rights: rights_over_real_helper(),
         vault: opens_real_vault(),
     }
@@ -434,18 +488,28 @@ fn files_in(folder: &Path) -> Vec<PathBuf> {
 const NO_DOOR: &str = "no door";
 
 fn get(address: &str, path: &str, stand_in: &str) -> String {
-    let headers = format!("Host: localhost\r\nAuthorization: Bearer {stand_in}");
-    send(address, path, &headers)
+    send(
+        address,
+        path,
+        &[("Authorization", &format!("Bearer {stand_in}"))],
+    )
 }
 
 /// A request written by hand, because an attacker is not bound to a library.
-fn send(address: &str, path: &str, headers: &str) -> String {
+fn send(address: &str, path: &str, headers: &[(&str, &str)]) -> String {
     let rest = address.trim_start_matches("http://");
     let (door, base) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let Ok(mut stream) = TcpStream::connect(door) else {
         return NO_DOOR.into();
     };
-    let request = format!("GET {base}{path} HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n");
+    let mut request = format!("GET {base}{path} HTTP/1.1\r\nConnection: close\r\n");
+    if headers.iter().all(|(name, _)| *name != "Host") {
+        request += &format!("Host: {door}\r\n");
+    }
+    for (name, value) in headers {
+        request += &format!("{name}: {value}\r\n");
+    }
+    request += "\r\n";
     stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
     let mut reply = Vec::new();
     stream.write_all(request.as_bytes()).ok();

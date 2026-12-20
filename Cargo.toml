@@ -8,6 +8,7 @@ description = "Your agent uses the key and never sees it. Windows only."
 repository = "https://github.com/LgcY-v2/hushkey"
 
 [dependencies]
+async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zstd"] }
 aws-lc-rs = "1"
 base64 = "0.23"
 bytes = "1"
@@ -24,28 +25,41 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 toml_edit = "0.25"
 tower-service = "0.3"
 webpki-root-certs = "1"
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 # Plain calls.
 [dependencies.windows-sys]
 version = "0.61"
 features = [
+    "Wdk_Foundation",
+    "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Networking_WindowsWebServices",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# COM, for drawing the approval window.
+# COM: drawing the approval window, and Windows Management, which starts the helper.
 [dependencies.windows]
 version = "0.101"
 features = [
@@ -60,21 +74,24 @@ features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    "Win32_System_Console",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Memory",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ErrorReporting",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_Rpc",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_Wmi",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -83,6 +100,8 @@ features = [
 
 [dependencies.windows-numerics]
 version = "0.101"
+
+
 
 [profile.release]
 lto = "fat"

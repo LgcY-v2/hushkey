@@ -11,8 +11,8 @@ const CAREFUL: &str = "38;2;230;165;60";
 const GOOD: &str = "38;2;92;184;122";
 
 static COLOR: LazyLock<bool> = LazyLock::new(|| {
-    let off = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    !off && std::io::stdout().is_terminal()
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !set("NO_COLOR") && (set("CLICOLOR_FORCE") || std::io::stdout().is_terminal())
 });
 
 pub struct Painted<T>(&'static str, T);
