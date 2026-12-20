@@ -356,7 +356,7 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
             .unread
             .push((pc.variables.clone().into(), cannot_read(error))),
     }
-    for folder in [pc.home.clone(), pc.home.join(".claude/backups")] {
+    for folder in [pc.home.clone(), pc.home.join(".claude").join("backups")] {
         if folder != pc.home && matches!(folder.try_exists(), Ok(false)) {
             continue;
         }

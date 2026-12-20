@@ -2100,6 +2100,20 @@ fn a_backup_keeps_its_names_and_says_what_stays() {
     }
 }
 
+/// Claude Code sets a file aside that it could not read, and an empty one holds nothing.
+#[test]
+fn a_backup_that_was_cut_short_is_named() {
+    let fake = Fake::new();
+    account::tests::create(&fake.pc.variables, &[]);
+    fake.write("code/.env", "PORT=1\n");
+    let path = fake.write(".claude/backups/.claude.json.corrupted.17", "{\"env\":{");
+    fake.write(".claude.json.tmp.1.a", "");
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    let unread: Vec<_> = found.unread.iter().map(|(path, _)| path).collect();
+    assert_eq!(unread, [&path]);
+    assert!(!unread[0].to_str().unwrap()[fake.pc.home.to_str().unwrap().len()..].contains('/'));
+}
+
 #[test]
 fn undo_tells_the_references_of_a_changed_backup_apart() {
     let fake = Fake::new();

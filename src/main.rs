@@ -55,7 +55,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "undo",
-        "hushkey undo\n\n  Opens the window, then writes the keys of the last scan back into their files.\n  Anything else that changed in those files since then stays.",
+        "hushkey undo\n\n  Opens the window, then writes the keys of the last scan back into their files.\n  Anything else that changed in those files since then stays. It names each place\n  that it could not restore.",
     ),
     (
         "log",

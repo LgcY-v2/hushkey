@@ -1219,6 +1219,19 @@ fn an_agent_keeps_its_own_sign_in() {
         json!(true),
         "--with gives it"
     );
+
+    // Only where the agent had a key before is there something to say.
+    let empty = bench.project("empty", "PORT=1");
+    for (folder, is_told) in [(&folder, false), (&empty, true)] {
+        let mut run = bench.command(folder, &[], &[program, "agent", &steps]);
+        if is_told {
+            run.env("ANTHROPIC_API_KEY", "hushkey:ANTHROPIC_API_KEY");
+        }
+        let out = run.output().unwrap();
+        assert_eq!(seen_first(&out), json!(false));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(said.contains("--with ANTHROPIC_API_KEY"), is_told, "{said}");
+    }
 }
 
 fn a_program_outside_the_run_gets_nothing() {
@@ -2159,7 +2172,7 @@ fn tools_on_this_pc() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(tried > 5, "curl and PowerShell are part of Windows");
+    assert!(tried > 5, "only {tried} cases ran. Install Node or Python.");
 }
 
 fn with_and_discovery_request_one_key() {

@@ -57,7 +57,7 @@ If you would rather not pipe a script, take `hushkey.exe` from the [latest relea
 gh attestation verify hushkey.exe --repo LgcY-v2/hushkey
 ```
 
-The file is not signed yet, so Windows may warn you about it, and Smart App Control can block it. To update, run the install line again. It closes the vault, so start your agents again afterwards. A file that you placed yourself you replace yourself, after `hushkey lock`.
+The file is not signed yet, so Windows may warn you about it, and Smart App Control can block it. To update, run the install line again. It closes the vault, so start your agents again afterwards. If you placed the file yourself, quit your agents, run `hushkey lock`, and put the new file in its place.
 
 ## Find the keys you forgot
 
@@ -69,7 +69,7 @@ The file is not signed yet, so Windows may warn you about it, and Smart App Cont
 
 `hushkey scan` reads the `.env` files in your folder, the settings of Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini, Copilot, and Windsurf, with the backups Claude Code makes of them, and the variables of your Windows account. Nothing moves before you say yes. It does not look into other files, such as `config.json` or `.env.example`, and skips folders such as `node_modules`, `build`, and `dist`.
 
-Where a key stood, the file then says `hushkey:NAME`. If an MCP server uses the key, `hushkey run` goes in front of that server's command, so Cursor and Claude Desktop work however you start them. Quit them once and open them again after a move. The rest of each file stays as it is. A key that Cursor or Claude Desktop itself sends to an MCP server on the web stays where it is, and the list says so.
+Where a key stood, the file then says `hushkey:NAME`. If an MCP server uses the key, `hushkey run` goes in front of that server's command, so Cursor and Claude Desktop work however you start them. Quit them once and open them again after a move. The rest of each file stays as it is. A key that a desktop app such as Cursor or Claude Desktop sends to an MCP server on the web itself stays where it is, and the list says so.
 
 `hushkey undo` puts the keys back, keeps what you changed since, and names each place that it could not restore.
 
@@ -77,6 +77,8 @@ Where a key stood, the file then says `hushkey:NAME`. If an MCP server uses the 
 
 <p align="center">
 <picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/window-light.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/moving-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/moving-light.png">
   <img alt="The approval window: Claude Code wants python to use OPENAI_API_KEY at api.openai.com, with No, Once, and This project. The pointer holds Once until it is full" src="docs/assets/moving-dark.png" width="580">
@@ -125,9 +127,9 @@ The whole list, with the reasons, is in [SECURITY.md](SECURITY.md#where-trust-st
 irm "$env:HUSHKEY_URL/GITHUB_TOKEN/user" -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
 ```
 
-If a site refuses a key that stands in a header, and `hushkey log` has no line for it, the request went past Hushkey and belongs in the last row.
+If a site refuses a key that stands in a header, and `hushkey log` has no line for it, the request went past Hushkey. Send it to `HUSHKEY_URL`, as in the last row.
 
-**Your agent keeps its own sign-in.** Claude Code does not get an `ANTHROPIC_API_KEY` from your vault, and Codex no `OPENAI_API_KEY`, so a key of your project does not change who pays. The programs that the agent starts can use it all the same: they read `hushkey:NAME` in your `.env` file, and within a run that works like the stand-in. To give the key to the agent as well: `hushkey run --with OPENAI_API_KEY codex`. A plain key that your terminal already has reaches the agent as before.
+**Your agent keeps its own sign-in.** Claude Code does not get an `ANTHROPIC_API_KEY` from your vault, and Codex no `OPENAI_API_KEY`, so a key of your project does not change who pays. A program that the agent starts can use it all the same if it reads your `.env` file itself: within a run, `hushkey:NAME` works like the stand-in. To give the key to the agent and to everything it starts: `hushkey run --with OPENAI_API_KEY codex`. Do that also if Codex signed in with a Windows variable that `scan` moved. The run reminds you. A plain key that your terminal already has reaches the agent as before.
 
 [29 services](providers.toml) are known by name, so `scan` knows where their keys may go. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`. To teach Hushkey one for everybody, add [a block to that file](CONTRIBUTING.md).
 

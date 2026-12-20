@@ -58,6 +58,16 @@ pub fn run(
     plan.names.extend(with.iter().cloned());
     plan.below.retain(|name, _| !with.contains(name));
     plan.leave_sign_in(name, with);
+    for (variable, value) in &plan.remove {
+        // Without Hushkey it would have got this one, and perhaps signed in with it.
+        if std::env::var_os(variable).is_some() {
+            eprintln!(
+                "hushkey: {name} signs in by itself, so it does not get {variable}. To give it \
+                 the key: hushkey run --with {} {name}",
+                names_in(value).join(" --with ")
+            );
+        }
+    }
 
     let together = Together::new()?;
     let order = RunOrder {
@@ -111,7 +121,7 @@ pub fn run(
     // For .cmd and .bat files the standard library quotes every argument for
     // cmd.exe and refuses the ones that cannot be passed safely.
     start.args(args.iter().map(|arg| fill(arg)));
-    for variable in &plan.remove {
+    for variable in plan.remove.keys() {
         start.env_remove(variable);
     }
     start.envs(settings(&opened, &plan, with, fill));
@@ -202,7 +212,7 @@ struct Plan {
     unsure: BTreeMap<String, BTreeSet<String>>,
     /// Variables in double quotes, in which `\n` is the end of a line.
     quoted: BTreeSet<String>,
-    remove: Vec<String>,
+    remove: BTreeMap<String, String>,
     /// The sites where the program signs in by itself.
     signs_in: BTreeSet<String>,
     /// Keys that only `.env` files in the folders below name, each with the first of
@@ -359,7 +369,7 @@ impl Plan {
                 name.eq_ignore_ascii_case(variable) && !keys.is_empty() && !is_wanted
             };
             let taken = self.variables.extract_if(.., is_in_the_way);
-            self.remove.extend(taken.map(|(name, _)| name));
+            self.remove.extend(taken);
         }
     }
 }
@@ -640,7 +650,7 @@ mod tests {
             let project = Project::new(&[(".env", &text)]);
             let mut plan = project.plan("", &[], &[]);
             plan.leave_sign_in("C:\\bin\\Claude.exe", &[]);
-            assert_eq!(plan.remove, [variable]);
+            assert!(plan.remove.keys().eq([variable]));
             assert!(!plan.variables.contains_key(variable));
             assert!(plan.names.contains("CLAUDE"), "programs it starts need it");
             assert_eq!(plan.signs_in, BTreeSet::from(["api.anthropic.com".into()]));

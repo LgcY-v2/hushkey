@@ -39,7 +39,7 @@ pub(super) fn scan_at(
     let person = someone_is_there();
     if !person && !real.is_empty() {
         println!(
-            "  Programs need the real value of {}. To move that too, a person runs {}.",
+            "  Programs need the real value of: {}\n  To move that too, a person runs {}.",
             real.join(", "),
             strong("hushkey scan")
         );

@@ -29,7 +29,7 @@ cargo test
 cargo run -- prove
 ```
 
-The tests use made-up keys and sites on your own PC. They try Node, Python, curl, git, `gh`, and PowerShell, and skip those that you do not have, but Windows alone has too few, so install one or two. They take a few minutes and show no window. `prove` also tries to open your own vault without you. [ARCHITECTURE.md](ARCHITECTURE.md) says how the parts fit and what each file does.
+The tests use made-up keys and sites on your own PC. They try Node, Python, curl, git, `gh`, and PowerShell, and skip those that you do not have. With curl, PowerShell, and git alone too few cases run and the test fails, so install Node or Python. They take a few minutes and show no window. `prove` also tries to open your own vault without you. [ARCHITECTURE.md](ARCHITECTURE.md) says how the parts fit and what each file does.
 
 A change to what is protected needs a check in `tests/core.rs` or `src/prove.rs` that fails without it.
 

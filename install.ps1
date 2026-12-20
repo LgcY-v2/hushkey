@@ -1,7 +1,7 @@
 # Installs Hushkey for this Windows account. No administrator needed.
 #   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
 # Remove it again:
-#   1. hushkey undo, until nothing is left to undo. It puts the keys back and names each one that it could not.
+#   1. hushkey undo, until nothing is left to undo. It puts the keys back and names each place where it could not.
 #   2. hushkey list, and hushkey export NAME for each key that you have nowhere else.
 #   3. hushkey lock, then delete ~\.hushkey, which also holds the vault, and the entry
 #      ~\.hushkey\bin in your Path.
@@ -70,7 +70,13 @@
     $size = '{0:N1} MB' -f ((Get-Item $exe).Length / 1MB)
     Write-Host ''
     Write-Host "  $version   one file, $size, checksum ok"
-    Write-Host '  It works in this terminal already.'
+    $first = (Get-Command hushkey -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if ($first -and $first -ne $exe) {
+        Write-Host "  Another hushkey starts first: $first" -ForegroundColor Yellow
+        Write-Host '  Put this one in its place, or delete it.'
+    } else {
+        Write-Host '  It works in this terminal already.'
+    }
     Write-Host ''
     Write-Host '  Next:  ' -NoNewline
     Write-Host 'hushkey scan' -ForegroundColor White
