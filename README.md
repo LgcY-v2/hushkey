@@ -69,7 +69,7 @@ The file is not signed yet, so Windows may warn you about it, and Smart App Cont
 
 `hushkey scan` reads the `.env` files in your folder, the settings of Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini, Copilot, and Windsurf, with the backups Claude Code makes of them, and the variables of your Windows account. Nothing moves before you say yes. It does not look into other files, such as `config.json` or `.env.example`, and skips folders such as `node_modules`, `build`, and `dist`.
 
-Where a key stood, the file then says `hushkey:NAME`. If an MCP server uses the key, `hushkey run` goes in front of that server's command, so Cursor and Claude Desktop work however you start them. Quit them once and open them again after a move. The rest of each file stays as it is. A key that a desktop app such as Cursor or Claude Desktop sends to an MCP server on the web itself stays where it is, and the list says so.
+Where a key stood, the file then says `hushkey:NAME`. If an MCP server uses the key, `hushkey run` goes in front of that server's command, so Cursor and Claude Desktop work however you start them. Quit them once and open them again after a move. The rest of each file stays as it is. A key that a desktop app itself, such as Cursor or Claude Desktop, sends to an MCP server on the web stays where it is, and the list says so.
 
 `hushkey undo` puts the keys back, keeps what you changed since, and names each place that it could not restore.
 
