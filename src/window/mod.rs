@@ -11,3 +11,4 @@ pub use pipe::{account_only, add, delete, export, recovery, serve, show, show_un
 mod clip;
 pub use clip::copy_key;
 mod desktop;
+mod open;

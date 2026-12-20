@@ -265,7 +265,7 @@ pub fn serve() -> i32 {
     let result = sheet
         .filter(|s| s.valid() && connected(input))
         .and_then(|s| {
-            let (a, value) = super::desktop::ask(&s, input).ok()?;
+            let (a, value) = super::open::ask(&s, input).ok()?;
             if !connected(input) {
                 return None;
             }
