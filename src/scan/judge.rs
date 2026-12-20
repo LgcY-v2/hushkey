@@ -1,5 +1,6 @@
 //! Decides whether a value is a key and what can be done with it.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
 
@@ -56,7 +57,7 @@ pub enum Verdict {
 /// variables of the Windows account, which every agent reads.
 pub fn judge<'a>(
     slot: &Slot,
-    mut beside: impl Iterator<Item = &'a Slot>,
+    beside: impl Iterator<Item = &'a Slot>,
     agent: Option<&str>,
 ) -> Verdict {
     let value = slot.value.as_str();
@@ -69,9 +70,16 @@ pub fn judge<'a>(
         None
     });
     let is_plain = |at: &Range<usize>| moved.iter().all(|n| n.end <= at.start || at.end <= n.start);
-    let in_address = token_in_address(value).or_else(|| password_in_address(value));
-    if let Some(at) = in_address.filter(is_plain) {
-        return Verdict::Key(at, Kind::HandedOver(Reason::InsideAddress));
+    let sign_in = token_in_address(value).or_else(|| password_in_address(value));
+    let in_address = sign_in.into_iter().chain(secrets_in_query(value));
+    let mut in_address = in_address.filter(is_plain);
+    if let Some(at) = in_address.next() {
+        let is_one = in_address.all(|other| value[other] == value[at.clone()]);
+        let kind = match is_one {
+            true => Kind::HandedOver(Reason::InsideAddress),
+            false => Kind::Stuck("an address with two secrets"),
+        };
+        return Verdict::Key(at, kind);
     }
     if !moved.is_empty() {
         return Verdict::Moved;
@@ -100,8 +108,11 @@ pub fn judge<'a>(
     let provider = providers::find(&name, key).filter(|_| looks_random(key));
     if let Some(provider) = provider {
         let mut hosts = provider.hosts.clone();
-        if let Some(site) = beside.find(|s| provider.site_vars.contains(&s.name)) {
-            hosts.extend(host_of(&site.value));
+        let sites = beside.filter(|slot| provider.site_vars.contains(&slot.name));
+        let sites: BTreeSet<String> = sites.filter_map(|site| host_of(&site.value)).collect();
+        // With two sites, only the person knows which one the key is for.
+        if sites.len() == 1 {
+            hosts.extend(sites);
         }
         let kind = if hosts.is_empty() {
             Kind::NoSite
@@ -318,11 +329,48 @@ fn token_in_address(value: &str) -> Option<Range<usize>> {
     is_key.then_some(at.start..at.start + user.len())
 }
 
+/// `?password=...&apiKey=...` behind an address: where the secrets stand.
+fn secrets_in_query(value: &str) -> Vec<Range<usize>> {
+    let Some(start) = value
+        .find("://")
+        .and_then(|at| Some(at + value[at..].find('?')? + 1))
+    else {
+        return Vec::new();
+    };
+    let query = value[start..].split('#').next().unwrap_or_default();
+    let mut at = start;
+    let mut all = Vec::new();
+    for pair in query.split('&') {
+        if let Some((name, secret)) = pair.split_once('=') {
+            let name = name.to_ascii_lowercase();
+            let named = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+            let is_password = named(&["password"]) && !secret.is_empty() && !is_placeholder(secret);
+            let is_key = named(&["key", "token", "secret"])
+                && !named(&["public_key", "publishable_key"])
+                || providers::find("", secret).is_some();
+            if is_password || is_key && looks_random(secret) {
+                all.push(at + name.len() + 1..at + pair.len());
+            }
+        }
+        at += pair.len() + 1;
+    }
+    all
+}
+
+/// The host of an address, with its port if that is not the usual one.
 fn host_of(address: &str) -> Option<String> {
     let rest = address.strip_prefix("https://")?;
-    let host = rest.split(['/', '?', '#', ':']).next()?;
+    let site = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = site.split_once(':').unwrap_or((site, "443"));
     let plain = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
-    (host.contains('.') && host.chars().all(plain)).then(|| host.to_ascii_lowercase())
+    if !host.contains('.') || !host.chars().all(plain) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    Some(match port.parse::<u16>().ok()? {
+        443 => host,
+        port => format!("{host}:{port}"),
+    })
 }
 
 /// A word that stands for a key, such as `your-key-here`, `<key>`, or `${KEY}`.

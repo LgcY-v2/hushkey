@@ -26,15 +26,22 @@
 
     # One that Windows blocks stops here, with the old version still in place.
     $version = & $new --version
+    if ($LASTEXITCODE -ne 0) { throw 'The new version does not start on this PC. Nothing was changed.' }
 
     # The old version's helper would answer the new version. A running program can
     # be renamed but not overwritten.
+    $old = $null
     if (Test-Path $exe) {
         # Behind "Locked." it names the programs that lose their connection.
         & $exe lock | Select-Object -Skip 1 | ForEach-Object { Write-Host "  $_" }
-        Rename-Item $exe "hushkey.old$(Get-Random).exe"
+        if ($LASTEXITCODE -ne 0) { Write-Host '  The old version still runs. Sign out of Windows once to end it.' }
+        $old = Rename-Item $exe "hushkey.old$(Get-Random).exe" -PassThru
     }
-    Rename-Item $new 'hushkey.exe'
+    try { Rename-Item $new 'hushkey.exe' }
+    catch {
+        if ($old) { Rename-Item $old.FullName 'hushkey.exe' }
+        throw
+    }
 
     # Reads and writes the raw value, so entries such as %USERPROFILE% stay as they are.
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)

@@ -36,11 +36,20 @@ pub(super) fn scan_at(
         return Ok(i32::from(incomplete));
     }
     let person = someone_is_there();
-    if !move_now && !person {
+    if !person && !real.is_empty() {
         println!(
-            "  Move them into the vault:  {}",
-            strong("hushkey scan --move")
+            "  Programs need the real value of {}. To move that too, a person runs {}.",
+            real.join(", "),
+            strong("hushkey scan")
         );
+    }
+    if !move_now && !person {
+        if movable > 0 {
+            println!(
+                "  Move them into the vault:  {}",
+                strong("hushkey scan --move")
+            );
+        }
         println!("  {}\n", quiet("No key was moved."));
         return Ok(i32::from(incomplete));
     }
@@ -257,7 +266,10 @@ pub(super) fn print_moved(
             strong(moved.servers)
         );
     }
-    println!("  undo             hushkey undo\n");
+    if moved.files > 0 {
+        println!("  undo             hushkey undo");
+    }
+    println!();
 
     for (path, why) in unread {
         let path = path.display();
@@ -308,6 +320,7 @@ pub(super) fn print_moved(
         );
     }
     let mut pages: Vec<_> = moved.names.values().filter_map(Kind::provider).collect();
+    pages.sort_by_key(|p| &p.name);
     pages.dedup_by_key(|p| &p.name);
     if !pages.is_empty() {
         println!("  Anything could read these keys until now. To be sure, replace them here:");
@@ -323,7 +336,8 @@ pub(super) fn print_moved(
         );
     } else if moved.unfinished.is_empty() {
         println!(
-            "  Now start your agent like this:  {}\n",
+            "  From now on, put hushkey run in front of your agent and of anything else that\n  \
+             needs a key, such as:  {}\n",
             strong("hushkey run claude")
         );
     }
@@ -376,26 +390,39 @@ fn print_undone(undone: &Undone) {
 /// Who used which key, newest last.
 pub fn log(home: &Path) -> Result<(), Fail> {
     const SHOWN: usize = 40;
-    let text = std::fs::read_to_string(home.join("log.jsonl")).unwrap_or_default();
-    let lines: Vec<serde_json::Value> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    if lines.is_empty() {
+    let text = match std::fs::read(home.join("log.jsonl")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("The log could not be read: {error}").into()),
+    };
+    let text = String::from_utf8_lossy(&text);
+    let entry = |line: &str| {
+        let line: serde_json::Value = serde_json::from_str(line).ok()?;
+        Some((line["at"].as_u64()?, line))
+    };
+    let all = text.lines().count();
+    let lines: Vec<_> = text.lines().filter_map(entry).collect();
+    if all == 0 {
         println!("\n  No program has asked for a key yet.\n");
         return Ok(());
     }
     println!();
-    for line in &lines[lines.len().saturating_sub(SHOWN)..] {
+    if lines.len() < all {
+        let broken = count(all - lines.len(), "line", "lines");
+        println!(
+            "  {}\n",
+            careful(format!("{broken} of the log cannot be read."))
+        );
+    }
+    for (at, line) in &lines[lines.len().saturating_sub(SHOWN)..] {
         let word = |name: &str| line[name].as_str().unwrap_or_default();
-        let at = line["at"].as_u64().unwrap_or_default();
         let who = match word("asker") {
             "" => word("program").to_owned(),
             asker => format!("{asker} > {}", word("program")),
         };
         println!(
             "  {}  {:<9}  {}  {}  {who}",
-            quiet(local_time(at)),
+            quiet(local_time(*at)),
             word("what"),
             key(word("key")),
             word("host"),
@@ -408,7 +435,9 @@ pub fn log(home: &Path) -> Result<(), Fail> {
 /// `2026-12-20 03:41`, in this PC's time zone.
 fn local_time(seconds: u64) -> String {
     // Windows counts 100 ns steps since 1601.
-    let ticks = (seconds + 11_644_473_600) * 10_000_000;
+    let ticks = seconds
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000);
     let file_time = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,

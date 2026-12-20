@@ -377,6 +377,11 @@ impl Bitmap {
                 return Err(Error::from_thread());
             }
             let original = SelectObject(dc, HGDIOBJ(image.0));
+            if original.is_invalid() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(HGDIOBJ(image.0));
+                return Err(Error::from_thread());
+            }
             Ok(Self {
                 dc,
                 image,

@@ -532,7 +532,7 @@ fn wrappers_round_trip_inline_tables_and_absent_args() {
         "code/.codex/config.toml",
         &format!("[mcp_servers]\r\na = {{command='npx', env={{OPENAI_API_KEY='{key}'}}}}\r\n"),
     );
-    fake.write(
+    let json = fake.write(
         "code/.mcp.json",
         &format!(
             r#"{{"mcpServers":{{"a":{{"command":"node","env":{{"OPENAI_API_KEY":"{key}"}}}}}}}}"#
@@ -541,14 +541,10 @@ fn wrappers_round_trip_inline_tables_and_absent_args() {
     let before = fake.files();
     let mut safe = Memory::default();
     assert_eq!(move_all(&fake, &mut safe).files, 2);
-    let text = std::fs::read_to_string(path).unwrap();
-    assert!(
-        slots::toml(&text).unwrap().servers[0]
-            .command
-            .as_ref()
-            .unwrap()
-            .is_wrapped()
-    );
+    for reading in [slots::toml(&read(&path)), slots::json(&read(&json))] {
+        let servers = reading.unwrap().servers;
+        assert!(servers[0].command.as_ref().unwrap().is_wrapped());
+    }
     assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 2);
     assert_eq!(before, fake.files());
 }
@@ -1476,12 +1472,9 @@ fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
     ];
     for (path, old) in cases {
         let (_fake, mut safe, path, now) = moved(path, &old);
-        assert!(
-            !["Abcd1234", "abc123", "ABC1234"]
-                .iter()
-                .any(|key| now.contains(key)),
-            "{now}"
-        );
+        let keys = ["Abcd1234", "abc123", "ABC1234", "ghp_"];
+        assert!(!keys.iter().any(|key| now.contains(key)), "{now}");
+        assert!(now.contains("hushkey:"), "{now}");
         assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1, "{old}");
         assert_eq!(read(&path), old);
     }
@@ -1495,6 +1488,172 @@ fn a_password_that_stands_twice_in_a_line_is_shown_once() {
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     assert_eq!(found.places[0].found.len(), 4);
     assert_eq!(found.places[0].rows().len(), 2);
+}
+
+/// `scan` must not call a folder clean while one of these stands in it.
+#[test]
+fn a_secret_behind_the_question_mark_is_found() {
+    let second = "postgres://db/app?sslmode=require&password=Second123";
+    let token = format!(
+        "https://x.test/mcp?tavilyApiKey={}",
+        random(&["tv", "ly-"], 32)
+    );
+    for (address, key) in [(second, "Second123"), (&token, &token[32..])] {
+        let text = format!("DATABASE_URL={address}\n");
+        let (_fake, mut safe, path, now) = moved(ENV, &text);
+        assert_eq!(now, text.replace(key, "hushkey:DATABASE_URL"));
+        assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
+        assert_eq!(read(&path), text);
+    }
+
+    let reference = "DATABASE_URL=postgres://u:hushkey:DATABASE_URL@db/app?password=Second123\n";
+    let (.., now) = moved(ENV, reference);
+    assert!(!now.contains("Second123"), "{now}");
+
+    let fake = Fake::new();
+    let two = "postgres://u:Abcd1234@db/app?password=Second123";
+    fake.write("code/a/.env", &format!("DATABASE_URL={two}\n"));
+    fake.write(
+        "code/b/.env",
+        "URL=https://x.test/a?page=2&lang=de&password=&token=short\n",
+    );
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert_eq!(found.places.len(), 1);
+    assert!(matches!(found.places[0].found[0].kind, Kind::Stuck(why) if why.contains("two")));
+    assert!(found.is_incomplete());
+}
+
+#[test]
+fn a_run_looks_into_the_nearest_folders_first() {
+    let fake = Fake::new();
+    for (folder, key) in [("a/b/c/d", "DEEP"), ("z", "NEAR")] {
+        fake.write(
+            &format!("code/{folder}/.env"),
+            &format!("K=hushkey:{key}\n"),
+        );
+    }
+    let names = |most| {
+        let (files, is_all) = env_files_below(&fake.pc.home.join("code"), most);
+        let values = files
+            .into_iter()
+            .flat_map(|(_, reading)| reading.unwrap().slots);
+        (values.map(|slot| slot.value).collect::<Vec<_>>(), is_all)
+    };
+    assert_eq!(
+        names(5),
+        (vec!["hushkey:NEAR".into(), "hushkey:DEEP".into()], true)
+    );
+    assert_eq!(names(3), (vec!["hushkey:NEAR".into()], false));
+}
+
+/// The agent takes the last of the two, and a search that takes one passes over the other.
+#[test]
+fn a_field_that_stands_twice_is_named_and_not_passed_over() {
+    let twice = [
+        r#"{"env":{"DB_PASSWORD":"Abcd1234"},"env":{"OTHER_PASSWORD":"Zyxw98765"}}"#,
+        r#"{"mcpServers":{"a":{"command":"x","args":["--token=Abcd1234"],"args":[]}}}"#,
+        r#"{"a":{"servers":{"b":{"headers":{"X-Key":"Abcd1234"},"headers":{}}}}}"#,
+        r#"{"mcpServers":{"a":{"url":"https://a.example/?key=Abcd1234","url":"b"}}}"#,
+    ];
+    for text in twice {
+        let fake = Fake::new();
+        fake.write("code/.mcp.json", text);
+        let found = scan(&fake.pc, &fake.pc.home.join("code"));
+        assert!(found.places.is_empty() && found.is_incomplete(), "{text}");
+        assert!(found.unread[0].1.contains("in one place"), "{text}");
+    }
+}
+
+#[test]
+fn two_lines_that_say_the_same_are_two_places() {
+    let fake = Fake::new();
+    fake.write(ENV, "DB_PASSWORD=Abcdef123\nDB_PASSWORD=Abcdef123\n");
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert_eq!(found.places[0].rows().len(), 2);
+}
+
+/// The agent sends this address as it stands, so nothing can be swapped in it.
+#[test]
+fn a_key_in_the_address_of_a_server_is_shown_and_stays() {
+    let key = random(&["tv", "ly-"], 32);
+    let json =
+        format!(r#"{{"mcpServers":{{"t":{{"url":"https://x.test/mcp?tavilyApiKey={key}"}}}}}}"#);
+    let toml = format!("[mcp_servers.t]\nurl = \"https://x.test/mcp?tavilyApiKey={key}\"\n");
+    let cases = [
+        (JSON, &json, false),
+        (TOML, &toml, false),
+        ("code/.cursor/mcp.json", &json, true),
+    ];
+    for (path, text, by_the_app) in cases {
+        let fake = Fake::new();
+        let path = fake.write(path, text);
+        let found = scan(&fake.pc, &fake.pc.home.join("code"));
+        let kind = &found.places[0].found[0].kind;
+        assert_eq!(
+            matches!(kind, Kind::SentBy("Cursor")),
+            by_the_app,
+            "{kind:?}"
+        );
+        assert_eq!(matches!(kind, Kind::Stuck(_)), !by_the_app, "{kind:?}");
+        if !by_the_app {
+            move_all(&fake, &mut Memory::default());
+            assert_eq!(read(&path), **text);
+        }
+    }
+}
+
+#[test]
+fn a_key_goes_only_to_the_one_site_that_stands_beside_it() {
+    let key = random(&["sb", "_secret_"], 32);
+    let sites = |found: &Scan| match &found.places[0].found[0].kind {
+        Kind::StandIn { hosts, .. } => hosts.clone(),
+        _ => Vec::new(),
+    };
+    let cases: [(&str, &[&str]); 5] = [
+        ("SUPABASE_URL=https://a.test", &["a.test"]),
+        ("SUPABASE_URL=https://a.test:8443/x", &["a.test:8443"]),
+        (
+            "SUPABASE_URL=\nVITE_SUPABASE_URL=https://a.test:443",
+            &["a.test"],
+        ),
+        (
+            "SUPABASE_URL=https://a.test\nVITE_SUPABASE_URL=https://b.test",
+            &[],
+        ),
+        ("SUPABASE_URL=http://a.test", &[]),
+    ];
+    for (text, wanted) in cases {
+        let fake = Fake::new();
+        fake.write(ENV, &format!("{text}\nSUPABASE_SECRET_KEY={key}\n"));
+        assert_eq!(
+            sites(&scan(&fake.pc, &fake.pc.home.join("code"))),
+            wanted,
+            "{text}"
+        );
+    }
+    let fake = Fake::new();
+    fake.write("code/notes.txt", "");
+    let variables = [
+        ("SUPABASE_SECRET_KEY", &*key),
+        ("SUPABASE_URL", "https://a.test"),
+    ];
+    account::tests::create(&fake.pc.variables, &variables);
+    assert_eq!(
+        sites(&scan(&fake.pc, &fake.pc.home.join("code"))),
+        ["a.test"]
+    );
+}
+
+/// An empty history and one that cannot be read are not the same.
+#[test]
+fn a_broken_log_is_not_an_empty_one() {
+    let fake = Fake::new();
+    let log = fake.write("log.jsonl", "");
+    std::fs::write(&log, b"\xff\xff\n{}\n{\"at\":18446744073709551615}\n").unwrap();
+    assert!(report::log(&fake.pc.home).is_ok());
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert!(report::log(&fake.pc.home).is_err());
 }
 
 /// Undo could not write these bytes again, or nothing can stand in front of the

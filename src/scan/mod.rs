@@ -9,7 +9,7 @@ mod safe;
 pub mod slots;
 mod undo;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -116,15 +116,23 @@ pub struct Place {
 }
 
 impl Place {
-    /// One for each line. An address can hold its password twice.
+    fn new(group: Group, label: String, source: Source, text: String, reading: Reading) -> Self {
+        Self {
+            group,
+            label,
+            source,
+            found: Vec::new(),
+            text: Zeroizing::new(text),
+            reading,
+        }
+    }
+
+    /// One for each value that holds a key. An address can hold its password twice.
     fn rows(&self) -> Vec<&Found> {
         let mut seen = BTreeSet::new();
         let found = self.found.iter();
         found
-            .filter(|f| {
-                let stays = matches!(f.kind, Kind::Stuck(_));
-                seen.insert((f.shown.as_str(), f.secret.as_str(), stays))
-            })
+            .filter(|f| seen.insert((f.row, f.secret.as_str())))
             .collect()
     }
 }
@@ -135,6 +143,8 @@ pub struct Found {
     pub name: String,
     pub secret: Zeroizing<String>,
     pub kind: Kind,
+    /// Where the value begins that it was found in. A backup counts as one value.
+    row: usize,
     at: Range<usize>,
     spelling: Spelling,
     server: Option<usize>,
@@ -213,7 +223,8 @@ impl Pc {
         let mut unread = vec![];
         let mut paths = Vec::new();
         for folder in folders {
-            let files = project_files(folder, program.is_none(), &mut unread);
+            let most = if program.is_none() { usize::MAX } else { 0 };
+            let (files, _) = project_files(folder, most, &mut unread);
             paths.extend(files.into_iter().map(|(path, format)| (None, path, format)));
         }
         let program = program.map(|p| Path::new(p).file_stem().unwrap_or_default());
@@ -282,7 +293,7 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
                 false => path,
             };
             let source = Source::File { path, format };
-            scan.place(group, label, source, text, reading, agent);
+            scan.place(Place::new(group, label, source, text, reading), agent, &[]);
         },
     );
     scan.unread.extend(unread);
@@ -291,11 +302,14 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
             let why = "a Windows variable that is not text";
             let broken = broken.into_iter().map(|name| (name.into(), why.into()));
             scan.unread.extend(broken);
+            let readings = values.iter().map(|(variable, text)| variable.reading(text));
+            let all: Vec<Slot> = readings.flat_map(|reading| reading.slots).collect();
             for (variable, text) in values {
                 let label = format!("Windows variable {}", variable.name);
                 let reading = variable.reading(&text);
                 let source = Source::Account(variable);
-                scan.place(Group::Windows, label, source, text, reading, Some(""));
+                let place = Place::new(Group::Windows, label, source, text, reading);
+                scan.place(place, Some(""), &all);
             }
         }
         Err(error) => scan
@@ -323,7 +337,7 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
 
 const SKIPPED: [&str; 14] = [
     "node_modules",
-    "AppData",
+    "appdata",
     "target",
     "dist",
     "build",
@@ -369,14 +383,22 @@ const SETTINGS: &[(&str, &str, Format)] = &[
     (".codex", "config.toml", Format::Toml),
 ];
 
+/// The settings of a folder and of up to `most` folders in it, the nearest first.
+/// Also whether these were all.
 fn project_files(
     folder: &Path,
-    recursive: bool,
+    most: usize,
     unread: &mut Vec<(PathBuf, String)>,
-) -> Vec<(PathBuf, Format)> {
+) -> (Vec<(PathBuf, Format)>, bool) {
+    let recursive = most > 0;
     let mut files = Vec::new();
-    let mut pending = vec![folder.to_owned()];
-    while let Some(dir) = pending.pop() {
+    let mut pending = VecDeque::from([folder.to_owned()]);
+    let mut seen = 0;
+    while let Some(dir) = pending.pop_front() {
+        if recursive && seen > most {
+            return (files, false);
+        }
+        seen += 1;
         let inside = dir
             .file_name()
             .unwrap_or_default()
@@ -392,15 +414,14 @@ fn project_files(
                 }
             };
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let descends = recursive && !SKIPPED.contains(&name.as_str());
             if kind.is_dir() {
-                if (recursive && !SKIPPED.iter().any(|d| d.eq_ignore_ascii_case(&name)))
-                    || (dir == folder && SETTINGS.iter().any(|(d, _, _)| *d == name))
-                {
-                    pending.push(entry.path());
+                if descends || (dir == folder && SETTINGS.iter().any(|(d, _, _)| *d == name)) {
+                    pending.push_back(entry.path());
                 }
-            } else if entry.path().is_dir() {
+            } else if kind.is_symlink() && entry.path().is_dir() {
                 // A link to a folder can lead anywhere, also in a circle.
-                if recursive && !SKIPPED.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+                if descends {
                     let why = "a link to another folder, which was not searched";
                     unread.push((entry.path(), why.into()));
                 }
@@ -424,8 +445,25 @@ fn project_files(
         }
         unread.extend(errors);
     }
-    files
+    (files, true)
 }
+
+/// The `.env` files of a folder and of the folders in it, and what stands in them. Also
+/// whether it looked into all of them, and not only into the first `most`. A folder
+/// that cannot be opened holds nothing that a program could read either.
+pub(crate) fn env_files_below(folder: &Path, most: usize) -> (Vec<EnvFile>, bool) {
+    let (files, is_all) = project_files(folder, most, &mut Vec::new());
+    let files = files
+        .into_iter()
+        .filter(|(_, format)| *format == Format::Env);
+    let read = |(path, format): (PathBuf, Format)| {
+        let reading = read_file(&path, format).map(|(reading, _)| reading);
+        (path, reading)
+    };
+    (files.map(read).collect(), is_all)
+}
+
+pub(crate) type EnvFile = (PathBuf, Result<Reading, Fail>);
 
 fn read_file(path: &Path, format: Format) -> Result<(Reading, String), Fail> {
     let text = std::fs::read_to_string(path)?;
@@ -452,16 +490,10 @@ fn read(format: Format, text: &str) -> Result<Reading, Fail> {
 }
 
 impl Scan {
-    fn place(
-        &mut self,
-        group: Group,
-        label: String,
-        source: Source,
-        text: String,
-        reading: Reading,
-        agent: Option<&str>,
-    ) {
-        let app = match &source {
+    /// Keeps a place that has keys. The site of a key can stand in one of `around`.
+    fn place(&mut self, mut place: Place, agent: Option<&str>, around: &[Slot]) {
+        let (text, reading) = (&place.text, &place.reading);
+        let app = match &place.source {
             Source::File { path, .. } => judge::desktop_app(path, agent),
             Source::Account(_) => None,
         };
@@ -470,11 +502,19 @@ impl Scan {
         let notes = reading.notes.iter().map(|slot| (slot, "# "));
         for (slot, mark) in live.chain(notes) {
             let beside = reading.slots.iter().filter(|s| s.server == slot.server);
-            let (at, kind) = match judge::judge(slot, beside, agent) {
+            let (at, kind) = match judge::judge(slot, beside.chain(around), agent) {
                 judge::Verdict::Key(at, kind) => {
                     let server = slot.server.map(|n| &reading.servers[n]);
                     let is_remote = server.is_some_and(|server| server.command.is_none());
-                    (at, app.filter(|_| is_remote).map_or(kind, Kind::SentBy))
+                    let is_called = is_remote && slots::ADDRESSES.contains(&&*slot.name);
+                    let kind = match app {
+                        Some(app) if is_remote => Kind::SentBy(app),
+                        None if is_called => {
+                            Kind::Stuck("in an address that the agent calls itself")
+                        }
+                        _ => kind,
+                    };
+                    (at, kind)
                 }
                 judge::Verdict::Public => {
                     self.public += 1;
@@ -499,7 +539,7 @@ impl Scan {
             let secret = &slot.value[at.clone()];
             // Undo has the key and nothing else to write the old bytes from.
             let places = all_places(&slot.value, at).into_iter();
-            let places: Option<Vec<_>> = places.map(|at| slot.place(&text, &at)).collect();
+            let places: Option<Vec<_>> = places.map(|at| slot.place(text, &at)).collect();
             let has_odd_args = slot.server.is_some_and(|n| reading.servers[n].has_odd_args);
             let (places, kind) = match places {
                 _ if has_odd_args => (None, Kind::Stuck("the args of its server are not a list")),
@@ -516,25 +556,19 @@ impl Scan {
                     name: name.clone(),
                     secret: Zeroizing::new(secret.to_owned()),
                     kind: kind.clone(),
+                    row: slot.at.start,
                     at,
                     spelling: slot.spelling,
                     server: slot.server,
                 });
             }
         }
-        let text = Zeroizing::new(text);
         if found.is_empty() {
-            self.others.push((label, text));
+            self.others.push((place.label, place.text));
             return;
         }
-        self.places.push(Place {
-            group,
-            label,
-            source,
-            found,
-            text,
-            reading,
-        });
+        place.found = found;
+        self.places.push(place);
     }
 
     /// Looks in a backup for the keys that were found in the real files.
@@ -561,6 +595,7 @@ impl Scan {
                     name: first.name.clone(),
                     secret: first.secret.clone(),
                     kind: first.kind.clone(),
+                    row: 0,
                     at,
                     spelling: Spelling::WholeFile,
                     server: None,

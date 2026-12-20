@@ -2,6 +2,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=hushkey.manifest");
+    println!("cargo:rerun-if-changed=assets/hushkey.ico");
     let manifest = std::env::current_dir().expect("the package folder");
     let manifest = manifest.join("hushkey.manifest");
     for argument in [

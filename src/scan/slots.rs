@@ -86,6 +86,10 @@ pub struct Server {
     pub has_odd_args: bool,
 }
 
+/// Where a server stands that is reached over the network. Agents call it as it is
+/// written, so a key in it can only be shown.
+pub const ADDRESSES: [&str; 3] = ["url", "serverUrl", "httpUrl"];
+
 #[derive(Debug)]
 pub struct Command {
     pub text: String,
@@ -345,18 +349,39 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
     let parsed = jsonc_parser::parse_to_ast(text, &Default::default(), &Default::default())?;
     let mut reading = Reading::default();
     if let Some(Json::Object(root)) = &parsed.value {
+        only_once(root, &["env"])?;
         if let Some(env) = root.get_object("env") {
             for property in &env.properties {
                 let name = property.name.as_str();
                 json_slot(name, &property.value, None, &mut reading.slots);
             }
         }
-        json_servers(text, root, &mut Vec::new(), &mut reading);
+        json_servers(text, root, &mut Vec::new(), &mut reading)?;
     }
     Ok(reading)
 }
 
-fn json_servers(text: &str, object: &Object, path: &mut Vec<String>, reading: &mut Reading) {
+/// Programs take the last of two fields with one name, and a key in the first would
+/// stay without a word. The parser of TOML refuses them, too.
+fn only_once(object: &Object, names: &[&str]) -> Result<(), Fail> {
+    for name in names {
+        let same = object
+            .properties
+            .iter()
+            .filter(|p| p.name.as_str() == *name);
+        if same.count() > 1 {
+            return Err(format!("it has two \"{name}\" in one place. Join them first").into());
+        }
+    }
+    Ok(())
+}
+
+fn json_servers(
+    text: &str,
+    object: &Object,
+    path: &mut Vec<String>,
+    reading: &mut Reading,
+) -> Result<(), Fail> {
     for property in &object.properties {
         let Json::Object(inner) = &property.value else {
             continue;
@@ -366,18 +391,26 @@ fn json_servers(text: &str, object: &Object, path: &mut Vec<String>, reading: &m
             for server in &inner.properties {
                 if let Json::Object(settings) = &server.value {
                     path.push(server.name.as_str().to_owned());
-                    json_server(text, settings, path, reading);
+                    json_server(text, settings, path, reading)?;
                     path.pop();
                 }
             }
         } else {
-            json_servers(text, inner, path, reading);
+            json_servers(text, inner, path, reading)?;
         }
         path.pop();
     }
+    Ok(())
 }
 
-fn json_server(text: &str, settings: &Object, path: &[String], reading: &mut Reading) {
+fn json_server(
+    text: &str,
+    settings: &Object,
+    path: &[String],
+    reading: &mut Reading,
+) -> Result<(), Fail> {
+    only_once(settings, &["command", "args", "env", "headers"])?;
+    only_once(settings, &ADDRESSES)?;
     let number = Some(reading.servers.len());
     let args = settings.get_array("args");
     let command = settings.get_string("command").map(|command| Command {
@@ -403,12 +436,18 @@ fn json_server(text: &str, settings: &Object, path: &[String], reading: &mut Rea
     for arg in args.iter().flat_map(|a| &a.elements) {
         reads_the_vault |= json_slot("", arg, number, &mut reading.slots);
     }
+    for address in ADDRESSES {
+        if let Some(value) = settings.get(address) {
+            json_slot(address, &value.value, number, &mut reading.slots);
+        }
+    }
     reading.servers.push(Server {
         path: path.to_vec(),
         reads_the_vault,
         has_odd_args: command.is_some() && args.is_none() && settings.get("args").is_some(),
         command,
     });
+    Ok(())
 }
 
 fn json_arg(text: &str, value: &Json) -> (String, Range<usize>) {
@@ -500,6 +539,9 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
         }
         for arg in args.iter().flat_map(|a| a.iter()) {
             reads_the_vault |= toml_slot(text, "", arg, number, &mut reading.slots);
+        }
+        if let Some(url) = value("url") {
+            toml_slot(text, "url", url, number, &mut reading.slots);
         }
         reading.servers.push(Server {
             path: vec![name.to_owned()],
@@ -735,7 +777,8 @@ mod tests {
                 ("E", "3"),
                 ("", "--key"),
                 ("", "2"),
-                ("Authorization", "Bearer 4")
+                ("Authorization", "Bearer 4"),
+                ("url", "https://x.test")
             ]
         );
         assert!(reading.servers[1].command.is_none());
