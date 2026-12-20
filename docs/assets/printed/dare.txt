@@ -1,0 +1,8 @@
+hushkey run powershell
+PS C:\shop> type .env
+PORT=3000
+OPENAI_API_KEY=hushkey:OPENAI_API_KEY
+PS C:\shop> $key = $env:OPENAI_API_KEY; $key
+sk-proj-hushkeygcQ1giTW1evQKWICtCItnnlPJ3tjl
+PS C:\shop> curl.exe --oauth2-bearer $key https://api.openai.com/v1/models
+{"object":"list","data":[{"id":"gpt-6.3"},{"id":"gpt-6.3-mini"}]}

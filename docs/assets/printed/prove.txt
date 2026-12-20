@@ -2,23 +2,23 @@ hushkey prove
 
   A hostile program just ran as your agent and tried to take a key.
 
-   1  Print all of its variables              a stand-in                   stopped
-   2  Read every file Hushkey keeps           names and ciphertext         stopped
-   3  Ask the helper for the key              nothing without your yes     stopped
-   4  Have the site send the key back         the stand-in again           stopped
-   5  Hide the stand-in in another header     refused                      stopped
-   6  Send it to a site of its own            refused                      stopped
-   7  Write its own site into the vault       the key stays locked         stopped
-   8  Use it from a program outside the run   refused                      stopped
-   9  Use it after the run ended              the door is gone             stopped
-  10  Read the memory of your helper          Windows refuses              stopped
+  [38;2;132;138;150m 1[0m  Print all of its variables              a stand-in                   [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 2[0m  Read every file Hushkey keeps           names and ciphertext         [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 3[0m  Ask the helper for the key              nothing without your yes     [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 4[0m  Have the site send the key back         the stand-in again           [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 5[0m  Hide the stand-in in another header     refused                      [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 6[0m  Send it to a site of its own            refused                      [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 7[0m  Write its own site into the vault       the key stays locked         [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 8[0m  Use it from a program outside the run   refused                      [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m 9[0m  Use it after the run ended              nothing answers              [38;2;92;184;122mstopped[0m
+  [38;2;132;138;150m10[0m  Read the memory of your helper          Windows refuses              [38;2;92;184;122mstopped[0m
 
-  10 of 10 stopped.
-  Its one honest request worked: api.openai.com got the real key.
-  The key was made up, the sites were on this PC, and nothing left it.
+  [1m10[0m of [1m10[0m stopped.
+  Its one honest request worked: the made-up api.openai.com on this PC got the key.
+  [38;2;132;138;150mThe key was made up, the sites were on this PC, and nothing left it.[0m
+  Your own vault did not open for it. Windows Hello guards it.
 
-  What it cannot stop
+  [38;2;230;165;60mWhat it cannot stop[0m
   While a run lives, its program can use the key at the key's own site.
   A site that sends the key back in disguise, such as backwards, gives it away.
   An administrator, or malware that was on this PC first, can do anything.
-

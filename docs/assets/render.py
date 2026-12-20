@@ -92,10 +92,16 @@ def terminal(theme, lines, command):
     body = html.escape(lines, quote=False)
     while "\x1b[" in body:
         body = re.sub("\x1b\\[([0-9;]+)m([^\x1b]*)\x1b\\[0m", paint, body)
+    # The folder is the one that the recording shows, and what was typed stands out.
+    quiet = f"<span style=\"color:{c['quiet']}\">"
+    prompt = re.compile(r"^PS \S+&gt;", re.M)
+    folder = prompt.search(body)
+    folder = folder[0] if folder else r"PS ~\code&gt;"
+    body = prompt.sub(lambda match: f"{quiet}{match[0]}</span>", body)
     rows = lines.count("\n") + 2
     return f"""
 <div id=picture style="height:{rows * 34 + 80}px;background:{c['field']};color:{c['ink']}">
-  <pre style="left:48px;top:40px;font:450 22px/34px Code"><span style="color:{c['quiet']}">PS ~\\code&gt;</span> {command}
+  <pre style="left:48px;top:40px;font:450 22px/34px Code">{quiet}{folder}</span> {command}
 {body}</pre></div>"""
 
 
