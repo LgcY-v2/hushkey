@@ -899,8 +899,23 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     let listens = || open_pipe(&real.pipe).is_ok();
     assert!(until(20 * SECOND, listens), "{}", real.note("error"));
     bench.add("OPENAI_API_KEY", OPENAI, openai());
-    assert_eq!(status(&bench.simple(json!([get("/v1/json")]))[0]), 200);
-    assert_eq!(bench.arrived()[0]["key"], "real");
+    let github = rule(&["api.github.com"], &["bearer"], "GH_TOKEN");
+    bench.add("GITHUB", GITHUB, github);
+    let env = "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\nGH_TOKEN=hushkey:GITHUB";
+    let folder = bench.project("shop", env);
+    let steps = json!([
+        get("/v1/json"),
+        far("api.openai.com", "/v1/json", bearer()),
+        { "start": ["cmd", "/c", "type %GH_CONFIG_DIR%\\config.yml"] },
+    ]);
+    let seen = bench.agent(&folder, steps);
+    assert_eq!((status(&seen[0]), status(&seen[1])), (200, 200));
+    assert!(bench.arrived().iter().all(|r| r["key"] == "real"));
+    // What the helper writes, other programs of this user can read.
+    let settings = seen[2]["out"].as_str().unwrap();
+    assert!(settings.contains("gh.sock"), "{seen:?}");
+    let file = hushkey::vault::File::read(&real.folder.join("home"));
+    assert_eq!(file.unwrap().unwrap().keys.len(), 2);
     let check = |pipe: &str| hushkey::start::check_server(&open_pipe(pipe).unwrap());
     check(&real.pipe).expect("it is hushkey, and closed");
 
@@ -1151,8 +1166,10 @@ fn a_planted_program_is_ignored() {
     bench
         .temp
         .write("shop/hushkey-planted.cmd", "@echo planted\n");
+    let path = format!(".;{}", std::env::var("PATH").unwrap());
     let output = bench
         .command(&folder, &[], &["hushkey-planted"])
+        .env("PATH", path)
         .output()
         .unwrap();
     assert!(output.stdout.is_empty());

@@ -137,9 +137,10 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
         }
         let address = std::fs::read_to_string(folder.join("address"))?.parse()?;
         let root = std::fs::read(folder.join("site.der"))?.into();
+        let hosts = ["api.openai.com", "api.github.com"];
         Ok(Parts {
             home: folder.join("home"),
-            roads: Roads::only(&[("api.openai.com", address)], root)?,
+            roads: Roads::only(&hosts.map(|host| (host, address)), root)?,
             person: Arc::new(Yes),
             rule: |_, _| Some(openai()),
         })
