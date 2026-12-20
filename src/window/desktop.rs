@@ -221,18 +221,29 @@ impl Window {
         }
     }
 
-    pub fn arrange(&self, s: &Surface, first: bool) -> Result<()> {
+    /// The screen it is on, without the taskbar.
+    fn work_area(&self) -> Result<RECT> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         unsafe {
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            GetMonitorInfoW(
-                MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST),
-                &mut info,
-            )
-            .ok()?;
-            let a = info.rcWork;
+            let screen = MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(screen, &mut info).ok()?;
+        }
+        Ok(info.rcWork)
+    }
+
+    /// The scale that Windows wants there, and the width and height it has.
+    pub fn scale_and_room(&self) -> Result<(u32, (i32, i32))> {
+        let area = self.work_area()?;
+        let room = (area.right - area.left, area.bottom - area.top);
+        Ok((unsafe { GetDpiForWindow(self.0) }, room))
+    }
+
+    pub fn arrange(&self, s: &Surface, first: bool) -> Result<()> {
+        let a = self.work_area()?;
+        unsafe {
             let (w, h) = (s.width as i32, s.height as i32);
             // Never approve a route with its evidence off screen.
             if w > a.right - a.left || h > a.bottom - a.top {

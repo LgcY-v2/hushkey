@@ -80,6 +80,27 @@ pub fn render<'g>(
     Ok(screen)
 }
 
+/// Draws at the scale of the screen, or smaller if it has no room for all of it.
+/// Also says at which scale.
+pub fn render_to_fit<'g>(
+    g: &'g Graphics,
+    sheet: &Sheet,
+    f: &Frame,
+    light: bool,
+    dpi: u32,
+    room: (i32, i32),
+) -> Result<(Surface<'g>, u32)> {
+    let whole = render(g, sheet, f, light, dpi)?;
+    let part = |room: i32, size: u32| room as f32 / size as f32;
+    let part = part(room.0, whole.width).min(part(room.1, whole.height));
+    if part >= 1. {
+        return Ok((whole, dpi));
+    }
+    // Letters do not shrink in exact steps, so it leaves a little air.
+    let dpi = (dpi as f32 * part * 0.98) as u32;
+    Ok((render(g, sheet, f, light, dpi)?, dpi))
+}
+
 fn paint(
     s: &mut Surface,
     sheet: &Sheet,
@@ -657,6 +678,14 @@ mod tests {
                 "{name}: {}",
                 surface.height
             );
+            for (dpi, room) in [(192, (1366, 720)), (240, (1920, 1032)), (144, (1024, 720))] {
+                let frame = Frame::default();
+                let (surface, dpi) =
+                    render_to_fit(&graphics, &sheet, &frame, true, dpi, room).unwrap();
+                let size = (surface.width as i32, surface.height as i32);
+                assert!(size.0 <= room.0 && size.1 <= room.1, "{name}: {size:?}");
+                assert!(dpi >= 96, "{name}: too small to read at {dpi}");
+            }
         }
     }
 }

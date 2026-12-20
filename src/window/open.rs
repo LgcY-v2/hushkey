@@ -93,12 +93,13 @@ impl<'a> Open<'a> {
             // An agent that takes pictures of the screen must not read the code.
             unsafe { SetWindowDisplayAffinity(window.0, WDA_EXCLUDEFROMCAPTURE)? };
         }
-        let dpi = unsafe { GetDpiForWindow(window.0) };
         let light = light();
+        let (dpi, room) = window.scale_and_room()?;
+        let (surface, dpi) = ui::render_to_fit(graphics, sheet, &control.frame, light, dpi, room)?;
         Ok(Self {
             sheet,
             graphics,
-            surface: ui::render(graphics, sheet, &control.frame, light, dpi)?,
+            surface,
             window,
             dpi,
             light,
@@ -180,11 +181,12 @@ impl<'a> Open<'a> {
     fn refresh(&mut self) -> Result<()> {
         self.control.interrupt();
         self.window.release_capture();
-        self.dpi = unsafe { GetDpiForWindow(self.window.0) };
         self.light = light();
         self.control.reduced = reduced();
         let frame = &self.control.frame;
-        self.surface = ui::render(self.graphics, self.sheet, frame, self.light, self.dpi)?;
+        let (dpi, room) = self.window.scale_and_room()?;
+        (self.surface, self.dpi) =
+            ui::render_to_fit(self.graphics, self.sheet, frame, self.light, dpi, room)?;
         self.window.arrange(&self.surface, false)?;
         self.window.present(&self.surface)
     }
