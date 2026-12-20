@@ -138,21 +138,26 @@ fn paint(
                 CENTER,
             )?;
             s.place(&heading, PAD, 55. + heading.h / 2.)?;
-            let y = 55. + heading.h + 22.;
-            s.card(
-                rect(PAD, y, inner, 50.),
-                9.,
-                t.base,
-                t.base,
-                if f.filled { t.warm } else { t.track },
+            let typed = f.filled.then_some(("••••••••••••", 20., false));
+            let y = entry(
+                s,
+                t,
+                55. + heading.h + 22.,
+                typed,
+                "Type a key or paste it here",
             )?;
-            let (label, ink, size) = match f.filled {
-                true => ("••••••••••••", t.ink, 20.),
-                false => ("Type a key or paste it here", t.quiet, 14.),
-            };
-            let label = s.text(&[(label, 450, ink, false)], size, inner, CENTER)?;
-            s.place(&label, PAD, y + 25.)?;
-            (y + 22. + 50., "The value stays hidden while you enter it.")
+            (y, "The value stays hidden while you enter it.")
+        }
+        Sheet::Code { .. } => {
+            let y = heading(
+                s,
+                t,
+                "Enter your recovery code",
+                "It is the one you saved from Hushkey.",
+            )?;
+            let typed = f.filled.then_some((f.code.as_str(), 17., true));
+            let y = entry(s, t, y, typed, "Type the code or paste it here")?;
+            (y, "You get a new code next. This one will not work again.")
         }
         Sheet::Account { .. } => {
             let y = heading(
@@ -297,6 +302,27 @@ fn heading(s: &Surface, t: Theme, title: &str, detail: &str) -> Result<f32> {
     let detail = s.text(&[(detail, 400, t.body, false)], 14., inner, CENTER)?;
     s.place(&detail, PAD, 88. + detail.h / 2.)?;
     Ok(88. + detail.h + 22.)
+}
+
+/// A field to type in, and what is in it so far: the text, its size, and whether
+/// it is a code.
+fn entry(
+    s: &Surface,
+    t: Theme,
+    y: f32,
+    typed: Option<(&str, f32, bool)>,
+    hint: &str,
+) -> Result<f32> {
+    let inner = WIDTH - 2. * PAD;
+    let edge = if typed.is_some() { t.warm } else { t.track };
+    s.card(rect(PAD, y, inner, 50.), 9., t.base, t.base, edge)?;
+    let (text, size, ink, is_code) = match typed {
+        Some((text, size, is_code)) => (text, size, t.ink, is_code),
+        None => (hint, 14., t.quiet, false),
+    };
+    let text = s.text(&[(text, 450, ink, is_code)], size, inner - 32., CENTER)?;
+    s.place(&text, PAD + 16., y + 25.)?;
+    Ok(y + 50. + 22.)
 }
 
 fn field(

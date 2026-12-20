@@ -170,7 +170,13 @@ pub fn delete(name: &str, by_new: bool) -> bool {
     }) == Answer::Once
 }
 pub fn add(name: &str) -> Option<Zeroizing<String>> {
-    let reply = exchange(&Sheet::Add { add: name.into() }, &|| false)?;
+    typed(&Sheet::Add { add: name.into() })
+}
+pub fn code() -> Option<Zeroizing<String>> {
+    typed(&Sheet::Code { enter_code: true })
+}
+fn typed(sheet: &Sheet) -> Option<Zeroizing<String>> {
+    let reply = exchange(sheet, &|| false)?;
     let value = Zeroizing::new(serde_json::from_slice::<(String,)>(&reply).ok()?.0);
     (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
 }
@@ -245,7 +251,7 @@ pub fn serve() -> i32 {
             if !connected(input) {
                 return None;
             }
-            if a == Action::Add && matches!(s, Sheet::Add { .. }) {
+            if a == Action::Add && s.takes_text() {
                 serde_json::to_writer(&mut *reply, &(&*value,)).ok()?;
             } else {
                 let answer = match a {

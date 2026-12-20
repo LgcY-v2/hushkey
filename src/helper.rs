@@ -450,7 +450,7 @@ impl Office {
                 Reply::Done
             }
             Order::Recover => {
-                let code = person.type_in("Recovery code").ok_or_else(closed)?;
+                let code = person.type_code().ok_or_else(closed)?;
                 Reply::Lost(vault.recover(&code, person)?)
             }
         })

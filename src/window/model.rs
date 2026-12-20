@@ -51,6 +51,10 @@ pub enum Sheet {
     Add {
         add: String,
     },
+    /// Takes the recovery code, which opens the vault once.
+    Code {
+        enter_code: bool,
+    },
     Export {
         export: String,
     },
@@ -109,6 +113,10 @@ impl Question {
 }
 
 impl Sheet {
+    pub fn takes_text(&self) -> bool {
+        matches!(self, Self::Add { .. } | Self::Code { .. })
+    }
+
     pub fn valid(&self) -> bool {
         match self {
             Self::Ask(q) => {
@@ -128,6 +136,7 @@ impl Sheet {
             }
             Self::Recovery { recovery } => name(recovery),
             Self::Add { add } => name(add),
+            Self::Code { enter_code } => *enter_code,
             Self::Export { export } => name(export),
             Self::Delete { delete, .. } => name(delete),
             Self::Undo { undo } => !undo.is_empty() && undo.iter().all(|s| name(s)),
@@ -177,6 +186,9 @@ impl Sheet {
                 "Save your recovery code. Copy, then choose I saved it.".into()
             }
             Self::Add { add } => format!("Add {add}. Type or paste a key, then choose Add key."),
+            Self::Code { .. } => {
+                "Enter your recovery code. Type or paste it, then choose Open vault.".into()
+            }
             Self::Account { .. } => concat!(
                 "Windows Hello is unavailable. Apps running as you could unlock the vault. ",
                 "Hold Use my account to continue."
@@ -241,6 +253,8 @@ pub struct Frame {
     pub time: String,
     pub notice: &'static str,
     pub filled: bool,
+    /// The recovery code as far as it is typed. A key is never shown.
+    pub code: zeroize::Zeroizing<String>,
     pub copied: bool,
 }
 
@@ -300,6 +314,11 @@ impl Frame {
                 cancel,
                 (Paste, "Paste", String::new()),
                 (Add, "Add key", String::new()),
+            ],
+            Sheet::Code { .. } => vec![
+                cancel,
+                (Paste, "Paste", String::new()),
+                (Add, "Open vault", String::new()),
             ],
             Sheet::Export { .. } => vec![
                 cancel,

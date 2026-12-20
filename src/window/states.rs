@@ -106,7 +106,7 @@ fn fixture(name: &str) -> (Sheet, Frame) {
             f.copied = name == "copied";
             return (
                 Sheet::Recovery {
-                    recovery: "FAKE-T7DK-9XK4-6XQ3-32BP-9TG2-XX4K-0000".into(),
+                    recovery: "FAKE0-T7DK9-XK46X-Q332B-P9TG2".into(),
                 },
                 f,
             );
@@ -114,6 +114,11 @@ fn fixture(name: &str) -> (Sheet, Frame) {
         "add" | "hidden" => {
             f.filled = name == "hidden";
             return (Sheet::Add { add: q.key }, f);
+        }
+        "code" | "code-typed" => {
+            f.filled = name == "code-typed";
+            f.code = "FAKE0-T7DK9-XK46X-Q332B-P9TG2".to_owned().into();
+            return (Sheet::Code { enter_code: true }, f);
         }
         "export" => return (Sheet::Export { export: q.key }, f),
         "delete" | "replace" => {
@@ -189,6 +194,8 @@ fn run(folder: &Path) -> Result<usize> {
         "copied",
         "add",
         "hidden",
+        "code",
+        "code-typed",
         "export",
         "delete",
         "replace",

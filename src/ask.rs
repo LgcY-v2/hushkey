@@ -47,7 +47,10 @@ pub trait Person: Send + Sync {
         false
     }
     /// The person types or pastes a secret, such as a new key.
-    fn type_in(&self, _what: &str) -> Option<Zeroizing<String>> {
+    fn type_in(&self, _name: &str) -> Option<Zeroizing<String>> {
+        None
+    }
+    fn type_code(&self) -> Option<Zeroizing<String>> {
         None
     }
     fn may_export(&self, _name: &str) -> bool {
@@ -100,8 +103,11 @@ impl Person for AtThisPc {
     fn account_only(&self) -> bool {
         window::account_only()
     }
-    fn type_in(&self, what: &str) -> Option<Zeroizing<String>> {
-        window::add(what)
+    fn type_in(&self, name: &str) -> Option<Zeroizing<String>> {
+        window::add(name)
+    }
+    fn type_code(&self) -> Option<Zeroizing<String>> {
+        window::code()
     }
     fn may_export(&self, name: &str) -> bool {
         window::export(name)

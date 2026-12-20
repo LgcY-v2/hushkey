@@ -265,7 +265,7 @@ impl<'a> Open<'a> {
         if repeated || !self.ready(stamp, true, clock) {
             return Change::Nothing;
         }
-        let typing = matches!(self.sheet, Sheet::Add { .. });
+        let typing = self.sheet.takes_text();
         match (VIRTUAL_KEY(key), self.control.frame.focus) {
             (VK_ESCAPE, _) => return Change::Look(Some(Action::No)),
             (VK_TAB, _) => self.focus_next(),
@@ -295,6 +295,16 @@ impl<'a> Open<'a> {
 
     /// The field for a key changed.
     fn filled(&mut self, notice: &'static str) {
+        if matches!(self.sheet, Sheet::Code { .. }) {
+            // Anything longer is no recovery code. It may be a key, and it stays hidden.
+            let is_code = self.value.len() <= 32;
+            let shown = if is_code {
+                &self.value
+            } else {
+                "••••••••••••"
+            };
+            self.control.frame.code = shown.to_owned().into();
+        }
         let frame = &mut self.control.frame;
         frame.filled = !self.value.is_empty();
         frame.focus = None;
@@ -313,7 +323,7 @@ impl<'a> Open<'a> {
                 };
                 None
             }
-            (Sheet::Add { .. }, Action::Paste) => {
+            (Sheet::Add { .. } | Sheet::Code { .. }, Action::Paste) => {
                 self.paste();
                 None
             }
@@ -342,7 +352,9 @@ impl<'a> Open<'a> {
             | (Sheet::Account { .. }, Action::Account)
             | (Sheet::Delete { .. }, Action::Delete)
             | (Sheet::Export { .. }, Action::Export) => Some(self.reply(action)),
-            (Sheet::Add { .. }, Action::Add) if !self.value.is_empty() => Some(self.reply(action)),
+            (_, Action::Add) if self.sheet.takes_text() && !self.value.is_empty() => {
+                Some(self.reply(action))
+            }
             _ => Some(no()),
         }
     }
@@ -350,11 +362,14 @@ impl<'a> Open<'a> {
     fn paste(&mut self) {
         if let Some(text) = clip::paste(self.window.0) {
             self.value = text;
-            self.filled("Pasted. Choose Add key to save it.");
+            self.filled(match self.sheet {
+                Sheet::Code { .. } => "Pasted. Choose Open vault.",
+                _ => "Pasted. Choose Add key to save it.",
+            });
         } else {
             self.value.zeroize();
             self.control.frame.filled = false;
-            self.control.frame.notice = "Paste one line of text, or type the key here.";
+            self.control.frame.notice = "Paste one line of text, or type it here.";
         }
     }
 
