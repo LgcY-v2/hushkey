@@ -2025,6 +2025,8 @@ fn tools_on_this_pc() {
                   print(u.urlopen(u.Request(a,headers={'Authorization':'Bearer '+os.environ['OPENAI_API_KEY']})).read().decode())";
     let shell = "$a='TARGET'.Replace('BASE',$env:OPENAI_BASE_URL);\
                  (Invoke-RestMethod $a -Headers @{Authorization=\"Bearer $env:OPENAI_API_KEY\"})|ConvertTo-Json -Compress";
+    let any_key = "Invoke-RestMethod \"$env:HUSHKEY_URL/GITHUB/v1/json\" \
+                   -Headers @{Authorization=\"Bearer $env:GH_TOKEN\"}|ConvertTo-Json -Compress";
     let (far, near) = ("https://api.openai.com/v1/json", "BASE/json");
     let (shell_far, shell_near) = (shell.replace("TARGET", far), shell.replace("TARGET", near));
     let curl = "C:\\Windows\\System32\\curl.exe";
@@ -2051,6 +2053,11 @@ fn tools_on_this_pc() {
         (
             "powershell, address",
             vec!["powershell", "-NoProfile", "-Command", &shell_near],
+            true,
+        ),
+        (
+            "powershell, address of another key",
+            vec!["powershell", "-NoProfile", "-Command", any_key],
             true,
         ),
         (

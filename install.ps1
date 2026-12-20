@@ -23,6 +23,9 @@
         throw 'The download does not match its checksum. Nothing was installed.'
     }
 
+    # One that Windows blocks stops here, with the old version still in place.
+    $version = & $new --version
+
     # The old version's helper would answer the new version. A running program can
     # be renamed but not overwritten.
     if (Test-Path $exe) {
@@ -49,7 +52,7 @@
 
     $size = '{0:N1} MB' -f ((Get-Item $exe).Length / 1MB)
     Write-Host ''
-    Write-Host "  $(& $exe --version)   one file, $size, checksum ok"
+    Write-Host "  $version   one file, $size, checksum ok"
     Write-Host '  It works in this terminal already.'
     Write-Host ''
     Write-Host '  Next:  ' -NoNewline

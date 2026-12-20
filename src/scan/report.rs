@@ -41,7 +41,7 @@ pub(super) fn scan_at(
             "  Move them into the vault:  {}",
             strong("hushkey scan --move")
         );
-        println!("  {}\n", quiet("Nothing was changed."));
+        println!("  {}\n", quiet("No key was moved."));
         return Ok(i32::from(incomplete));
     }
     let keys = count(movable, "key", "keys");
@@ -64,7 +64,7 @@ pub(super) fn scan_at(
         _ => false,
     };
     if !keys_too && !real_too {
-        println!("\n  {}\n", quiet("Nothing was changed."));
+        println!("\n  {}\n", quiet("No key was moved."));
         return Ok(i32::from(incomplete));
     }
     let chosen = |kind: &Kind| match kind {
@@ -382,7 +382,7 @@ pub fn log(home: &Path) -> Result<(), Fail> {
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     if lines.is_empty() {
-        println!("\n  Nothing has used a key yet.\n");
+        println!("\n  No program has asked for a key yet.\n");
         return Ok(());
     }
     println!();

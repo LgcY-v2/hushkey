@@ -19,13 +19,13 @@ use hushkey::{hello, prove, start, window};
 const HELP: &str = "
   Your agent uses the key. It never sees it.
 
-  hushkey scan              find keys in plain text and move them into the vault
+  hushkey scan              find keys in plain text, and move them if you want
   hushkey run claude        start anything, with stand-ins in place of its keys
   hushkey add NAME          add a key. You type it into a window
-  hushkey list              keys, what they begin with, and where they may go
+  hushkey list              your keys, and where each one may go
   hushkey prove             let a hostile program try to take a key
   hushkey undo              put the keys of the last scan back
-  hushkey log               who used which key, and when
+  hushkey log               who asked for which key, and what you said
   hushkey lock              close the vault now
 
   hushkey help COMMAND      options
@@ -35,20 +35,20 @@ const HELP: &str = "
 const MORE: [(&str, &str); 12] = [
     (
         "scan",
-        "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. Without --move it asks before it changes anything.",
+        "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. Without --move it asks before it moves anything. The first\n  time, it also copies the keys of an old win-dpapi-agent-vault into the vault.",
     ),
     (
         "run",
-        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and agent settings works for the\n  command, until it ends. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it.",
+        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and agent settings works for the\n  command, until it ends. A project is this folder and those above it, up to the\n  one with .git. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it.",
     ),
     (
         "add",
-        "hushkey add NAME [--site HOST] [--place PLACE] [OPTIONS]\n\n  --site HOST       the only place the key is sent to. Repeat it for more\n  --place PLACE     bearer (normal), token, basic, or header:NAME\n  --read-only       allow only GET and HEAD\n  --every-time      ask for Windows Hello at every use\n  --as-it-is        for secrets a program needs itself, such as a password.\n                    It gets the real value, and you approve each run\n  --random          make a new secret that nobody sees\n  --stdin           read the key from a pipe in place of the window\n\n  Keys of known services need only the name. Their site is known.",
+        "hushkey add NAME [--site HOST] [--place PLACE] [OPTIONS]\n\n  --site HOST       the only place the key is sent to. Repeat it for more\n  --place PLACE     bearer (normal), token, basic, or header:NAME\n  --read-only       allow only GET and HEAD\n  --every-time      ask for Windows Hello at every use\n  --as-it-is        for secrets a program needs itself, such as a password.\n                    It gets the real value, and you approve each run\n  --random          make a new secret that nobody sees\n  --stdin           read the key from a pipe in place of the window\n\n  Keys of known services need only the name. A few have a site of their own for\n  each account, such as Supabase. Name it with --site.",
     ),
     ("list", "hushkey list"),
     (
         "prove",
-        "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. Ends with code 1 if anything gets through.",
+        "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. It also tries to open your own vault without\n  you. Ends with code 1 if an attempt gets through or could not be made.",
     ),
     (
         "undo",
@@ -56,15 +56,15 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "log",
-        "hushkey log\n\n  The last 40 lines. The whole log is ~\\.hushkey\\log.jsonl.",
+        "hushkey log\n\n  The last 40 answers: yours, and those that \"This project\" remembers. The whole\n  log is ~\\.hushkey\\log.jsonl. What a key was used for is in the account at its site.",
     ),
     (
         "lock",
-        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. The next use needs Windows Hello.",
+        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. A vault with Windows Hello asks for it at the next\n  use.",
     ),
     (
         "forget",
-        "hushkey forget NAME\n\n  Deletes a key from the vault. There is no way back.",
+        "hushkey forget NAME\n\n  Deletes a key from the vault. There is no way back. At its site the key still\n  works until you delete it there.",
     ),
     (
         "export",
@@ -76,7 +76,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "recover",
-        "hushkey recover\n\n  Opens the vault with your recovery code, after a new PIN or a repaired PC.",
+        "hushkey recover\n\n  Opens the vault with your recovery code, after a new PIN or a repaired PC. Set up\n  Windows Hello first. You get a new code, and the old one stops working.",
     ),
 ];
 
@@ -230,7 +230,7 @@ fn import_old_vault() -> Result<(), Fail> {
         std::fs::write(done, "")?;
         let all = moved.len() + without_site.len();
         println!(
-            "\n  Your old vault's {all} keys are in Hushkey now. The old file is still there:"
+            "\n  {all} keys of your old vault are in Hushkey now. The old file is still there:"
         );
         println!("  {}", quiet(old.display()));
         if !without_site.is_empty() {
@@ -422,8 +422,8 @@ fn list() -> Result<(), Fail> {
         println!("  {}", line(name, entry, width));
     }
     let lock = match file.has_hello() {
-        true => quiet("Locked with Windows Hello.").to_string(),
-        false => careful("Locked only by your Windows account: hushkey hello").to_string(),
+        true => quiet("Windows Hello guards this vault.").to_string(),
+        false => careful("Only your Windows account guards this vault: hushkey hello").to_string(),
     };
     println!("\n  {lock}\n");
     Ok(())

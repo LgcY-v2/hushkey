@@ -193,7 +193,11 @@ impl Session {
         let curl = format!("cacert = \"{all}\"\nssl-revoke-best-effort\n");
         std::fs::write(folder.join(".curlrc"), curl)?;
         let mut set = |name: &str, value: &str| reply.env.push((name.into(), value.into()));
-        set("HTTPS_PROXY", &format!("http://127.0.0.1:{}", gate.port));
+        let address = format!("http://127.0.0.1:{}", gate.port);
+        set("HTTPS_PROXY", &address);
+        // With the name of a key behind it, it leads to the site of that key. For
+        // programs that take no certificate from a variable.
+        set("HUSHKEY_URL", &address);
         set("NO_PROXY", "127.0.0.1,localhost");
         set("NODE_EXTRA_CA_CERTS", &one);
         set("NODE_USE_ENV_PROXY", "1");
