@@ -541,10 +541,14 @@ impl Scan {
         found.map(|f| f.secret.as_str()).collect()
     }
 
-    fn keys_where(&self, test: impl Fn(&Kind) -> bool) -> usize {
+    /// One name for each different key.
+    fn names_where(&self, test: impl Fn(&Kind) -> bool) -> Vec<&str> {
+        let mut seen = BTreeSet::new();
         let found = self.places.iter().flat_map(|p| &p.found);
-        let chosen = found.filter(|f| test(&f.kind)).map(|f| f.secret.as_str());
-        chosen.collect::<BTreeSet<_>>().len()
+        found
+            .filter(|f| test(&f.kind) && seen.insert(f.secret.as_str()))
+            .map(|f| f.name.as_str())
+            .collect()
     }
 }
 

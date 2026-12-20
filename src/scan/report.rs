@@ -29,9 +29,10 @@ pub(super) fn scan_at(
     print_found(&found, start.elapsed());
     let incomplete = !found.unread.is_empty();
 
-    let movable = found.keys_where(|kind| matches!(kind, Kind::StandIn { .. } | Kind::NoSite));
-    let real = found.keys_where(|kind| matches!(kind, Kind::HandedOver(_)));
-    if movable + real == 0 {
+    let movable = found.names_where(|kind| matches!(kind, Kind::StandIn { .. } | Kind::NoSite));
+    let movable = movable.len();
+    let real = found.names_where(|kind| matches!(kind, Kind::HandedOver(_)));
+    if movable + real.len() == 0 {
         return Ok(i32::from(incomplete));
     }
     let person = someone_is_there();
@@ -51,20 +52,17 @@ pub(super) fn scan_at(
                 "hushkey undo puts them back",
                 true,
             )?);
-    let real_too = real > 0
-        && person
-        && ask(
-            &format!(
-                "Also move {}?",
-                count(
-                    real,
-                    "secret your programs hold themselves",
-                    "secrets your programs hold themselves"
-                )
-            ),
-            "you approve each run",
-            false,
-        )?;
+    let real_too = match real[..] {
+        [first, ref others @ ..] if person => {
+            let more = match others.len() {
+                0 => String::new(),
+                more => format!(" and {}", count(more, "other", "others")),
+            };
+            let note = "still seen by programs you approve";
+            ask(&format!("Also move {first}{more}?"), note, false)?
+        }
+        _ => false,
+    };
     if !keys_too && !real_too {
         println!("\n  {}\n", quiet("Nothing was changed."));
         return Ok(i32::from(incomplete));
