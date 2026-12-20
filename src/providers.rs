@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use toml_edit::{Document, Item, Table};
+use toml_edit::{Document, Table, Value};
 
 use crate::vault::{Rule, Standing};
 
@@ -95,10 +95,17 @@ pub fn find(var: &str, key: &str) -> Option<&'static Provider> {
     })
 }
 
+/// A wrong row fails the tests, which read all of them.
 fn words(table: &Table, name: &str) -> Vec<String> {
-    let list = table.get(name).and_then(Item::as_array);
-    let texts = list.into_iter().flatten().filter_map(|v| v.as_str());
-    texts.map(Into::into).collect()
+    let Some(list) = table.get(name) else {
+        return Vec::new();
+    };
+    let list = list
+        .as_array()
+        .unwrap_or_else(|| panic!("{name} is a list"));
+    let word = |item: &Value| item.as_str().map(Into::into);
+    let words = list.iter().map(word).collect::<Option<_>>();
+    words.unwrap_or_else(|| panic!("{name} holds only text"))
 }
 
 fn provider(row: &Table) -> Provider {
@@ -110,7 +117,12 @@ fn provider(row: &Table) -> Provider {
         vars: words("vars"),
         hosts: words("hosts"),
         places: words("places"),
-        base: <[String; 2]>::try_from(words("base")).ok().map(Into::into),
+        base: row.get("base").map(|_| {
+            let [variable, path] = words("base")
+                .try_into()
+                .expect("base is a variable and a path");
+            (variable, path)
+        }),
         site_vars: words("site_var"),
         keys_page: word("keys"),
     }
@@ -138,6 +150,20 @@ mod tests {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-".contains(c));
                 assert!(plain && host.contains('.'), "{host} is not one exact host");
             }
+        }
+    }
+
+    /// Whoever checks a row opens this page.
+    #[test]
+    fn every_row_names_its_source() {
+        let document = Document::parse(include_str!("../providers.toml")).unwrap();
+        for row in document["provider"].as_array_of_tables().unwrap() {
+            let source = row.get("source").and_then(|source| source.as_str());
+            let name = row.get("name").and_then(|name| name.as_str());
+            assert!(
+                source.is_some_and(|s| s.starts_with("https://")),
+                "{name:?}"
+            );
         }
     }
 

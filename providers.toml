@@ -1,6 +1,7 @@
 # Who a key belongs to: how to recognize it, where it may go, and how it is sent.
 # Every row links to the provider's own page or source. To add one, copy a block.
 #
+#   name     what the list calls the service
 #   starts   what the key begins with, longest first
 #   vars     variable names that hold it
 #   hosts    the only places the key is ever sent, the first one is the default
@@ -8,6 +9,7 @@
 #   base     variable the official client reads its address from, and the path it expects
 #   site_var the address differs per account and stands beside the key in this variable
 #   keys     the page where a person replaces the key
+#   source   the provider's page that shows all of this
 
 # Beginnings that several services share. A stand-in keeps them, but they do not
 # say whose key it is.
@@ -267,3 +269,12 @@ hosts = ["api.elevenlabs.io"]
 places = ["header:xi-api-key"]
 keys = "https://elevenlabs.io/app/developers/api-keys"
 source = "https://elevenlabs.io/docs/api-reference/authentication"
+
+[[provider]]
+name = "Typefully"
+starts = []
+vars = ["TYPEFULLY_API_KEY"]
+hosts = ["api.typefully.com"]
+places = ["bearer"]
+keys = "https://typefully.com/?settings=api"
+source = "https://typefully.com/docs/api"
