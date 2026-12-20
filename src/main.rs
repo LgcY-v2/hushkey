@@ -1,30 +1,49 @@
-mod cert;
-mod gate;
-mod harden;
-mod hello;
-mod helper;
-mod providers;
-mod run;
-mod scan;
-mod socket;
-mod swap;
-mod vault;
-pub mod window;
-mod words;
+//! The `hushkey` command.
 
-use std::path::{Path, PathBuf};
+use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::exit;
+use std::sync::Arc;
 
-use vault::{Fail, Vault};
+use hushkey::ask::AtThisPc;
+use hushkey::helper::{self, Order, Parts, Reply};
+use hushkey::providers;
+use hushkey::roads::Roads;
+use hushkey::run::{NotAllowed, run};
+use hushkey::scan::{InVault, report};
+use hushkey::vault::{Entry, Fail, File, Rule, Standing};
+use hushkey::words::{careful, good, key, quiet, strong};
+use hushkey::{hello, prove, start, window};
 
-const USAGE: &str = "Hushkey prototype
+const HELP: &str = "
+  Your agent uses the key. It never sees it.
 
-  hushkey run --key NAME [--only] -- COMMAND [ARGS]
-  hushkey list
-  hushkey migrate OLD_VAULT RULES
-  hushkey helper
+  hushkey scan              find keys in plain text and move them into the vault
+  hushkey run claude        start anything, with stand-ins in place of its keys
+  hushkey add NAME          add a key. You type it into a window
+  hushkey list              keys, what they begin with, and where they may go
+  hushkey prove             let a hostile program try to take a key
+  hushkey undo              put the keys of the last scan back
+  hushkey log               who used which key, and when
+  hushkey lock              close the vault now
 
-Set HUSHKEY_VAULT and HUSHKEY_PIPE first. Use fake keys only.";
+  hushkey help COMMAND      options, and the commands for rare days
+";
+
+const MORE: [(&str, &str); 12] = [
+    ("scan", "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. Without --move it asks before it changes anything."),
+    ("run", "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and agent settings works for the\n  command, until it ends. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it."),
+    ("add", "hushkey add NAME [--site HOST] [--place PLACE] [OPTIONS]\n\n  --site HOST       the only place the key is sent to. Repeat it for more\n  --place PLACE     bearer (normal), token, basic, or header:NAME\n  --read-only       allow only GET and HEAD\n  --every-time      ask for Windows Hello at every use\n  --as-it-is        for secrets a program needs itself, such as a password.\n                    It gets the real value, and you approve each run\n  --random          make a new secret that nobody sees\n  --stdin           read the key from a pipe in place of the window\n\n  Keys of known services need only the name. Their site is known."),
+    ("list", "hushkey list"),
+    ("prove", "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. Ends with code 1 if anything gets through."),
+    ("undo", "hushkey undo\n\n  Opens the window, then writes the keys of the last scan back into their files.\n  Anything else that changed in those files since then stays."),
+    ("log", "hushkey log\n\n  The last 40 lines. The whole log is ~\\.hushkey\\log.jsonl."),
+    ("lock", "hushkey lock\n\n  Ends every run's keys at once. The next use needs Windows Hello again."),
+    ("forget", "hushkey forget NAME\n\n  Deletes a key from the vault. There is no way back."),
+    ("export", "hushkey export NAME\n\n  Opens the window, then copies the real key to the clipboard."),
+    ("hello", "hushkey hello\n\n  Locks the vault with Windows Hello, if it was made without it."),
+    ("recover", "hushkey recover\n\n  Opens the vault with your recovery code, after a new PIN or a repaired PC."),
+];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,72 +51,249 @@ fn main() {
         Ok(code) => exit(code),
         Err(error) => {
             eprintln!("hushkey: {error}");
-            exit(1);
+            exit(error.downcast_ref::<NotAllowed>().map_or(1, |n| n.code));
         }
     }
-}
-
-fn setting(name: &str) -> Result<String, Fail> {
-    std::env::var(name).map_err(|_| format!("{name} is not set").into())
 }
 
 fn command(args: &[String]) -> Result<i32, Fail> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        [] | ["help" | "--help" | "-h"] => println!("{HELP}"),
+        ["help", command] | [command, "--help" | "-h"] => return Ok(help(command)),
+        ["--version" | "-V"] => println!("hushkey {}", env!("CARGO_PKG_VERSION")),
+        ["scan"] => return scan(false),
+        ["scan", "--move"] => return scan(true),
+        ["run" | "exec", ..] => return run_command(&args[1..]),
+        ["add" | "set", name, options @ ..] => return add(name, options),
+        ["list"] => list()?,
+        ["prove"] => return prove::prove(),
+        ["prove", "agent", ..] => return prove::agent(&args[2..]),
+        ["undo"] => return report::undo_command(&mut InVault(start::pipe()?)),
+        ["log"] => report::log(&start::home()?)?,
+        ["forget" | "delete", name] => {
+            tell(Order::Forget { name: (*name).into() })?;
+            println!("{name} is gone from the vault.");
+        }
+        ["export", name] => return export(name),
+        ["lock"] => {
+            tell(Order::Lock)?;
+            println!("Locked.");
+        }
+        ["hello"] => {
+            tell(Order::UseHello)?;
+            println!("{} Windows Hello opens your vault now.", good("Done."));
+        }
+        ["recover"] => {
+            tell(Order::Recover)?;
+            println!("{} Keep the new recovery code.", good("Open again."));
+        }
+        // Windows starts these.
+        ["helper"] => helper::main(parts, &start::pipe()?)?,
         ["window"] => return Ok(window::serve()),
-        ["--version"] => println!("hushkey {}", env!("CARGO_PKG_VERSION")),
-        ["run", rest @ ..] => {
-            let split = rest
-                .iter()
-                .position(|w| *w == "--")
-                .ok_or("add a command after --")?;
-            let mut ask = helper::Ask {
-                keys: Vec::new(),
-                only: false,
-            };
-            let mut options = rest[..split].iter();
-            while let Some(option) = options.next() {
-                match *option {
-                    "--only" => ask.only = true,
-                    "--key" => ask
-                        .keys
-                        .push(options.next().ok_or("--key needs a name")?.to_string()),
-                    other => return Err(format!("unknown option '{other}'").into()),
-                }
-            }
-            let start = args.len() - (rest.len() - split - 1);
-            return run::run(&setting("HUSHKEY_PIPE")?, &ask, &args[start..]);
-        }
-        ["list"] => {
-            for (name, entry) in &Vault::load(&PathBuf::from(setting("HUSHKEY_VAULT")?))?.keys {
-                println!("{name}  {}  {}", entry.hint, entry.rule.hosts.join(", "));
-            }
-        }
-        ["migrate", old, rules] => {
-            let to = PathBuf::from(setting("HUSHKEY_VAULT")?);
-            let (moved, parked) = Vault::migrate(Path::new(old), &to, Path::new(rules))?;
-            println!(
-                "{moved} carried over, {} without a host: {}",
-                parked.len(),
-                parked.join(", ")
-            );
-        }
-        ["helper"] => {
-            harden::close_to_same_user()?;
-            let vault = PathBuf::from(setting("HUSHKEY_VAULT")?);
-            let sessions = vault.with_file_name("s");
-            let root = std::env::var_os("HUSHKEY_PROOF_CA").map(PathBuf::from);
-            let fake = std::env::var("HUSHKEY_PROOF_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok());
-            let pipe = setting("HUSHKEY_PIPE")?;
-            let helper = helper::run(&pipe, vault, sessions, root.as_deref(), fake);
-            tokio::runtime::Runtime::new()?.block_on(helper)?;
-        }
-        _ => {
-            eprintln!("{USAGE}");
+        ["hello-check"] => hello::check()?,
+        [command, ..] => {
+            eprintln!("hushkey: '{command}' is not a command here, or it needs something else.");
+            eprintln!("{HELP}");
             return Ok(2);
         }
     }
+    Ok(0)
+}
+
+fn help(command: &str) -> i32 {
+    let found = MORE.iter().find(|(name, _)| *name == command);
+    match found {
+        Some((_, text)) => println!("\n  {text}\n"),
+        None => println!("{HELP}"),
+    }
+    i32::from(found.is_none()) * 2
+}
+
+fn parts() -> Result<Parts, Fail> {
+    Ok(Parts {
+        home: start::home()?,
+        roads: Roads::real()?,
+        person: Arc::new(AtThisPc),
+        rule: |name, value| providers::find(name, value).map(|p| p.rule(name)),
+    })
+}
+
+/// Sends an order whose answer is yes or no.
+fn tell(order: Order) -> Result<Reply, Fail> {
+    match helper::ask(&start::pipe()?, order)? {
+        Reply::No(text) => Err(NotAllowed { code: 77, text }.into()),
+        Reply::NoAnswer(text) => Err(NotAllowed { code: 75, text }.into()),
+        reply => Ok(reply),
+    }
+}
+
+fn scan(move_now: bool) -> Result<i32, Fail> {
+    if move_now || std::io::stdin().is_terminal() {
+        import_old_vault()?;
+    }
+    report::scan_command(move_now, &mut InVault(start::pipe()?))
+}
+
+/// Brings over the keys of `win-dpapi-agent-vault`, once. The old file stays.
+fn import_old_vault() -> Result<(), Fail> {
+    let named = std::env::var_os("DPAPI_VAULT_PATH").map(PathBuf::from);
+    let usual = std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join(".dpapi-agent-vault/vault.dpapi.json"));
+    let Some(old) = named.or(usual).filter(|path| path.is_file()) else {
+        return Ok(());
+    };
+    let done = start::home()?.join("imported");
+    if done.exists() {
+        return Ok(());
+    }
+    let reply = tell(Order::Import { old: old.clone() })?;
+    if let Reply::Imported { moved, without_site } = reply {
+        std::fs::write(done, "")?;
+        let all = moved.len() + without_site.len();
+        println!("\n  Your old vault's {all} keys are in Hushkey now. The old file is still there:");
+        println!("  {}", quiet(old.display()));
+        if !without_site.is_empty() {
+            let names = without_site.join(", ");
+            println!("  {} {names}", careful("They need a site before use:"));
+        }
+    }
+    Ok(())
+}
+
+fn run_command(mut command: &[String]) -> Result<i32, Fail> {
+    let mut with = Vec::new();
+    while let [option, name, rest @ ..] = command
+        && option == "--with"
+    {
+        with.push(name.clone());
+        command = rest;
+    }
+    if let [first, rest @ ..] = command
+        && first == "--"
+    {
+        command = rest;
+    }
+    let ended = run(&start::pipe()?, command, &with, |before| {
+        for name in &before.missing {
+            eprintln!("hushkey: {name} is not in the vault. Add it: hushkey add {name}");
+        }
+        for name in &before.without_site {
+            eprintln!(
+                "hushkey: {name} has no site yet, so it goes nowhere. \
+                 Add it again: hushkey add {name} --site api.example.com"
+            );
+        }
+    })?;
+    Ok(ended.code)
+}
+
+fn add(name: &str, options: &[&str]) -> Result<i32, Fail> {
+    let mut rule = Rule {
+        env: name.into(),
+        ..Rule::default()
+    };
+    let (mut random, mut stdin, mut as_it_is) = (false, false, false);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let mut value = || options.next().ok_or(format!("{option} needs a value."));
+        match *option {
+            "--site" => rule.hosts.push(site(value()?)),
+            "--place" => rule.places.push((*value()?).into()),
+            "--read-only" => rule.read_only = true,
+            "--every-time" => rule.every_time = true,
+            "--as-it-is" => as_it_is = true,
+            "--random" => random = true,
+            "--stdin" => stdin = true,
+            other => return Err(format!("{other} is not an option of add.").into()),
+        }
+    }
+    let known = providers::find(name, "").map(|p| p.rule(name));
+    if as_it_is {
+        rule.standing = Standing::HandedOver;
+    } else if !rule.hosts.is_empty() {
+        if rule.places.is_empty() {
+            rule.places = known.map_or(vec!["bearer".into()], |known| known.places);
+        }
+    } else if let Some(known) = known {
+        rule = Rule {
+            read_only: rule.read_only,
+            every_time: rule.every_time,
+            ..known
+        };
+    } else {
+        rule.standing = Standing::NoSite;
+    }
+    // The helper can still tell the site from how the key begins.
+    let unsure = rule.standing == Standing::NoSite && !rule.read_only && !rule.every_time;
+    let value = stdin.then(read_key).transpose()?;
+    tell(Order::Add {
+        name: name.into(),
+        value,
+        random,
+        rule: (!unsure).then_some(rule),
+        provider: providers::find(name, "").map(|p| p.name.clone()),
+    })?;
+    let file = File::read(&start::home()?)?;
+    if let Some(entry) = file.as_ref().and_then(|f| f.keys.get(name)) {
+        println!("{} {}", good("Saved."), line(name, entry, 0));
+        println!("Write {} where a program expects it.", key(format!("hushkey:{name}")));
+    }
+    Ok(0)
+}
+
+/// People paste addresses.
+fn site(text: &str) -> String {
+    let text = text.trim_start_matches("https://");
+    text.split('/').next().unwrap_or(text).to_ascii_lowercase()
+}
+
+fn read_key() -> Result<zeroize::Zeroizing<String>, Fail> {
+    let mut text = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().read_line(&mut text)?;
+    Ok(zeroize::Zeroizing::new(text.trim().to_owned()))
+}
+
+fn list() -> Result<(), Fail> {
+    let Some(file) = File::read(&start::home()?)?.filter(|f| !f.keys.is_empty()) else {
+        println!("\n  The vault is empty. Find your keys:  {}\n", strong("hushkey scan"));
+        return Ok(());
+    };
+    let width = file.keys.keys().map(|name| name.len()).max().unwrap_or(0);
+    println!();
+    for (name, entry) in &file.keys {
+        println!("  {}", line(name, entry, width));
+    }
+    let lock = match file.has_hello() {
+        true => quiet("Locked with Windows Hello.").to_string(),
+        false => careful("Locked only by your Windows account: hushkey hello").to_string(),
+    };
+    println!("\n  {lock}\n");
+    Ok(())
+}
+
+fn line(name: &str, entry: &Entry, width: usize) -> String {
+    let rule = &entry.rule;
+    let to = match rule.standing {
+        Standing::StandIn => rule.hosts.join(", "),
+        Standing::HandedOver => careful("programs get the real value").to_string(),
+        Standing::NoSite => careful("needs its site").to_string(),
+    };
+    let mut notes = String::new();
+    if rule.read_only {
+        notes.push_str("  read only");
+    }
+    if rule.every_time {
+        notes.push_str("  asks every time");
+    }
+    format!("{name:<width$}  {}  {to}{}", key(format!("{:<20}", entry.hint)), quiet(notes))
+}
+
+fn export(name: &str) -> Result<i32, Fail> {
+    let Reply::Secret(secret) = tell(Order::Export { name: name.into() })? else {
+        return Err("The helper gave an answer that makes no sense.".into());
+    };
+    window::copy(&secret)?;
+    println!("{name} is on the clipboard. It leaves no trace in the clipboard history.");
     Ok(0)
 }

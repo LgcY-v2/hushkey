@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::vault::{Fail, Rule};
+use crate::helper::{self, Order, Reply};
+use crate::vault::{self, Fail, Rule};
 pub use judge::Kind;
 use slots::{Edit, Reading, apply};
 
@@ -29,6 +30,66 @@ pub trait Safe {
     fn last_change(&mut self) -> Result<Option<Change>, Fail>;
     /// Asks the person, then returns the real keys of the last change and forgets it.
     fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail>;
+}
+
+/// The vault behind the helper that listens on this pipe.
+pub struct InVault(pub String);
+
+impl Safe for InVault {
+    fn put(&mut self, key: NewKey) -> Result<String, Fail> {
+        let order = Order::Put {
+            name: key.name,
+            value: key.value,
+            rule: key.rule,
+            provider: key.provider,
+        };
+        match self.ask(order)? {
+            Reply::Name(name) => Ok(name),
+            _ => Err(nonsense()),
+        }
+    }
+
+    fn remember(&mut self, change: &Change) -> Result<(), Fail> {
+        let paths = change.files.iter().map(|file| match &file.source {
+            Source::File { path, .. } => path.display().to_string(),
+            Source::Account(_) => "Variables of your Windows account".to_owned(),
+        });
+        let names: BTreeSet<_> = change.files.iter().flat_map(|f| &f.names).collect();
+        let change = vault::Change {
+            names: names.into_iter().cloned().collect(),
+            files: paths.collect(),
+            details: serde_json::to_string(change)?,
+        };
+        self.ask(Order::Remember { change }).map(|_| ())
+    }
+
+    fn last_change(&mut self) -> Result<Option<Change>, Fail> {
+        match self.ask(Order::LastChange)? {
+            Reply::Change(None) => Ok(None),
+            Reply::Change(Some(change)) => Ok(Some(serde_json::from_str(&change.details)?)),
+            _ => Err(nonsense()),
+        }
+    }
+
+    fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail> {
+        match self.ask(Order::GiveBack)? {
+            Reply::Secrets(keys) => Ok(keys),
+            _ => Err(nonsense()),
+        }
+    }
+}
+
+impl InVault {
+    fn ask(&self, order: Order) -> Result<Reply, Fail> {
+        match helper::ask(&self.0, order)? {
+            Reply::No(text) | Reply::NoAnswer(text) => Err(text.into()),
+            reply => Ok(reply),
+        }
+    }
+}
+
+fn nonsense() -> Fail {
+    "The Hushkey helper gave an answer that makes no sense.".into()
 }
 
 pub struct NewKey {

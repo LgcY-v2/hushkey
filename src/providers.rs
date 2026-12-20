@@ -4,6 +4,8 @@ use std::sync::LazyLock;
 
 use toml_edit::{Document, Item, Table};
 
+use crate::vault::{Rule, Standing};
+
 #[derive(Debug, PartialEq)]
 pub struct Provider {
     pub name: String,
@@ -31,6 +33,33 @@ static PROVIDERS: LazyLock<Vec<Provider>> = LazyLock::new(|| {
 
 pub fn all() -> &'static [Provider] {
     &PROVIDERS
+}
+
+impl Provider {
+    /// Where its keys go and how. Without hosts of its own, the key waits until
+    /// someone names the site.
+    pub fn rule(&self, name: &str) -> Rule {
+        if self.hosts.is_empty() {
+            return Rule {
+                env: name.to_owned(),
+                standing: Standing::NoSite,
+                ..Rule::default()
+            };
+        }
+        self.rule_for(name, self.hosts.clone())
+    }
+
+    pub fn rule_for(&self, name: &str, hosts: Vec<String>) -> Rule {
+        let (base_env, base_path) = self.base.clone().unzip();
+        Rule {
+            hosts,
+            places: self.places.clone(),
+            env: name.to_owned(),
+            base_env,
+            base_path: base_path.unwrap_or_default(),
+            ..Rule::default()
+        }
+    }
 }
 
 /// The provider a key belongs to: by how the key begins, otherwise by the

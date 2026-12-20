@@ -1,139 +1,84 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vault-hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/vault-hero-light.png">
-  <img alt="win-dpapi-agent-vault: zero-dependency Windows DPAPI secret vault for AI coding agents and MCP servers" src="docs/assets/vault-hero-dark.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png">
+  <img alt="Hushkey. Your agent uses the key. It never sees it." src="docs/assets/hero-dark.png" width="100%">
 </picture>
 
-<br>
+<br><br>
 
-**Zero-dependency Windows DPAPI secret vault that keeps plaintext API keys out of `.env` files, repositories, and AI agent context windows.**
+Put `hushkey run` in front of your coding agent. It can use your API keys and never holds one.
 
-<p>
-  <a href="https://github.com/LgcY-v2/win-dpapi-agent-vault/blob/main/pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-0f172a?style=flat-square&logo=python&logoColor=34d399" alt="Python 3.10+"></a>
-  <a href="https://github.com/LgcY-v2/win-dpapi-agent-vault/blob/main/dpapi_vault.py"><img src="https://img.shields.io/badge/Win32_DPAPI-crypt32.dll-0f172a?style=flat-square&labelColor=064e3b" alt="Win32 DPAPI"></a>
-  <a href="https://github.com/LgcY-v2/win-dpapi-agent-vault/blob/main/dpapi_vault.py"><img src="https://img.shields.io/badge/Dependencies-0_(stdlib_only)-0f172a?style=flat-square&labelColor=1e293b" alt="Zero Dependencies"></a>
-  <a href="https://github.com/LgcY-v2/win-dpapi-agent-vault/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-0f172a?style=flat-square&labelColor=1e293b" alt="MIT License"></a>
-</p>
+Windows 10 and 11. One file. No account, no server.
 
-<p>
-  <a href="#30-second-quick-start">Quick Start</a> &middot;
-  <a href="#threat-model-comparison">Threat Model</a> &middot;
-  <a href="#architecture">Architecture</a> &middot;
-  <a href="#python-api">Python API</a> &middot;
-  <a href="#cryptographic-guarantees">Cryptographic Guarantees</a> &middot;
-  <a href="#verification">Tests</a>
-</p>
+[Install](#install) &nbsp; [Try to steal a key](#try-to-steal-a-key) &nbsp; [What it does not stop](#what-it-does-not-stop) &nbsp; [Commands](#commands)
 
 </div>
 
-`win-dpapi-agent-vault` is a single-file Python standard library vault backed directly by Win32 Data Protection API (`CryptProtectData` and `CryptUnprotectData` in `crypt32.dll`). Secrets seal to your current Windows user profile with application entropy, lockfile-serialized updates, and fsynced atomic disk writes. AI coding agents, shell tools, and UI dashboards only ever see masked metadata (`configured: true`, `hint: "****abcd"`), while plaintext resolves strictly in-process or directly into a child process environment through `dpapi-vault exec`.
+## Install
 
-## Threat Model Comparison
+```powershell
+irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
+```
 
-| Exposure surface | Plaintext `.env` / shell export | `win-dpapi-agent-vault` |
-| --- | --- | --- |
-| On-disk storage | Raw ASCII keys readable by any tool or backup | Opaque base64 DPAPI ciphertext in `vault.dpapi.json` bound to your Windows user SID |
-| Agent file reads and `grep` | Full secret pulled straight into LLM context | Agents see opaque ciphertext or run `dpapi-vault list` for `****abcd` hints only |
-| Terminal history and chat logs | `set KEY=...` or `echo` leaks into history and transcripts | `dpapi-vault set` reads via `getpass` (no echo) or `--stdin`; `exec` injects into child RAM and masks the key in output that an agent captures |
-| Accidental `git add .` | Live credentials pushed to remote repositories | Ciphertext cannot decrypt on another machine or Windows user account |
-| Headless agent / MCP execution | Keychain wrappers can trigger modal OS prompts | `CRYPTPROTECT_UI_FORBIDDEN` (`0x1`) guarantees zero modal dialogs or focus steal |
-| Mid-write crash, corruption, or concurrent writers | Truncated config file or silent overwrite | Lockfile-serialized read-modify-write, `os.fsync` + atomic `os.replace`, and fail-closed JSON/schema checks (never wipes a corrupt vault) |
-| Runtime supply chain | External keyring or crypto wheels | 0 third-party packages; single-file auditable Python 3.10+ stdlib (`ctypes`) |
+Then, in the folder you work in:
 
-> **What it does not stop:** DPAPI ties the vault to your Windows account, so any program running as you, an agent with a shell included, can ask `dpapi-vault exec` or `AgentVault().resolve()` for a key. `exec` replaces a key of 8 characters or more with `[hidden by dpapi-vault]` when its output is captured, which stops accidental leaks into a transcript. A command that encodes the key first, writes it to a file or sends it somewhere still gets through. Use `dpapi-vault list` for agents you do not trust.
+```powershell
+hushkey scan
+hushkey run claude
+```
 
-## Architecture
+`scan` finds the keys that sit in plain text and moves them into a vault. `run` starts your agent, or anything else, with stand-ins in their place.
 
-<div align="center">
+## What your agent sees
+
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vault-arch-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/vault-arch-light.png">
-  <img alt="Trust boundary architecture showing untrusted AI agent surface, Win32 CryptProtectData boundary, and in-memory child process injection" src="docs/assets/vault-arch-dark.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dare-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/dare-light.png">
+  <img alt="A program started with hushkey run prints OPENAI_API_KEY and gets a stand-in, then calls the API with it and gets a normal answer" src="docs/assets/dare-dark.png" width="100%">
 </picture>
-</div>
 
-## 30-Second Quick Start
+A stand-in looks like your key and is worthless. When the agent sends it to the site the key belongs to, Hushkey puts the real key in on the way out. Sent anywhere else, it stays a stand-in. When the command ends, it is dead.
 
-Requires Windows 10 or Windows 11 and Python 3.10+.
+Nothing in the agent or your code changes. Tools read the same variable they always did.
 
-Install the `dpapi-vault` CLI entry point directly from GitHub, or copy `dpapi_vault.py` straight into your project:
+## Find the keys you forgot
 
-```bash
-pip install git+https://github.com/LgcY-v2/win-dpapi-agent-vault.git
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/scan-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/scan-light.png">
+  <img alt="hushkey scan lists keys in .env files, agent settings, and Windows variables, each one masked" src="docs/assets/scan-dark.png" width="100%">
+</picture>
 
-Seal a secret, inspect masked status safely, and inject into a child command without exposing plaintext to your parent shell or coding agent:
+`hushkey scan` reads the `.env` files in your folder, the settings of Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini, Copilot, and Windsurf, and the variables of your Windows account. It writes `hushkey:NAME` where each key stood and changes no other character. `hushkey undo` puts the keys back.
 
-```bash
-# 1. Seal a secret interactively (hidden input, never stored in shell history)
-dpapi-vault set typefully_api_key --label "Typefully API" --provider typefully
+## You decide, once
 
-# 2. Inspect configured keys (safe for Claude, Codex, Gemini, or MCP tools to run)
-dpapi-vault list
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/window-light.png">
+  <img alt="The approval window: Claude Code wants python to use OPENAI_API_KEY at api.openai.com, with No, Once, and This project" src="docs/assets/window-dark.png" width="100%">
+</picture>
 
-# 3. Run any worker or MCP server with plaintext injected strictly into its child env
-dpapi-vault exec --env TYPEFULLY_API_KEY=typefully_api_key -- python my_worker.py
+The first time a key is used, a window shows who asks, which key, and the one site it goes to. Hold a button to allow this run, or this agent in this project from now on. Windows supplies every name in that window, so a program cannot call itself something else. Clicks that a program makes up do not count.
 
-# 4. Remove a secret when rotated or no longer needed
-dpapi-vault delete typefully_api_key
-```
+## Try to steal a key
 
-Running directly from a local checkout works identically with `python dpapi_vault.py <action>`. Pass `--stdin` to `set` for piped provisioning, or override the default store path (`~/.dpapi-agent-vault/vault.dpapi.json`) with `--path <file>` or the `DPAPI_VAULT_PATH` environment variable.
+`hushkey prove` starts a hostile program as your agent, with all the rights you have, and lets it try. The key is made up and nothing leaves your PC.
 
-## Python API
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/prove-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/prove-light.png">
+  <img alt="hushkey prove prints each attempt to take the key and how it was stopped" src="docs/assets/prove-dark.png" width="100%">
+</picture>
 
-```python
-from dpapi_vault import AgentVault
+It ends with code 1 if anything gets through. It runs on every change to this repository and before every release.
 
-vault = AgentVault()  # optional: AgentVault(path="...", entropy=b"my-app-v1")
+## What it does not stop
 
-# Seal a secret into vault.dpapi.json
-meta = vault.set("openai_api_key", "sk-live-...", label="OpenAI", provider="openai")
-# -> {"key_id": "openai_api_key", "configured": True, "hint": "****...", ...}
-
-# Safe to return to an agent, log line, or HTTP status endpoint (never decrypts)
-status = vault.list_masked()
-
-# Check existence without reading ciphertext
-if vault.has("openai_api_key"):
-    # Resolve strictly inside backend memory; never serialize or log this value
-    token = vault.resolve("openai_api_key")
-```
-
-## Cryptographic Guarantees
-
-Every boundary in `dpapi_vault.py` maps directly to Win32 and Python standard library primitives:
-
-| Guarantee | Mechanism in `dpapi_vault.py` |
-| --- | --- |
-| OS-managed user key binding | `CryptProtectData` and `CryptUnprotectData` in `crypt32.dll` seal secrets under the current Windows user's DPAPI master key, so copying `vault.dpapi.json` to another user account or machine yields undecryptable bytes. |
-| Application entropy separation | Every seal and unseal call passes `DEFAULT_ENTROPY = b"win-dpapi-agent-vault-v1"` (customizable per `AgentVault` instance), isolating vault blobs from generic DPAPI payloads. |
-| Headless focus safety | Both Win32 calls pass `CRYPTPROTECT_UI_FORBIDDEN = 0x1`, preventing interactive Windows credential prompts during background agent runs. |
-| Deterministic Win32 heap cleanup | `kernel32.LocalFree` runs inside `finally` blocks for both returned buffers (`out_blob.pbData`) and optional description pointers (`desc`). |
-| Atomic, fail-closed persistence | Writes serialize via a sibling `.lock` file (`msvcrt.locking`), flush and `os.fsync` a sibling `.vault-*.tmp` file via `tempfile.mkstemp`, and commit with `os.replace`. Corrupt or unreadable vault files raise `VaultError` instead of being silently overwritten. |
-| Reliable Win32 error reporting | `crypt32.dll` and `kernel32.dll` load with `WinDLL(..., use_last_error=True)` and read `ctypes.get_last_error()` so failed DPAPI calls report the true Win32 error code. |
-| Input validation and masking | Key IDs must match 1 to 64 lowercase characters from `[a-z0-9_.-]` (blocking path traversal such as `../bad key!`). Secrets are capped at 4,096 characters. Masked hints show only the final 4 characters (`****abcd`) at length 10 or above, and `****` otherwise. |
-
-`exec` looks a bare program name up in the folders on `PATH` and does not add the working directory, then starts `.cmd` files such as `npx` and `npm` with every argument quoted for `cmd.exe`.
-
-## Verification
-
-Run the built-in `unittest` suite on Windows:
-
-```bash
-python -m unittest test_dpapi_vault.py -v
-```
-
-The 12 tests cover the encrypted round trip, corrupt vaults, 16 parallel writes, output masking, and `.cmd` launches with hostile arguments.
-
-## Ecosystem
-
-- **[LgcY Agent Harness Skill Pack](https://github.com/LgcY-v2/lgcy-agent-harness-pack)**: Five measured production files for Claude, Codex, and Gemini on Windows 11 (shell latency, 8x pixel-crop UI QA, token ROI, and DPAPI automation).
-- **[Live Drop Portal](https://lgcy-v2.github.io/lgcy-agent-harness-pack/)**: One-click ZIP download and interactive overview of the full harness pack.
-- **Built by LgcY**: [x.com/raiychuu](https://x.com/raiychuu) &middot; [lgcy.dev](https://lgcy.dev)
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+- **Use at the right site.** While a run lives, the agent can do with a key what the key allows, at that key's site. `--read-only` limits a key to GET and HEAD.
+- **Passwords that programs need themselves.** A database password cannot be swapped on the way. Hushkey keeps it out of your files, and the program gets the real one after you approve the run. `hushkey list` marks these.
+- **A site that sends your key back in disguise,** such as written backwards. As it is, Hushkey hides it in replies.
+- **Administrators,** and malware that was on your PC first.
+- **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.

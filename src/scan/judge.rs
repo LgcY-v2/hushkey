@@ -141,26 +141,14 @@ pub fn name(slot: &Slot, kind: &Kind) -> String {
 
 pub fn rule(name: &str, kind: &Kind) -> Rule {
     let standing = match kind {
-        Kind::StandIn { .. } => Standing::StandIn,
+        Kind::StandIn { provider, hosts } => return provider.rule_for(name, hosts.clone()),
         Kind::HandedOver(_) => Standing::HandedOver,
         Kind::NoSite | Kind::SignsIn(_) => Standing::NoSite,
     };
-    let (hosts, places, base) = match kind {
-        Kind::StandIn { provider, hosts } => (
-            hosts.clone(),
-            provider.places.clone(),
-            provider.base.clone(),
-        ),
-        _ => Default::default(),
-    };
-    let (base_env, base_path) = base.unzip();
     Rule {
-        hosts,
-        places,
         env: name.to_owned(),
-        base_env,
-        base_path: base_path.unwrap_or_default(),
         standing,
+        ..Rule::default()
     }
 }
 

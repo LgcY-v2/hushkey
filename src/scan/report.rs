@@ -1,7 +1,11 @@
 //! What `hushkey scan` and `hushkey undo` print.
 
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use super::judge::Reason;
 use super::{Group, Kind, Moved, Pc, Safe, Scan, move_keys, scan, undo};
@@ -11,7 +15,7 @@ use crate::words::{careful, count, good, key, mask, quiet, strong};
 /// `--move` is for agents and scripts. A person at a terminal is asked.
 pub fn scan_command(
     move_now: bool,
-    safe: impl FnOnce() -> Result<Box<dyn Safe>, Fail>,
+    safe: &mut dyn Safe,
 ) -> Result<i32, Fail> {
     let pc = Pc::this()?;
     let start = Instant::now();
@@ -65,7 +69,7 @@ pub fn scan_command(
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let before = found.keys().len();
-    let moved = move_keys(&found, &mut *safe()?, chosen, now)?;
+    let moved = move_keys(&found, safe, chosen, now)?;
     print_moved(
         &moved,
         before,
@@ -273,4 +277,54 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
         quiet("The keys also stay in the vault. hushkey forget NAME removes one.")
     );
     Ok(i32::from(!undone.missing.is_empty()))
+}
+
+/// Who used which key, newest last.
+pub fn log(home: &Path) -> Result<(), Fail> {
+    const SHOWN: usize = 40;
+    let text = std::fs::read_to_string(home.join("log.jsonl")).unwrap_or_default();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    if lines.is_empty() {
+        println!("\n  Nothing has used a key yet.\n");
+        return Ok(());
+    }
+    println!();
+    for line in &lines[lines.len().saturating_sub(SHOWN)..] {
+        let word = |name: &str| line[name].as_str().unwrap_or_default();
+        let at = line["at"].as_u64().unwrap_or_default();
+        let who = match word("asker") {
+            "" => word("program").to_owned(),
+            asker => format!("{asker} \u{203a} {}", word("program")),
+        };
+        println!(
+            "  {}  {:<9}  {}  {}  {who}",
+            quiet(local_time(at)),
+            word("what"),
+            key(word("key")),
+            word("host"),
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// `2026-12-20 03:41`, in this PC's time zone.
+fn local_time(seconds: u64) -> String {
+    // Windows counts 100 ns steps since 1601.
+    let ticks = (seconds + 11_644_473_600) * 10_000_000;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut world, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: plain values in, plain values out.
+    unsafe {
+        FileTimeToSystemTime(&file_time, &mut world);
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &world, &mut local);
+    }
+    let SYSTEMTIME { wYear, wMonth, wDay, wHour, wMinute, .. } = local;
+    format!("{wYear}-{wMonth:02}-{wDay:02} {wHour:02}:{wMinute:02}")
 }
