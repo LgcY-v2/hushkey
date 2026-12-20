@@ -1008,6 +1008,18 @@ fn one_file_with_two_names_is_read_once_and_as_what_it_is() {
 }
 
 #[test]
+fn an_agent_keeps_each_key_it_signs_in_with() {
+    let fake = Fake::new();
+    let key = random(&["AI", "zaSy"], 33);
+    let settings = format!(r#"{{"env":{{"GOOGLE_API_KEY":"{key}","GEMINI_API_KEY":"{key}"}}}}"#);
+    fake.write(".gemini/settings.json", &settings);
+    let found = scan(&fake.pc, &fake.pc.home);
+    let kinds = found.places.iter().flat_map(|p| &p.found).map(|f| &f.kind);
+    let stays = Kind::SignsIn("Gemini");
+    assert_eq!(kinds.collect::<Vec<_>>(), [&stays, &stays]);
+}
+
+#[test]
 fn a_file_with_a_second_name_elsewhere_is_left_alone() {
     let fake = Fake::new();
     let (path, old) = one_key(&fake);

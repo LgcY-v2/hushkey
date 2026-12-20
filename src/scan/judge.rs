@@ -69,13 +69,14 @@ pub fn judge<'a>(
     let at = start..value.len();
     let name = slot.name.to_ascii_uppercase();
 
+    if slot.server.is_none()
+        && looks_random(key)
+        && let Some(agent) = signs_in(&name, agent)
+    {
+        return Verdict::Key(at, Kind::SignsIn(agent));
+    }
     let provider = providers::find(&name, key).filter(|_| looks_random(key));
     if let Some(provider) = provider {
-        if slot.server.is_none()
-            && let Some(agent) = signs_in(&name, agent)
-        {
-            return Verdict::Key(at, Kind::SignsIn(agent));
-        }
         let mut hosts = provider.hosts.clone();
         if let Some(site) = beside.find(|s| provider.site_vars.contains(&s.name)) {
             hosts.extend(host_of(&site.value));

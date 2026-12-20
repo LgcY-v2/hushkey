@@ -34,6 +34,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadPr
 
 use super::{Bench, me, openai, quiet, until};
 
+/// A busy PC takes its time to start a program.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 /// A helper in a process of its own, with the vault in `folder`.
 pub struct Real {
     pub folder: PathBuf,
@@ -56,7 +59,7 @@ impl Real {
         let begin = quiet(me()).args(["begin", &arguments]).output().unwrap();
         assert!(begin.status.success(), "{begin:?}");
         let id = folder.join("id");
-        assert!(until(Duration::from_secs(20), || id.exists()), "no helper");
+        assert!(until(PATIENCE, || id.exists()), "no helper");
         let id = std::fs::read_to_string(id).unwrap().parse().unwrap();
         let rights = threads::PROCESS_QUERY_LIMITED_INFORMATION
             | threads::PROCESS_SYNCHRONIZE
@@ -79,17 +82,13 @@ impl Real {
 
     pub fn listens(&self) {
         let listens = || hushkey::start::is_running(&self.pipe);
-        assert!(
-            until(Duration::from_secs(20), listens),
-            "{}",
-            self.note("error")
-        );
+        assert!(until(PATIENCE, listens), "{}", self.note("error"));
     }
 
     /// What the helper wrote down about itself from inside.
     pub fn note(&self, name: &str) -> String {
         let file = self.folder.join(name);
-        until(Duration::from_secs(20), || file.exists());
+        until(PATIENCE, || file.exists());
         std::fs::read_to_string(file).unwrap_or_default()
     }
 
@@ -97,8 +96,9 @@ impl Real {
         let mut code = 0;
         // SAFETY: the handle is open, and `code` receives a number.
         unsafe {
-            // A busy PC takes its time. A helper that stays ends with the test.
-            let ended = threads::WaitForSingleObject(self.process.as_raw_handle(), 120_000) == 0;
+            // A helper that stays ends with the test.
+            let time = PATIENCE.as_millis() as u32;
+            let ended = threads::WaitForSingleObject(self.process.as_raw_handle(), time) == 0;
             threads::GetExitCodeProcess(self.process.as_raw_handle(), &mut code);
             ended.then_some(code)
         }
@@ -138,7 +138,7 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
     };
     note("id", std::process::id().to_string());
     // One that has nothing to do would be gone before the test found it.
-    until(Duration::from_secs(20), || folder.join("found").exists());
+    until(PATIENCE, || folder.join("found").exists());
     let parts = || {
         note("administrator", is_administrator().to_string());
         note("library", load(&folder.join("unsigned.dll")).to_string());
@@ -216,9 +216,7 @@ pub fn play_window() -> i32 {
     std::fs::write(folder.join("window"), text).unwrap();
     std::fs::write(folder.join("window-id"), id.to_string()).unwrap();
     // On a busy PC it would be gone before anyone had tried to get in.
-    until(Duration::from_secs(20), || {
-        folder.join("window-tried").exists()
-    });
+    until(PATIENCE, || folder.join("window-tried").exists());
     println!("\"once\"");
     0
 }
