@@ -169,6 +169,12 @@ fn command(args: &[String]) -> Result<i32, Fail> {
 }
 
 fn help(command: &str) -> i32 {
+    let command = match command {
+        "exec" => "run",
+        "set" => "add",
+        "delete" => "forget",
+        other => other,
+    };
     let found = MORE.iter().find(|(name, _)| *name == command);
     match found {
         Some((_, text)) => println!("\n  {text}\n"),

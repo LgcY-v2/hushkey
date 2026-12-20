@@ -602,3 +602,61 @@ pub fn redraw(s: &mut Surface, sheet: &Sheet, f: &Frame, light: bool, dpi: u32) 
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 768 pixels at 100%, or 1080 at 150%, without the taskbar.
+    const SMALL_SCREEN: f32 = 670.;
+
+    #[test]
+    fn every_window_fits_a_small_screen_with_the_longest_texts() {
+        let graphics = Graphics::new().unwrap();
+        let long = |letters: usize| format!(r"C:\{}", r"folder-name\".repeat(letters / 12));
+        let question = Question {
+            asker: Some("Claude Code".into()),
+            signer: Some("A Company With a Very Long Registered Name GmbH & Co. KG".into()),
+            program: long(255) + "python.exe",
+            args: "argument ".repeat(33),
+            key: "K".repeat(100),
+            host: format!("{}.example.com", "name-of-a-region.".repeat(3)),
+            folder: long(255) + "project",
+            standing: Standing::StandIn,
+            waiting: 2,
+        };
+        let key = question.key.clone();
+        let handed = Question {
+            standing: Standing::HandedOver,
+            ..question.clone()
+        };
+        let sheets = [
+            ("ask", Sheet::Ask(question)),
+            ("handed", Sheet::Ask(handed)),
+            ("add", Sheet::Add { add: key.clone() }),
+            (
+                "export",
+                Sheet::Export {
+                    export: key.clone(),
+                    then_hello: true,
+                },
+            ),
+            (
+                "delete",
+                Sheet::Delete {
+                    delete: key,
+                    by_new: true,
+                },
+            ),
+            ("undo", Sheet::undo(&vec![long(255); 60])),
+        ];
+        for (name, sheet) in sheets {
+            let surface = render(&graphics, &sheet, &Frame::default(), true, 96).unwrap();
+            assert!(
+                surface.height as f32 <= SMALL_SCREEN,
+                "{name}: {}",
+                surface.height
+            );
+        }
+    }
+}

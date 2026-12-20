@@ -330,6 +330,12 @@ pub(super) fn print_moved(
 }
 
 pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
+    if let Some(change) = safe.last_change()? {
+        println!("\n  Keys go back to:");
+        for file in &change.files {
+            println!("  {}", key(&file.source));
+        }
+    }
     let Some(undone) = undo(safe, print_undone)? else {
         println!("\n  Nothing to undo.\n");
         return Ok(1);

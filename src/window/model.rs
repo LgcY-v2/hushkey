@@ -113,7 +113,27 @@ impl Question {
     }
 }
 
+/// Both ends of a long path, which say the most.
+fn shortened(path: &str) -> String {
+    let letters: Vec<char> = path.chars().collect();
+    if letters.len() <= 84 {
+        return path.to_owned();
+    }
+    let (start, end) = (&letters[..20], &letters[letters.len() - 63..]);
+    start.iter().chain(&['…']).chain(end).collect()
+}
+
 impl Sheet {
+    /// Names only as many places as fit on a small screen. The terminal names all.
+    pub fn undo(places: &[String]) -> Self {
+        const MOST: usize = 7;
+        let mut undo: Vec<_> = places.iter().take(MOST).map(|p| shortened(p)).collect();
+        if places.len() > MOST {
+            undo.push(format!("and {} more", places.len() - MOST));
+        }
+        Self::Undo { undo }
+    }
+
     pub fn takes_text(&self) -> bool {
         matches!(self, Self::Add { .. } | Self::Code { .. })
     }

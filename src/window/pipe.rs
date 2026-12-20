@@ -142,8 +142,7 @@ pub fn account_only(stop: &Stop) -> bool {
     answer(Sheet::Account { account_only: true }, stop) == Answer::Once
 }
 pub fn undo(files: &[String], stop: &Stop) -> bool {
-    let undo = files.to_vec();
-    answer(Sheet::Undo { undo }, stop) == Answer::Once
+    answer(Sheet::undo(files), stop) == Answer::Once
 }
 pub fn export(name: &str, then_hello: bool, stop: &Stop) -> bool {
     let sheet = Sheet::Export {

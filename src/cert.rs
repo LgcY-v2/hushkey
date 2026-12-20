@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
-    GeneralSubtree, KeyPair, KeyUsagePurpose, NameConstraints, date_time_ymd,
+    GeneralSubtree, KeyPair, KeyUsagePurpose, NameConstraints,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -84,12 +85,29 @@ pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     PROVIDER.clone()
 }
 
+/// From yesterday, for a clock that is a little off, and longer than any command runs.
 fn dates(params: &mut CertificateParams) {
-    // Fixed dates are enough here: the private key never outlives the command.
-    params.not_before = date_time_ymd(2026, 1, 1);
-    params.not_after = date_time_ymd(2027, 12, 31);
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let now = SystemTime::now();
+    params.not_before = (now - DAY).into();
+    params.not_after = (now + 365 * DAY).into();
 }
 
 pub fn without_port(host: &str) -> &str {
     host.rsplit_once(':').map_or(host, |(name, _)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_is_good_for_a_year_from_today() {
+        let mut params = CertificateParams::default();
+        dates(&mut params);
+        let in_days = |days: u64| SystemTime::now() + Duration::from_secs(days * 24 * 60 * 60);
+        assert!(params.not_before < SystemTime::now());
+        assert!(params.not_after > in_days(364));
+        assert!(params.not_after < in_days(366));
+    }
 }
