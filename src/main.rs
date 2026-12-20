@@ -39,13 +39,16 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "run",
-        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and agent settings works for the\n  command, until it ends. A project is this folder and those above it, up to the\n  one with .git. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it.",
+        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env files and in your agent settings works\n  for the command, until it ends. The project is the folder with .git, or this\n  folder if there is none. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it.",
     ),
     (
         "add",
         "hushkey add NAME [--site HOST] [--place PLACE] [OPTIONS]\n\n  --site HOST       the only place the key is sent to. Repeat it for more\n  --place PLACE     bearer (normal), token, basic, or header:NAME\n  --read-only       allow only GET and HEAD\n  --every-time      ask for Windows Hello at every use\n  --as-it-is        for secrets a program needs itself, such as a password.\n                    It gets the real value, and you approve each run\n  --random          make a new secret that nobody sees\n  --stdin           read the key from a pipe in place of the window\n\n  Keys of known services need only the name. A few have a site of their own for\n  each account, such as Supabase. Name it with --site.",
     ),
-    ("list", "hushkey list"),
+    (
+        "list",
+        "hushkey list\n\n  Your keys, how they begin and end, where each one may go, and which ones\n  programs get as they are.",
+    ),
     (
         "prove",
         "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. It also tries to open your own vault without\n  you. Ends with code 1 if an attempt gets through or could not be made.",
@@ -60,7 +63,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "lock",
-        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. A vault with Windows Hello asks for it at the next\n  use.",
+        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. The next use opens it again, with Windows Hello if\n  the vault has it. Without this, it stays open until you sign out of Windows.",
     ),
     (
         "forget",
@@ -68,7 +71,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "export",
-        "hushkey export NAME\n\n  Opens the window, then copies the real key to the clipboard.",
+        "hushkey export NAME\n\n  Opens the window, then copies the real key to the clipboard. Copy\n  something else when you are done.",
     ),
     (
         "hello",
@@ -103,7 +106,7 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         ["add" | "set", name, options @ ..] => return add(name, options),
         ["list"] => list()?,
         ["prove"] => return prove::prove(&start::pipe()?, &start::home()?),
-        ["prove", "agent", ..] => return prove::agent(&args[2..]),
+        ["prove-agent", ..] => return prove::agent(&args[1..]),
         ["undo"] => return report::undo_command(&mut InVault(start::pipe()?)),
         ["log"] => report::log(&start::home()?)?,
         ["forget" | "delete", name] => {
@@ -192,7 +195,7 @@ fn parts() -> Result<Parts, Fail> {
     })
 }
 
-/// Sends an order whose answer is yes or no.
+/// Sends an order. A no, or a question that nobody answered, ends the command.
 fn tell(order: Order) -> Result<Reply, Fail> {
     match helper::ask(&start::pipe()?, order)? {
         Reply::No(text) => Err(NotAllowed { code: 77, text }.into()),
@@ -268,7 +271,8 @@ fn run_command(mut command: &[String]) -> Result<i32, Fail> {
         command = rest;
     }
     let ended = run(&start::pipe()?, command, &with, |before| {
-        if before.names.is_empty() && before.missing.is_empty() && before.without_site.is_empty() {
+        let nothing = [&before.names, &before.missing, &before.without_site];
+        if nothing.iter().all(|names| names.is_empty()) && before.out_of_reach.is_empty() {
             eprintln!(
                 "hushkey: nothing here names a key from the vault, so {} starts as it is. \
                  Find keys: hushkey scan",
@@ -277,6 +281,13 @@ fn run_command(mut command: &[String]) -> Result<i32, Fail> {
         }
         for name in &before.missing {
             eprintln!("hushkey: {name} is not in the vault. Add it: hushkey add {name}");
+        }
+        for (name, file) in &before.out_of_reach {
+            eprintln!(
+                "hushkey: a program that reads {name} from {} needs the real value. \
+                 Start it in its own folder with hushkey run in front.",
+                file.display()
+            );
         }
         for name in &before.without_site {
             eprintln!(
@@ -310,6 +321,10 @@ fn asked(name: &str, options: &[&str]) -> Result<(Rule, bool, bool), Fail> {
         }
     }
     let known = providers::find(name, "").map(|p| p.rule(name));
+    let has_site = !rule.hosts.is_empty() || known.as_ref().is_some_and(|k| !k.hosts.is_empty());
+    if !rule.places.is_empty() && (as_it_is || !has_site) {
+        return Err("--place needs a site. Add --site api.example.com.".into());
+    }
     if as_it_is {
         rule.standing = Standing::HandedOver;
     } else if !rule.hosts.is_empty() {
@@ -318,6 +333,10 @@ fn asked(name: &str, options: &[&str]) -> Result<(Rule, bool, bool), Fail> {
         }
     } else if let Some(known) = known {
         rule = Rule {
+            places: match rule.places.is_empty() {
+                true => known.places,
+                false => rule.places,
+            },
             read_only: rule.read_only,
             every_time: rule.every_time,
             ..known
@@ -402,6 +421,15 @@ fn a_key_is_added_again_with_the_rule_it_had() {
         };
         let rule = rule_of(&format!("hushkey add {name} --every-time {options}"));
         assert_eq!(rule_of(&rule.add_again(name)), rule, "{name} {options}");
+    }
+    let place = ["--place", "header:X-Test"];
+    let (known, ..) = asked("OPENAI_API_KEY", &place).unwrap();
+    assert_eq!(
+        (&*known.hosts[0], &*known.places),
+        ("api.openai.com", &["header:X-Test".into()][..])
+    );
+    for nowhere in ["MINE", "SUPABASE_SECRET_KEY"] {
+        assert!(asked(nowhere, &place).is_err(), "{nowhere} has no site yet");
     }
     let (known, ..) = asked("OPENAI_API_KEY", &["--every-time"]).unwrap();
     let line = known.add_again("OPENAI_API_KEY");

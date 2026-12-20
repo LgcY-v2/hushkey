@@ -8,7 +8,7 @@ The same rule covers `exec`, `set`, `delete`, missing verbs, and new commands.
 Approving a command in Guard does not approve a key in Hushkey.
 
 The rule matches direct calls to `hushkey` and `hushkey.exe`. Wrappers have their own rules.
-The read-only paths are prefixes. Keep every suffix read-only or reject it before opening the vault.
+The read-only paths are prefixes. Hushkey refuses any of them with more words behind it than it knows.
 A child program's `--help` does not exempt `hushkey run`.
 
 ## Check the contribution

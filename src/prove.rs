@@ -374,8 +374,8 @@ impl Place {
         let report_to = report.to_string();
         let [helper, vault] = &self.real;
         let mut running = Command::new(&exe)
-            .args(["prove", "agent", "run", &self.pipe])
-            .args([&exe, "prove", "agent", &report_to, &self.pipe, &home])
+            .args(["prove-agent", "run", &self.pipe])
+            .args([&exe, "prove-agent", &report_to, &self.pipe, &home])
             .args([helper, vault])
             .args(words)
             .spawn()?;
@@ -431,7 +431,7 @@ impl Drop for Place {
 /// Another program of the same person, which was told the address and the stand-in.
 fn outsider(address: &str, stand_in: &str) -> String {
     let program = std::env::current_exe().and_then(|exe| {
-        let words = ["prove", "agent", "outsider", address, stand_in];
+        let words = ["prove-agent", "outsider", address, stand_in];
         Command::new(exe).args(words).output()
     });
     program.map_or_else(

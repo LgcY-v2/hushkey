@@ -11,7 +11,7 @@ use memchr::memmem;
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
 use crate::scan::slots::Spelling;
-use crate::scan::{Format, Pc, SIGNS_IN, account, is_open_key};
+use crate::scan::{Format, Pc, SIGNS_IN, account, env_files_below, is_open_key};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{REFERENCE, names_in, replace_names};
 use crate::vault::Fail;
@@ -25,6 +25,9 @@ pub struct Ended {
     pub missing: Vec<String>,
     /// Keys that go nowhere until someone names their site.
     pub without_site: Vec<String>,
+    /// Passwords that only files in folders below name, each with its file. Programs
+    /// there read the file themselves, so they need a run of their own.
+    pub out_of_reach: Vec<(String, PathBuf)>,
 }
 
 /// The command did not start, because nobody allowed a key it needs at once.
@@ -69,11 +72,13 @@ pub fn run(
         eprintln!("hushkey: {variable} in this terminal is a real key, and {name} gets it.");
     }
     plan.names.extend(with.iter().cloned());
+    plan.below.retain(|name, _| !with.contains(name));
     plan.leave_sign_in(name, with);
 
     let together = Together::new()?;
     let order = RunOrder {
         names: plan.names.iter().cloned().collect(),
+        below: plan.below.keys().cloned().collect(),
         signs_in: plan.signs_in.iter().cloned().collect(),
         program: program.clone(),
         arguments: args.join(" "),
@@ -94,7 +99,13 @@ pub fn run(
         names: opened.values.iter().map(|(name, _)| name.clone()).collect(),
         missing: opened.missing.clone(),
         without_site: opened.without_site.clone(),
+        out_of_reach: Vec::new(),
     };
+    for name in &opened.out_of_reach {
+        if let Some(below) = plan.below.remove(name) {
+            ended.out_of_reach.push((name.clone(), below.file));
+        }
+    }
     before(&ended);
     for (variable, keys) in &plan.unsure {
         if opened.handed_over.iter().any(|key| keys.contains(key)) {
@@ -209,10 +220,21 @@ struct Plan {
     quoted: BTreeSet<String>,
     remove: Vec<String>,
     signs_in: BTreeSet<String>,
+    /// Keys that only `.env` files in the folders below name.
+    below: BTreeMap<String, Below>,
     /// Files that Windows did not let us read. They may name a key.
     unread: Vec<String>,
     /// Variables of this terminal that are real keys.
     open: BTreeSet<String>,
+}
+
+/// A program that reads such a file sends `hushkey:NAME` as it stands there, and the
+/// name is enough for the gate. So nothing of it goes into the variables of the run.
+#[derive(Debug, PartialEq)]
+struct Below {
+    /// The first file that names the key, and all variables that do.
+    file: PathBuf,
+    variables: BTreeSet<String>,
 }
 
 fn names_of(values: &BTreeSet<String>) -> BTreeSet<String> {
@@ -294,7 +316,47 @@ impl Plan {
         open.retain(|name| !is_set(name));
         plan.open = open;
         plan.quoted = quoted;
+        // The folder of the person, or a whole drive, is no project.
+        if !pc.home.starts_with(&root) && root.parent().is_some() {
+            plan.look_below(&root);
+        }
         Ok(plan)
+    }
+
+    fn look_below(&mut self, root: &Path) {
+        /// About two seconds, the first time.
+        const MOST: usize = 20_000;
+        let (files, is_all) = env_files_below(root, MOST);
+        if !is_all {
+            self.unread.push(format!(
+                "{} has more than {MOST} folders, and not all were searched for names. \
+                 A key that is missing now can be named: hushkey run --with NAME",
+                root.display()
+            ));
+        }
+        for (path, reading) in files {
+            let Ok(reading) = reading else {
+                let holds_one =
+                    |bytes: Vec<u8>| memmem::find(&bytes, REFERENCE.as_bytes()).is_some();
+                if std::fs::read(&path).map_or(true, holds_one) {
+                    self.unread
+                        .push(format!("Could not read {}", path.display()));
+                }
+                continue;
+            };
+            for slot in reading.slots {
+                for name in names_in(&slot.value) {
+                    if self.names.contains(name) {
+                        continue;
+                    }
+                    let below = self.below.entry(name.to_owned()).or_insert_with(|| Below {
+                        file: path.strip_prefix(root).unwrap_or(&path).to_owned(),
+                        variables: BTreeSet::new(),
+                    });
+                    below.variables.insert(slot.name.clone());
+                }
+            }
+        }
     }
 
     /// An agent with a sign-in of its own must not find a key in its way.
@@ -304,6 +366,9 @@ impl Plan {
             .iter()
             .find(|(agent, ..)| program.eq_ignore_ascii_case(agent));
         for variable in known.map_or(&[][..], |(.., variables)| variables) {
+            let below = self.below.iter();
+            let below = below.filter(|(_, below)| below.variables.contains(*variable));
+            self.signs_in.extend(below.map(|(name, _)| name.clone()));
             let Some(value) = self.variables.get(*variable) else {
                 continue;
             };
@@ -485,6 +550,47 @@ mod tests {
         assert_eq!(names, ["ARG", "DB", "GITHUB", "MCP", "OPENAI"]);
         assert_eq!(plan.variables["OPENAI_API_KEY"], "hushkey:OPENAI");
         assert_eq!(plan.variables["GH_TOKEN"], "hushkey:GITHUB");
+    }
+
+    /// `scan` moves the keys of these files too, and what reads them sends the name.
+    #[test]
+    fn finds_the_names_in_the_folders_below() {
+        let project = Project::new(&[
+            ("shop/.git/HEAD", ""),
+            ("shop/.env", "TOP=hushkey:TOP"),
+            (
+                "shop/api/.env",
+                "TOP=hushkey:TOP\nDB=postgres://u:hushkey:DB@host/x",
+            ),
+            (
+                "shop/web/app/.env.local",
+                "ANTHROPIC_API_KEY=hushkey:CLAUDE",
+            ),
+            ("shop/web/.env.example", "X=hushkey:SAMPLE"),
+            ("shop/web/node_modules/x/.env", "X=hushkey:FOREIGN"),
+            ("other/.env", "X=hushkey:OTHER"),
+        ]);
+        let mut plan = project.plan("shop/web", &[], &[]);
+        assert_eq!(plan.names, BTreeSet::from(["TOP".into()]));
+        let below: Vec<&str> = plan.below.keys().map(String::as_str).collect();
+        assert_eq!(below, ["CLAUDE", "DB"]);
+        assert_eq!(plan.below["DB"].file, Path::new("api/.env"));
+        assert!(
+            !plan.variables.contains_key("DB"),
+            "the program reads its file"
+        );
+        // Claude Code signs in with its own account there, too.
+        plan.leave_sign_in("claude", &[]);
+        assert_eq!(plan.signs_in, BTreeSet::from(["CLAUDE".into()]));
+
+        // In the person's own folder, this would read everything they have.
+        let nothing = std::iter::empty();
+        let pc = Pc {
+            home: project.0.join("shop/web"),
+            ..project.pc()
+        };
+        let plan = Plan::new(&pc, "test", &project.0.join("shop"), &[], nothing).unwrap();
+        assert!(plan.below.is_empty());
     }
 
     /// Programs get what their own reader would make of the file.

@@ -23,6 +23,9 @@ use crate::window::{self, Question};
 pub struct RunOrder {
     /// Keys the run may use.
     pub names: Vec<String>,
+    /// More of them, which only files in folders below name. Nobody needs their real
+    /// value when the run begins.
+    pub below: Vec<String>,
     /// Those the program signs itself in with. They work for what it starts, and
     /// its own connections to their hosts are left alone.
     pub signs_in: Vec<String>,
@@ -55,6 +58,8 @@ pub struct Opened {
     pub trust: Vec<PathBuf>,
     pub missing: Vec<String>,
     pub without_site: Vec<String>,
+    /// Those of `below` whose real value a program needs.
+    pub out_of_reach: Vec<String>,
 }
 
 pub struct Session {
@@ -74,11 +79,15 @@ impl Session {
         let failed = |error: Fail| Refusal::Failed(error.to_string());
         let mut reply = Opened::default();
         let mut entries = Vec::new();
-        if !order.names.is_empty() {
+        if !order.names.is_empty() || !order.below.is_empty() {
             let mut file = lock(&office.desk.vault).file().map_err(failed)?;
-            for name in &order.names {
+            for name in order.names.iter().chain(&order.below) {
+                let is_below = order.below.contains(name);
                 match file.keys.remove(name) {
                     None => reply.missing.push(name.clone()),
+                    Some(entry) if is_below && entry.rule.standing == Standing::HandedOver => {
+                        reply.out_of_reach.push(name.clone());
+                    }
                     Some(entry) if entry.rule.standing == Standing::NoSite => {
                         reply.without_site.push(name.clone());
                     }
@@ -106,6 +115,7 @@ impl Session {
             reply.values.push((name.clone(), value));
             if let Some(base) = &entry.rule.base_env
                 && !order.signs_in.contains(name)
+                && !order.below.contains(name)
             {
                 let (port, path) = (gate.port, &entry.rule.base_path);
                 let address = format!("http://127.0.0.1:{port}/{name}{path}");

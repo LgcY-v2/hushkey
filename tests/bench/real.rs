@@ -204,6 +204,12 @@ pub fn play_window() -> i32 {
     std::io::stdin().read_line(&mut line).unwrap();
     let sheet: Sheet = serde_json::from_str(&line).unwrap();
     let Sheet::Ask(question) = &sheet else {
+        if let Sheet::Add { add: key }
+        | Sheet::Export { export: key, .. }
+        | Sheet::Delete { delete: key, .. } = &sheet
+        {
+            std::fs::write(key, "asked").unwrap();
+        }
         // Nobody is there to answer.
         until(PATIENCE, || false);
         return 1;

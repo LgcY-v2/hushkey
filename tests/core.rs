@@ -74,7 +74,7 @@ fn main() {
             println!("{} {}", two[0].id(), two[1].id());
             std::io::stdin().read_line(&mut String::new()).unwrap();
         }
-        ["prove", "agent", ..] => exit(prove::agent(&args[2..]).unwrap()),
+        ["prove-agent", ..] => exit(prove::agent(&args[1..]).unwrap()),
         ["prove", helper, vault] => exit(prove::prove(helper, Path::new(vault)).unwrap()),
         ["hatch", waiting, ..] => hushkey::start::hatch(waiting, &args[2..]).unwrap(),
         ["window"] => exit(play_window()),
@@ -117,6 +117,7 @@ fn play_claim(pipe: &str, program: &str, steps: &str, shell: &str) {
     let together = Together::new().unwrap();
     let order = RunOrder {
         names: vec!["OPENAI_API_KEY".into()],
+        below: Vec::new(),
         signs_in: Vec::new(),
         program: program.into(),
         arguments: String::new(),
@@ -158,6 +159,7 @@ tests! {
     errors_pass_unchanged
     a_websocket_carries_the_key_and_hides_it
     nothing_is_asked_before_the_key_is_needed_and_then_once
+    a_key_that_only_a_folder_below_names_works_there
     the_question_shows_what_windows_sees
     a_run_cannot_borrow_the_name_of_another_program
     the_first_program_of_a_run_is_the_one_it_began_with
@@ -585,6 +587,39 @@ fn nothing_is_asked_before_the_key_is_needed_and_then_once() {
     assert_eq!(bench.person.times(), 2, "Once is over with its run");
 }
 
+fn a_key_that_only_a_folder_below_names_works_there() {
+    let bench = Bench::new();
+    let password = Rule {
+        standing: hushkey::vault::Standing::HandedOver,
+        ..Rule::default()
+    };
+    bench.add("DATABASE_URL", "Abcdef123", password);
+    let folder = bench.project("shop", "");
+    let files =
+        "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\nDATABASE_URL=db://u:hushkey:DATABASE_URL@x\n";
+    bench.temp.write("shop/api/.env", files);
+    // What a program there finds in its file and sends. Hushkey also reads the command
+    // and the variables, so the whole name must not stand in them.
+    let named = json!({ "authorization": "Bearer $HALF:OPENAI_API_KEY" });
+    let steps = json!([
+        far("api.openai.com", "/v1/json", named),
+        { "has": "OPENAI_API_KEY" },
+        { "has": "OPENAI_BASE_URL" },
+        { "has": "DATABASE_URL" },
+    ]);
+    let steps = steps.to_string();
+    let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+    let seen = seen(&run.env("HALF", "hushkey").output().unwrap());
+    assert_eq!(status(&seen[0]), 200, "{seen:?}");
+    assert_eq!(bench.arrived()[0]["key"], "real");
+    assert_eq!(
+        seen[1..],
+        [false, false, false],
+        "the agent itself finds no variables"
+    );
+    assert_eq!(bench.person.times(), 1, "and no password was asked for");
+}
+
 fn the_question_shows_what_windows_sees() {
     let bench = Bench::new();
     let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
@@ -802,6 +837,7 @@ fn a_key_that_is_handed_over_needs_a_yes_first() {
             got,
             format!("postgres://shop:{PASSWORD}@db.internal:5432/shop")
         );
+        std::fs::remove_file(&file).unwrap();
         assert_eq!(bench.person.times(), times, "never remembered");
         assert_eq!(bench.person.last().standing, Standing::HandedOver);
         assert_eq!(bench.person.last().program, me_text());
@@ -1117,6 +1153,10 @@ fn names_that_are_missing_are_reported() {
     let output = run.output().unwrap();
     let seen = seen(&output);
     assert_eq!(status(&seen[0]), 200, "the keys that are there work");
+    assert_eq!(
+        seen[1], "hushkey:MYSTERY",
+        "and nothing is made up for the others"
+    );
     assert_eq!(
         text(&output.stderr),
         "missing NOT_THERE\nwithout a site MYSTERY"
@@ -1452,15 +1492,24 @@ fn a_long_user_name_stops_no_run() {
 fn only_gh_fails_without_its_socket() {
     let mut bench = Bench::with(false);
     // Too long for a socket, and no name in it has a shorter form.
-    bench.home = bench.temp.0.join(["a"; 50].join("/"));
+    bench.home = bench.temp.0.join(["a"; 50].join("\\"));
     bench.start();
     let hosts = ["api.openai.com", "api.github.com"];
     let both = rule(&hosts, &["bearer"], "OPENAI_API_KEY");
     bench.add("OPENAI_API_KEY", OPENAI, both);
     bench.person.says(Answer::Once);
     let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
-    let steps = json!([far("api.github.com", "/v1/json", bearer())]);
-    assert_eq!(status(&bench.agent(&folder, steps)[0]), 200);
+    let steps = json!([
+        far("api.github.com", "/v1/json", bearer()),
+        { "start": ["cmd", "/c", "dir /b %GH_CONFIG_DIR%"] },
+    ]);
+    let seen = bench.agent(&folder, steps);
+    assert_eq!(status(&seen[0]), 200);
+    let files = seen[1]["out"].as_str().unwrap();
+    assert!(
+        files.contains("config.yml") && !files.contains("gh.sock"),
+        "{files}"
+    );
 }
 
 fn the_stand_in_dies_with_the_command() {
@@ -1680,16 +1729,20 @@ fn an_ordinary_copy_has_no_administrator_rights() {
 }
 
 fn a_window_closes_when_nobody_needs_its_answer() {
-    let opens: [fn(&dyn Person) -> bool; 3] = [
-        |person| person.type_in("TEST").is_some(),
-        |person| person.may_export("TEST", true),
-        |person| person.may_delete("TEST", false),
+    let opens: [fn(&dyn Person, &str) -> bool; 3] = [
+        |person, key| person.type_in(key).is_some(),
+        |person, key| person.may_export(key, true),
+        |person, key| person.may_delete(key, false),
     ];
-    for open in opens {
+    let temp = Temp::new();
+    for (n, open) in opens.into_iter().enumerate() {
+        // `play_window` writes a file with the name of the key.
+        let asked = temp.0.join(n.to_string());
+        let key = asked.display().to_string();
         let stop = Arc::new(Stop::default());
         let person = AtThisPc::default().until(&stop).unwrap();
-        let window = std::thread::spawn(move || open(&*person));
-        std::thread::sleep(SECOND);
+        let window = std::thread::spawn(move || open(&*person, &key));
+        assert!(until(Duration::from_secs(10), || asked.exists()));
         assert!(!window.is_finished(), "it waits for the person");
         stop.set();
         let begin = Instant::now();
@@ -2077,22 +2130,29 @@ fn tools_on_this_pc() {
             false,
         ),
     ];
-    let mut wrong = Vec::new();
+    let (mut wrong, mut tried) = (Vec::new(), 0);
     for (name, command, works) in tools {
         if hushkey::run::find(command[0]).is_none() {
             println!("       {name}: not on this PC");
             continue;
         }
+        tried += 1;
         bench.arrived();
         let output = bench.command(&folder, &[], &command).output().unwrap();
         let (out, err) = (text(&output.stdout), text(&output.stderr));
         let arrived = bench.arrived().iter().any(|r| r["key"] == "real");
         let good = out.contains("\"ok\":true") || out.contains("refs/heads/main");
-        if (arrived && good) != works || (!works && arrived) {
+        let is_right = if works {
+            output.status.success() && arrived && good
+        } else {
+            !arrived && !good
+        };
+        if !is_right {
             wrong.push(format!("{name}: {out} {err}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(tried > 5, "curl and PowerShell are part of Windows");
 }
 
 fn with_and_discovery_request_one_key() {

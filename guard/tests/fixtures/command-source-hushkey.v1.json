@@ -805,6 +805,19 @@
       "rule_id": "command.hushkey.manage"
     },
     {
+      "command": "hushkey prove-agent run pipe tool",
+      "disabled_permissions": [],
+      "enabled_extensions": [
+        "command.hushkey"
+      ],
+      "expected_action": "review",
+      "expected_effective_segments": [
+        0
+      ],
+      "id": "hushkey_prove_agent",
+      "rule_id": "command.hushkey.manage"
+    },
+    {
       "command": "hushkey add sample --random",
       "disabled_permissions": [],
       "enabled_extensions": [
