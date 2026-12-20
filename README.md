@@ -137,6 +137,8 @@ Read on their own pages on 20 December 2026. Want a password manager that also d
 
 `hushkey help COMMAND` shows the options. In scripts, the exit code is the one of the command that ran, 77 if you said no, and 75 if nobody answered.
 
+To remove Hushkey, repeat `hushkey undo` until nothing is left to undo, `hushkey export` the keys you added yourself, and delete `~\.hushkey`.
+
 The commands `exec`, `set`, and `delete` of win-dpapi-agent-vault still work, and `hushkey scan` brings the old vault over. `exec` now gives the program a stand-in, not the real key. The Python version is under the tag [`v0`](https://github.com/LgcY-v2/hushkey/tree/v0).
 
 ## Build it yourself

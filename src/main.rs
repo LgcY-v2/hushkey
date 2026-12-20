@@ -1,5 +1,6 @@
 //! The `hushkey` command.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
@@ -282,7 +283,7 @@ fn add(name: &str, options: &[&str]) -> Result<i32, Fail> {
     }
     // The helper can still tell the site from how the key begins.
     let unsure = rule.standing == Standing::NoSite && !rule.read_only && !rule.every_time;
-    let value = stdin.then(read_key).transpose()?;
+    let value = stdin.then(|| piped(as_it_is)).transpose()?;
     tell(Order::Add {
         name: name.into(),
         value,
@@ -307,10 +308,29 @@ fn site(text: &str) -> String {
     text.split('/').next().unwrap_or(text).to_ascii_lowercase()
 }
 
-fn read_key() -> Result<zeroize::Zeroizing<String>, Fail> {
+fn piped(exactly: bool) -> Result<zeroize::Zeroizing<String>, Fail> {
     let mut text = zeroize::Zeroizing::new(String::new());
-    std::io::stdin().read_line(&mut text)?;
-    Ok(zeroize::Zeroizing::new(text.trim().to_owned()))
+    std::io::stdin().read_to_string(&mut text)?;
+    Ok(zeroize::Zeroizing::new(
+        without_line_end(&text, exactly).to_owned(),
+    ))
+}
+
+/// A password may begin or end with a space, or have several lines. Only the
+/// line end that the shell adds is taken off. An API key has no spaces.
+fn without_line_end(text: &str, exactly: bool) -> &str {
+    if !exactly {
+        return text.trim();
+    }
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.strip_suffix('\r').unwrap_or(text)
+}
+
+#[test]
+fn a_piped_password_keeps_its_spaces_and_lines() {
+    assert_eq!(without_line_end(" pass word \r\n", true), " pass word ");
+    assert_eq!(without_line_end("one\ntwo\n\n", true), "one\ntwo\n");
+    assert_eq!(without_line_end(" sk-key \r\n", false), "sk-key");
 }
 
 fn list() -> Result<(), Fail> {

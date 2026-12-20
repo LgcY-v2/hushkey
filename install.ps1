@@ -1,7 +1,8 @@
 # Installs Hushkey for this Windows account. No administrator needed.
 #   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
-# Remove it again:  hushkey undo; hushkey lock; Remove-Item -Recurse ~\.hushkey
-# That deletes the vault, too. Export the keys you added yourself first (hushkey list).
+# Remove it again:  hushkey lock, then delete ~\.hushkey\bin and its entry in your Path.
+# The vault stays in ~\.hushkey. Before you delete that folder too, repeat hushkey undo
+# until nothing is left to undo, and hushkey export every key you still need (hushkey list).
 
 & {
     param([string]$From = 'https://github.com/LgcY-v2/hushkey/releases/latest/download')
@@ -35,7 +36,8 @@
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
     $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
     if ($path.Split(';') -notcontains $bin) {
-        $key.SetValue('Path', ($path.TrimEnd(';') + ";$bin").TrimStart(';'), 'ExpandString')
+        $kind = if ($path) { $key.GetValueKind('Path') } else { 'ExpandString' }
+        $key.SetValue('Path', ($path.TrimEnd(';') + ";$bin").TrimStart(';'), $kind)
         # Any change through this call tells running programs to read the variables again.
         [Environment]::SetEnvironmentVariable('HUSHKEY_INSTALL', $null, 'User')
     }
