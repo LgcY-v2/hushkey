@@ -1,6 +1,7 @@
 # Installs Hushkey for this Windows account. No administrator needed.
 #   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
 # Remove it again:  hushkey undo; hushkey lock; Remove-Item -Recurse ~\.hushkey
+# That deletes the vault, too. Export the keys you added yourself first (hushkey list).
 
 & {
     param([string]$From = 'https://github.com/LgcY-v2/hushkey/releases/latest/download')
