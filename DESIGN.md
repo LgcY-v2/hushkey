@@ -31,11 +31,19 @@ The helper loads only libraries that Microsoft signed, writes no crash dumps, an
 
 The vault's own key is protected by your Windows account. With Windows Hello it is also wrapped by a key that Windows opens only after your PIN, face, or fingerprint. Without Hello, a program that runs as you can open the vault file itself, and `hushkey prove` says so.
 
+## Moving a key, and moving it back
+
+`hushkey scan` finds keys by position and changes only those bytes. First the key goes into the vault, with a list of the files that will change. Then each file is replaced in one step, and the old version stays beside it until the vault has shown that it can open the key. If the PC stops halfway, the key is in the file, in the vault, or in both, and `hushkey undo` finishes from the list.
+
+`hushkey undo` follows one rule. A file that is as the move left it gets its old bytes back. In any other file, each `hushkey:NAME` of that move becomes the key again, wherever it stands by now. So it does not matter that an agent wrote its settings anew or that you added a line on top. `hushkey run` goes away from an MCP server once nothing in it names a key. Something that cannot be put back, such as a key you deleted, is named and holds nothing else up.
+
 ## The window
 
 The helper asks Windows which program made the request, who signed it, and what its arguments are. The program that asks supplies none of them. The folder is the one `hushkey run` was started in. For a key that is handed over, the program is the one `hushkey run` is about to start, because nothing has asked yet. Arguments are cleaned of secrets and of characters that could change how the text looks.
 
 You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. A program cannot make it up.
+
+The prompt of Windows Hello belongs to the window in front. Windows does not allow that for a window with more rights, such as an administrator's terminal, and would open the prompt behind it. There, Hushkey puts an invisible window of its own on top.
 
 ## Choices and what they cost
 
