@@ -67,8 +67,15 @@ pub enum Order {
     LastChange,
     /// Returns the real keys of the last change after the window.
     GiveBack,
-    /// Every file of the last change has its keys back.
-    PutBack,
+    /// Acknowledge only this record. Keep entries that still need undo.
+    PutBack {
+        id: String,
+        remaining: Option<Change>,
+    },
+    /// Read the stored values back without giving any keys to the caller.
+    Verify {
+        keys: std::collections::BTreeMap<String, Option<String>>,
+    },
     /// Copies a version 1 vault.
     Import {
         old: PathBuf,
@@ -172,6 +179,7 @@ impl Helper {
         };
         let locked = Arc::new(Notify::new());
         let office = Arc::new(Office {
+            pipe: pipe.to_owned(),
             desk: Desk::new(&parts.home, parts.person),
             runs: parts.home.join("runs"),
             roads: parts.roads,
@@ -221,6 +229,7 @@ fn listen(pipe: &str, first: bool) -> Result<NamedPipeServer, Fail> {
 
 /// One helper's desk, roads, and runs.
 pub struct Office {
+    pipe: String,
     pub desk: Arc<Desk>,
     pub runs: PathBuf,
     pub roads: Roads,
@@ -308,6 +317,10 @@ impl Office {
         let desk = &self.desk;
         let person = &*desk.person;
         let closed = || Fail::from("Nothing was changed, because the window was closed.");
+        let _editing = match order {
+            Order::Add { .. } | Order::Forget { .. } => Some(crate::scan::exclusive(&self.pipe)?),
+            _ => None,
+        };
         let mut vault = lock(&desk.vault);
         Ok(match order {
             Order::Run(_) | Order::Lock => unreachable!("`client` handles these"),
@@ -391,9 +404,24 @@ impl Office {
                 let names = change.names.iter().filter(|name| kept.contains_key(*name));
                 Reply::Secrets(names.map(open).collect::<Result<_, _>>()?)
             }
-            Order::PutBack => {
+            Order::Verify { keys } => {
                 vault.unlock(person)?;
-                vault.forget_last_change()?;
+                let stored = vault.file()?.keys;
+                for (name, digest) in keys {
+                    if !stored.contains_key(&name) {
+                        return Err(format!("{name} is missing from the vault.").into());
+                    }
+                    let Some(digest) = digest else { continue };
+                    let value = vault.open(&name, "Check the move", person)?;
+                    if crate::scan::fingerprint(&value) != digest {
+                        return Err(format!("{name} changed during the move.").into());
+                    }
+                }
+                Reply::Done
+            }
+            Order::PutBack { id, remaining } => {
+                vault.unlock(person)?;
+                vault.finish_change(&id, remaining)?;
                 Reply::Done
             }
             Order::Import { old } => {

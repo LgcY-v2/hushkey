@@ -160,6 +160,13 @@ pub struct Change {
     pub details: String,
 }
 
+impl Change {
+    /// Identifies this exact revision of the sealed record, including scan's random move ID.
+    pub fn id(&self) -> String {
+        crate::scan::fingerprint(&self.details)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
@@ -205,7 +212,10 @@ impl File {
         if head.format != "hushkey-vault" {
             return Err(format!("{at} is not a Hushkey vault. It was not changed.").into());
         }
-        if head.version != 2 {
+        if head.version < 2 {
+            return Err(format!("The vault {at} uses an older Hushkey format (version {}). This version reads format 2. The file was not changed.", head.version).into());
+        }
+        if head.version > 2 {
             return Err(format!(
                 "The vault {at} was made by a newer Hushkey. It was not changed. Update Hushkey."
             )
@@ -370,7 +380,10 @@ impl Vault {
     ) -> Result<String, Fail> {
         let file = self.file()?;
         for (known, entry) in &file.keys {
-            if entry.own_lock.is_none() && *self.value(&file, known)? == secret.as_bytes() {
+            if entry.rule == rule
+                && entry.own_lock.is_none()
+                && *self.value(&file, known)? == secret.as_bytes()
+            {
                 return Ok(known.clone());
             }
         }
@@ -514,10 +527,15 @@ impl Vault {
         Ok(self.list(&self.file()?, "changes")?.pop())
     }
 
-    pub fn forget_last_change(&mut self) -> Result<(), Fail> {
+    pub fn finish_change(&mut self, id: &str, remaining: Option<Change>) -> Result<(), Fail> {
         let mut file = self.file()?;
         let mut changes: Vec<Change> = self.list(&file, "changes")?;
+        // A late or repeated acknowledgement must never pop a different move.
+        if !changes.last().is_some_and(|c| c.id() == id) {
+            return Ok(());
+        }
         changes.pop();
+        changes.extend(remaining);
         file.changes = Some(self.seal_list(&file, "changes", &changes)?);
         file.save(&self.home)
     }
@@ -566,11 +584,16 @@ impl Vault {
             return Err(format!("{at} is not a version 1 vault.").into());
         }
         let (mut moved, mut without_site) = (Vec::new(), Vec::new());
+        let mut conflicts = Vec::new();
         for (name, entry) in old.secrets {
-            if self.file()?.keys.contains_key(&name) {
+            let raw = unprotect(&B64.decode(&entry.blob_b64)?, V1_ENTROPY)?;
+            let file = self.file()?;
+            if let Some(entry) = file.keys.get(&name) {
+                if entry.own_lock.is_some() || *self.value(&file, &name)? != *raw {
+                    conflicts.push(name);
+                }
                 continue;
             }
-            let raw = unprotect(&B64.decode(&entry.blob_b64)?, V1_ENTROPY)?;
             let secret = std::str::from_utf8(&raw)?;
             let known = rule(&name, secret).unwrap_or_else(|| Rule {
                 env: name.to_ascii_uppercase().replace(['-', '.'], "_"),
@@ -583,6 +606,9 @@ impl Vault {
                 Standing::NoSite => without_site.push(name),
                 _ => moved.push(name),
             }
+        }
+        if !conflicts.is_empty() {
+            return Err(format!("Import incomplete. These names are already in use: {}. Both copies were kept. The originals are in {at}.", conflicts.join(", ")).into());
         }
         Ok((moved, without_site))
     }
@@ -1092,15 +1118,47 @@ mod tests {
         let change = |name: &str| Change {
             names: vec![name.into()],
             files: vec!["C:\\shop\\.env".into()],
-            details: String::new(),
+            details: name.to_owned(),
         };
         vault.remember(change("A")).unwrap();
         vault.remember(change("B")).unwrap();
         assert!(!home.text().contains("shop"), "sealed");
         assert_eq!(vault.last_change().unwrap(), Some(change("B")));
-        vault.forget_last_change().unwrap();
+        vault.finish_change(&change("B").id(), None).unwrap();
         assert_eq!(vault.last_change().unwrap(), Some(change("A")));
-        vault.forget_last_change().unwrap();
+        vault.finish_change(&change("A").id(), None).unwrap();
         assert_eq!(vault.last_change().unwrap(), None);
+    }
+
+    #[test]
+    fn distinguishes_older_and_newer_vaults() {
+        let home = Home::new();
+        for (version, word) in [(1, "older"), (3, "newer")] {
+            let text = format!(r#"{{"format":"hushkey-vault","version":{version}}}"#);
+            std::fs::write(home.file(), &text).unwrap();
+            let error = File::read(&home.0).err().unwrap().to_string();
+            assert!(error.contains(word), "{error}");
+            assert_eq!(home.text(), text);
+        }
+    }
+
+    #[test]
+    fn import_names_conflicting_keys() {
+        let (home, mut vault) = Home::with_vault();
+        let old = home.0.join("old.json");
+        let blob = B64.encode(protect(b"different", V1_ENTROPY).unwrap());
+        std::fs::write(
+            &old,
+            serde_json::json!({"schema":1,"secrets":{(NAME):{"blob_b64":blob}}}).to_string(),
+        )
+        .unwrap();
+        let person = NoHello(true);
+        vault.add(NAME, KEY, rule(), None, &person).unwrap();
+        let error = vault
+            .import(&old, |_, _| Some(rule()), &person)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(NAME));
+        assert_eq!(*vault.open(NAME, "", &person).unwrap(), KEY);
     }
 }

@@ -33,8 +33,14 @@ pub struct Command {
     at: Range<usize>,
     /// Between the brackets of the arguments, and whether any stand there.
     args: Option<(Range<usize>, bool)>,
-    /// What joins a key to its value in this file.
-    joint: &'static str,
+    syntax: Syntax,
+}
+
+#[derive(Debug)]
+enum Syntax {
+    Json,
+    Table(String),
+    Inline,
 }
 
 #[derive(Default, Debug)]
@@ -63,64 +69,47 @@ impl Command {
                 edits.push((at..at, format!("\"run\", {old}{comma}")));
             }
             None => {
-                let args = format!("args{}[\"run\", {old}]", self.joint);
-                let text = match self.joint {
-                    " = " => format!("\n{args}"),
-                    _ => format!(", {}", args.replacen("args", "\"args\"", 1)),
+                let args = format!("[\"run\", {old}]");
+                let text = match self.syntax {
+                    Syntax::Json => format!(", \"args\": {args}"),
+                    Syntax::Table(ref prefix) => format!("\n{prefix}args = {args}"),
+                    Syntax::Inline => format!(", args = {args}"),
                 };
                 edits.push((self.at.end..self.at.end, text));
             }
         }
         edits
     }
-
-    /// Takes `hushkey run` away again, from the text it stands in.
-    pub fn unwrap(&self, text: &str) -> Option<Vec<Edit>> {
-        let (inside, _) = self.args.as_ref().filter(|_| self.is_wrapped())?;
-        let rest = text[inside.clone()].strip_prefix("\"run\", ")?;
-        let end = string_end(rest)?;
-        let after = rest[end..]
-            .strip_prefix(", ")
-            .map_or(&rest[end..], |more| more);
-        let cut = inside.start..inside.end - after.len();
-        Some(vec![
-            (self.at.clone(), rest[..end].to_owned()),
-            (cut, String::new()),
-        ])
-    }
-}
-
-/// Where the quoted text at the start ends.
-fn string_end(text: &str) -> Option<usize> {
-    let mut escaped = false;
-    let inner = text.strip_prefix('"')?;
-    for (at, letter) in inner.char_indices() {
-        match letter {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '"' => return Some(at + 2),
-            _ => {}
-        }
-    }
-    None
 }
 
 fn quote(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-/// Applies edits that were all planned against the same text.
-pub fn apply(text: &str, mut edits: Vec<Edit>) -> String {
-    edits.sort_by_key(|(at, _)| at.start);
+/// The first argument can itself be a key. An insertion at its start
+/// precedes the replacement. Every range refers to the same input.
+pub fn apply(text: &str, edits: Vec<Edit>) -> Result<String, Fail> {
+    edit(text, edits, |_, _, _| {})
+}
+
+pub(super) fn edit(
+    text: &str,
+    mut edits: Vec<Edit>,
+    mut record: impl FnMut(Range<usize>, &str, String),
+) -> Result<String, Fail> {
+    edits.sort_by_key(|(at, _)| (at.start, at.end));
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     for (at, new) in edits {
-        out.push_str(&text[done..at.start]);
+        out.push_str(text.get(done..at.start).ok_or("Overlapping edits.")?);
+        let original = text.get(at.clone()).ok_or("Invalid edit range.")?;
+        let start = out.len();
         out.push_str(&new);
+        record(start..out.len(), original, new);
         done = at.end;
     }
     out.push_str(&text[done..]);
-    out
+    Ok(out)
 }
 
 /// `NAME=value` lines as dotenv tools read them: comments, `export`, quotes,
@@ -147,7 +136,7 @@ pub fn env(text: &str) -> Reading {
                     Some(start..start + line.trim_end().len())
                 }
             };
-            if let Some(at) = value.filter(|v| !v.is_empty()) {
+            if let Some(at) = value {
                 slots.push(Slot {
                     server: None,
                     name: name.to_owned(),
@@ -168,7 +157,7 @@ fn assignment(line: &str) -> Option<(&str, usize)> {
     let (left, right) = line.split_once('=')?;
     let name = left.trim();
     let name = name.strip_prefix("export ").map_or(name, str::trim_start);
-    let valid = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
     let space = right.len() - right.trim_start_matches([' ', '\t']).len();
     (!name.is_empty() && name.chars().all(valid)).then_some((name, left.len() + 1 + space))
 }
@@ -213,7 +202,7 @@ fn json_servers(text: &str, object: &Object, reading: &mut Reading) {
                         !a.elements.is_empty(),
                     )
                 }),
-                joint: ": ",
+                syntax: Syntax::Json,
             });
             for values in ["env", "headers"] {
                 if let Some(values) = settings.get_object(values) {
@@ -277,6 +266,7 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
         return Ok(reading);
     };
     for (name, settings) in servers.iter() {
+        let inline = settings.is_inline_table();
         let Some(settings) = settings.as_table_like() else {
             continue;
         };
@@ -293,7 +283,15 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
                     let start = first.map_or(list.start + 1, |f| f.start);
                     Some((start..list.end - 1, !a.is_empty()))
                 }),
-                joint: " = ",
+                syntax: if inline {
+                    Syntax::Inline
+                } else {
+                    // In a dotted assignment, args must have the same parent
+                    // as command. Preserve the actual spelling and quotes.
+                    let start = settings.key("command")?.span()?.start;
+                    let prefix = text[..start].rsplit('\n').next()?;
+                    Syntax::Table(prefix.to_owned())
+                },
             })
         });
         for values in ["env", "http_headers"] {
@@ -342,6 +340,7 @@ mod tests {
                 ("B", "two # 2"),
                 ("C", "3"),
                 ("D", "four"),
+                ("E", ""),
                 ("F", "line\r\nnext"),
                 ("G", "seven")
             ]
@@ -350,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn wraps_and_unwraps_a_server_without_a_trace() {
+    fn wraps_a_server_and_keeps_its_arguments() {
         type Read = fn(&str) -> Result<Reading, Fail>;
         let files: [(&str, Read); 5] = [
             (
@@ -377,12 +376,11 @@ mod tests {
         for (text, read) in files {
             let before = read(text).unwrap();
             let command = before.servers[0].command.as_ref().unwrap();
-            let wrapped = apply(text, command.wrap());
+            let wrapped = apply(text, command.wrap()).unwrap();
             let after = read(&wrapped).unwrap();
             let now = after.servers[0].command.as_ref().unwrap();
             assert!(now.is_wrapped(), "{wrapped}");
-            let back = apply(&wrapped, now.unwrap(&wrapped).unwrap());
-            assert_eq!(back.replace('\'', "\""), text.replace('\'', "\""));
+            assert!(wrapped.contains(&format!("\"run\", {}", quote(&command.text))));
         }
     }
 
@@ -396,7 +394,8 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .wrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             wrapped,
             r#"{"mcpServers":{"a":{"command":"hushkey", "args": ["run", "tool"]}}}"#
@@ -409,10 +408,24 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .wrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             wrapped,
             "[mcp_servers.a]\ncommand = \"hushkey\"\nargs = [\"run\", \"tool\"]\n"
+        );
+    }
+
+    #[test]
+    fn wrapper_arguments_belong_to_the_dotted_server() {
+        let text = "mcp_servers.'my.tool'.command = 'tool'\n";
+        let reading = toml(text).unwrap();
+        let command = reading.servers[0].command.as_ref().unwrap();
+        let wrapped = apply(text, command.wrap()).unwrap();
+        let document = Document::parse(wrapped.as_str()).unwrap();
+        assert_eq!(
+            document["mcp_servers"]["my.tool"]["args"][1].as_str(),
+            Some("tool")
         );
     }
 

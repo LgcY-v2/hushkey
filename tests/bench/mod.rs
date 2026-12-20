@@ -267,6 +267,8 @@ impl Bench {
     /// `hushkey run` in `folder`, with a clean set of proxy variables.
     pub fn command(&self, folder: &Path, with: &[&str], command: &[&str]) -> Command {
         let mut run = quiet(me());
+        run.env("USERPROFILE", self.temp.0.join("profile"))
+            .env("APPDATA", self.temp.0.join("appdata"));
         run.arg("run").arg(&self.pipe);
         for name in with {
             run.args(["--with", name]);

@@ -125,6 +125,10 @@ tests! {
     forgetting_a_key_ends_it_in_open_runs
     a_key_is_deleted_or_replaced_only_after_a_yes
     names_that_are_missing_are_reported
+    with_and_discovery_request_one_key
+    scan_then_run_then_undo
+    forgetting_a_key_during_a_move_is_refused
+    finishing_twice_keeps_the_older_record
     an_agent_keeps_its_own_sign_in
     a_program_outside_the_run_gets_nothing
     the_stand_in_dies_with_the_command
@@ -1191,8 +1195,14 @@ fn orders_for_scan_and_undo() {
         let Reply::Change(last) = bench.order(Order::LastChange).unwrap() else {
             panic!("no change");
         };
-        assert_eq!(last.is_some_and(|c| c.names.len() == 2), still);
-        bench.order(Order::PutBack).unwrap();
+        let last = last.unwrap();
+        assert_eq!(last.names.len() == 2, still);
+        bench
+            .order(Order::PutBack {
+                id: last.id(),
+                remaining: None,
+            })
+            .unwrap();
     }
 
     let closed = Bench::new();
@@ -1378,4 +1388,127 @@ fn tools_on_this_pc() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+fn with_and_discovery_request_one_key() {
+    let bench = Bench::new();
+    let folder = bench.project("shop", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
+    let mut run = bench.command(
+        &folder,
+        &["OPENAI_API_KEY"],
+        &[me_text(), "show", "$OPENAI_API_KEY"],
+    );
+    let output = run.output().unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+fn finishing_twice_keeps_the_older_record() {
+    let bench = Bench::new();
+    for id in ["first", "second"] {
+        let change = Change {
+            names: vec![],
+            files: vec![],
+            details: id.to_owned(),
+        };
+        bench.order(Order::Remember { change }).unwrap();
+    }
+    let Reply::Change(Some(second)) = bench.order(Order::LastChange).unwrap() else {
+        panic!("no second move")
+    };
+    for _ in 0..2 {
+        bench
+            .order(Order::PutBack {
+                id: second.id(),
+                remaining: None,
+            })
+            .unwrap();
+    }
+    let Reply::Change(Some(first)) = bench.order(Order::LastChange).unwrap() else {
+        panic!("lost the older move")
+    };
+    assert_eq!(first.details, "first");
+}
+
+fn scan_then_run_then_undo() {
+    use hushkey::scan::{self, Safe};
+    let bench = Bench::new();
+    let mut safe = scan::InVault(bench.pipe.clone());
+    let pc = scan::Pc {
+        home: bench.temp.0.join("empty"),
+        app_data: bench.temp.0.join("unused"),
+        variables: format!(
+            "Software\\HushkeyTest-{}",
+            hushkey::vault::random_text(16).unwrap()
+        ),
+    };
+    let folder = bench.temp.0.join("shop 東京");
+    let line = format!("OPENAI_API_KEY={OPENAI}\r\n");
+    for (name, original) in [
+        (".env", format!("\u{feff}{line}")),
+        (
+            ".env.local",
+            format!("{line}#{}\n", "x".repeat(1024 * 1024)),
+        ),
+        (
+            ".claude/settings.local.json",
+            format!(r#"{{"env":{{"OPENAI_API_KEY":"{OPENAI}"}}}}"#),
+        ),
+    ] {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let found = scan::scan(&pc, &folder);
+        let moved = scan::move_keys(&found, &mut safe, |_| true, 1).unwrap();
+        assert_eq!(moved.files, 1, "{name}: {:?}", moved.skipped);
+        assert!(safe.last_change().unwrap().is_some());
+        let reply = bench.agent(&folder, json!([get("/v1/json")]));
+        assert_eq!(status(&reply[0]), 200, "{name}");
+        bench.person.says(Answer::Once);
+        assert_eq!(scan::undo(&mut safe).unwrap().unwrap().same, 1);
+        assert!(safe.last_change().unwrap().is_none());
+        assert!(std::fs::read_to_string(&path).unwrap() == original);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+fn forgetting_a_key_during_a_move_is_refused() {
+    use hushkey::scan;
+    let bench = Bench::new();
+    bench.add("OPENAI_API_KEY", OPENAI, openai());
+    let pc = scan::Pc {
+        home: bench.temp.0.join("profile"),
+        app_data: bench.temp.0.join("appdata"),
+        variables: format!(
+            "Software\\HushkeyTest-{}",
+            hushkey::vault::random_text(16).unwrap()
+        ),
+    };
+    let folder = bench.project("shop", &format!("OPENAI_API_KEY={OPENAI}\n"));
+    let found = scan::scan(&pc, &folder);
+    let mut safe = scan::InVault(bench.pipe.clone());
+    let chosen = |_: &scan::Kind| {
+        let result = bench.order(Order::Forget {
+            name: "OPENAI_API_KEY".into(),
+        });
+        assert!(
+            result
+                .err()
+                .is_some_and(|e| e.to_string().contains("in progress"))
+        );
+        true
+    };
+    assert_eq!(
+        scan::move_keys(&found, &mut safe, chosen, 1).unwrap().files,
+        1
+    );
+    assert_eq!(scan::undo(&mut safe).unwrap().unwrap().same, 1);
+    bench
+        .order(Order::Forget {
+            name: "OPENAI_API_KEY".into(),
+        })
+        .unwrap();
 }

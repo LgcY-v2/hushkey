@@ -14,15 +14,24 @@ use crate::words::{careful, count, good, key, mask, quiet, someone_is_there, str
 
 /// `--move` is for agents and scripts. A person at a terminal is asked.
 pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
-    let pc = Pc::this()?;
+    scan_at(&Pc::this()?, &std::env::current_dir()?, move_now, safe)
+}
+
+pub(super) fn scan_at(
+    pc: &Pc,
+    folder: &Path,
+    move_now: bool,
+    safe: &mut dyn Safe,
+) -> Result<i32, Fail> {
     let start = Instant::now();
-    let found = scan(&pc, &std::env::current_dir()?);
+    let found = scan(pc, folder);
     print_found(&found, start.elapsed());
+    let incomplete = !found.unread.is_empty();
 
     let movable = found.keys_where(|kind| matches!(kind, Kind::StandIn { .. } | Kind::NoSite));
     let real = found.keys_where(|kind| matches!(kind, Kind::HandedOver(_)));
     if movable + real == 0 {
-        return Ok(0);
+        return Ok(i32::from(incomplete));
     }
     let person = someone_is_there();
     if !move_now && !person {
@@ -31,7 +40,7 @@ pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
             strong("hushkey scan --move")
         );
         println!("  {}\n", quiet("Nothing was changed."));
-        return Ok(0);
+        return Ok(i32::from(incomplete));
     }
     let keys = count(movable, "key", "keys");
     let keys_too = movable > 0
@@ -57,7 +66,7 @@ pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
         )?;
     if !keys_too && !real_too {
         println!("\n  {}\n", quiet("Nothing was changed."));
-        return Ok(0);
+        return Ok(i32::from(incomplete));
     }
     let chosen = |kind: &Kind| match kind {
         Kind::StandIn { .. } | Kind::NoSite => keys_too,
@@ -67,12 +76,16 @@ pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let before = found.keys().len();
     let moved = move_keys(&found, safe, chosen, now)?;
-    print_moved(
-        &moved,
-        before,
-        scan(&pc, &std::env::current_dir()?).keys().len(),
-    );
-    Ok(i32::from(!moved.skipped.is_empty()))
+    let after = scan(pc, folder);
+    for (path, why) in &after.unread {
+        if !found.unread.iter().any(|(p, _)| p == path) {
+            println!("  {} {}: {why}", careful("Not read:"), path.display());
+        }
+    }
+    print_moved(&moved, before, after.keys().len());
+    Ok(i32::from(
+        incomplete || !after.unread.is_empty() || !moved.skipped.is_empty(),
+    ))
 }
 
 fn ask(question: &str, note: &str, enter_means_yes: bool) -> Result<bool, Fail> {
@@ -99,7 +112,12 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
     let keys = found.keys().len();
     let time = quiet(format!("{:.2} s", took.as_secs_f64())).to_string();
     println!();
-    if keys == 0 {
+    if keys == 0 && !found.unread.is_empty() {
+        println!(
+            "  {}  {time}",
+            careful("Scan incomplete. No keys found in the places read.")
+        );
+    } else if keys == 0 {
         println!("  {}  {time}", good("No keys in plain text."));
         println!(
             "  {}",
@@ -162,7 +180,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
     let left = [
         (found.public, "public value", "public values"),
         (found.placeholders, "placeholder", "placeholders"),
-        (found.moved, "already in the vault", "already in the vault"),
+        (found.moved, "vault reference", "vault references"),
     ];
     let left: Vec<String> = left
         .iter()
@@ -193,7 +211,7 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
     println!();
     for file in &moved.skipped {
         println!(
-            "  {} {file} changed or was in use. Run {} again.",
+            "  {} {file}. Run {} again.",
             careful("Not moved:"),
             strong("hushkey scan")
         );
@@ -264,17 +282,21 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
         );
     }
     for path in &undone.missing {
-        println!("  {} {}", careful("Could not be changed:"), path.display());
+        println!(
+            "  {} {}",
+            careful("Busy, missing or changed. Left alone:"),
+            path.display()
+        );
     }
     if !undone.missing.is_empty() {
         println!(
-            "  Close what uses it, then run {} again.",
+            "  Check these locations, then retry {}.",
             strong("hushkey undo")
         );
     }
     for name in &undone.gone {
         println!(
-            "  {} {} is no longer in the vault, so hushkey:{name} still stands in its place.",
+            "  {} {} was removed or replaced. Its reference stays in place.",
             careful("Not put back:"),
             key(name)
         );

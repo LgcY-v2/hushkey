@@ -2,13 +2,15 @@
 
 mod account;
 mod judge;
+mod replace;
 pub mod report;
 pub mod slots;
+mod undo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -17,13 +19,21 @@ use crate::helper::{self, Order, Reply};
 use crate::run::NotAllowed;
 use crate::vault::{self, Fail, Rule};
 pub use judge::Kind;
-use slots::{Edit, Reading, apply};
+use replace::write;
+use slots::Reading;
+use undo::Patch;
+pub use undo::{Undone, undo};
 
 /// What stands in a file instead of a key.
 pub const REFERENCE: &str = "hushkey:";
 
 /// The vault as `scan` and `undo` see it.
 pub trait Safe {
+    /// The same pipe identifies the vault to all clients. Tests own their stores.
+    fn pipe(&self) -> Option<&str> {
+        None
+    }
+    fn verify(&mut self, keys: BTreeMap<String, Option<String>>) -> Result<(), Fail>;
     /// Stores a key and returns its name. A value that is already there keeps
     /// its name; a new value under a taken name gets a suffix.
     fn put(&mut self, key: NewKey) -> Result<String, Fail>;
@@ -32,14 +42,49 @@ pub trait Safe {
     fn last_change(&mut self) -> Result<Option<Change>, Fail>;
     /// Asks the person, then returns the real keys of the last change.
     fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail>;
-    /// Forgets the last change, once every file has its keys back.
-    fn put_back(&mut self) -> Result<(), Fail>;
+    fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail>;
 }
 
 /// The vault behind the helper that listens on this pipe.
 pub struct InVault(pub String);
 
+// One scan/undo across clients, including the time spent writing local files.
+// Closing the client (even by force) releases the last handle automatically.
+pub(crate) fn exclusive(pipe: &str) -> Result<OwnedHandle, Fail> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = format!("Global\\Hushkey-move-{}", fingerprint(pipe))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: name is terminated. The handle is used for its lifetime only.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: read immediately on the same thread, before any other Win32 call.
+    let busy = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: CreateMutex returned one owned, non-null handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if busy {
+        return Err(
+            "Another move, undo or key change is in progress. Try again when it finishes.".into(),
+        );
+    }
+    Ok(handle)
+}
+
 impl Safe for InVault {
+    fn pipe(&self) -> Option<&str> {
+        Some(&self.0)
+    }
+    fn verify(&mut self, keys: BTreeMap<String, Option<String>>) -> Result<(), Fail> {
+        match self.ask(Order::Verify { keys })? {
+            Reply::Done => Ok(()),
+            _ => Err(unknown()),
+        }
+    }
+
     fn put(&mut self, key: NewKey) -> Result<String, Fail> {
         let order = Order::Put {
             name: key.name,
@@ -54,23 +99,22 @@ impl Safe for InVault {
     }
 
     fn remember(&mut self, change: &Change) -> Result<(), Fail> {
-        let paths = change.files.iter().map(|file| match &file.source {
-            Source::File { path, .. } => path.display().to_string(),
-            Source::Account(_) => "Variables of your Windows account".to_owned(),
-        });
-        let names: BTreeSet<_> = change.files.iter().flat_map(|f| &f.names).collect();
-        let change = vault::Change {
-            names: names.into_iter().cloned().collect(),
-            files: paths.collect(),
-            details: serde_json::to_string(change)?,
-        };
-        self.ask(Order::Remember { change }).map(|_| ())
+        let change = change.record()?;
+        match self.ask(Order::Remember { change })? {
+            Reply::Done => Ok(()),
+            _ => Err(unknown()),
+        }
     }
 
     fn last_change(&mut self) -> Result<Option<Change>, Fail> {
         match self.ask(Order::LastChange)? {
             Reply::Change(None) => Ok(None),
-            Reply::Change(Some(change)) => Ok(Some(serde_json::from_str(&change.details)?)),
+            Reply::Change(Some(change)) => {
+                let message = "This undo record predates exact edit tracking or is unreadable. The files and record were left alone.";
+                Ok(Some(
+                    serde_json::from_str(&change.details).map_err(|_| message)?,
+                ))
+            }
             _ => Err(unknown()),
         }
     }
@@ -82,8 +126,30 @@ impl Safe for InVault {
         }
     }
 
-    fn put_back(&mut self) -> Result<(), Fail> {
-        self.ask(Order::PutBack).map(drop)
+    fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail> {
+        let id = previous.record()?.id();
+        let remaining = (!remaining.files.is_empty())
+            .then(|| remaining.record())
+            .transpose()?;
+        match self.ask(Order::PutBack { id, remaining })? {
+            Reply::Done => Ok(()),
+            _ => Err(unknown()),
+        }
+    }
+}
+
+impl Change {
+    fn record(&self) -> Result<vault::Change, Fail> {
+        let paths = self.files.iter().map(|file| match &file.source {
+            Source::File { path, .. } => path.display().to_string(),
+            Source::Account(v) => format!("Windows variable {}", v.name),
+        });
+        let names: BTreeSet<_> = self.files.iter().flat_map(|f| f.keys.keys()).collect();
+        Ok(vault::Change {
+            names: names.into_iter().cloned().collect(),
+            files: paths.collect(),
+            details: serde_json::to_string(self)?,
+        })
     }
 }
 
@@ -108,21 +174,23 @@ pub struct NewKey {
     pub provider: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Change {
+    id: String,
     /// Seconds since 1970.
     pub at: u64,
     pub files: Vec<ChangedFile>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChangedFile {
     pub source: Source,
-    pub names: BTreeSet<String>,
-    /// Servers that got `hushkey run` in front.
-    pub wrapped: BTreeSet<String>,
-    /// SHA-256 before the change, to tell whether undo restored every byte.
-    pub before: String,
+    keys: BTreeMap<String, String>,
+    before: String,
+    after: String,
+    edits: Vec<Patch>,
+    context: String,
+    stage: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -134,7 +202,7 @@ pub enum Source {
     },
     /// The variables Windows gives to every program of this user, by the
     /// registry key that holds them.
-    Account(String),
+    Account(account::Variable),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -233,17 +301,46 @@ impl Pc {
         ]
     }
 
-    fn copies(&self) -> Vec<PathBuf> {
-        let named = |folder: PathBuf| {
-            let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-            entries.map(|e| e.path()).filter(|path| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                name.starts_with(".claude.json.")
-            })
-        };
-        named(self.home.clone())
-            .chain(named(self.home.join(".claude/backups")))
-            .collect()
+    /// Scan walks down from a folder. Run visits the project ancestors and
+    /// only the named program's account settings. Read each path once.
+    pub(crate) fn read_files<'a>(
+        &self,
+        folders: impl Iterator<Item = &'a Path>,
+        program: Option<&str>,
+        mut visit: impl FnMut(Option<&str>, PathBuf, Format, Reading, String),
+    ) -> Vec<(PathBuf, String)> {
+        let mut unread = vec![];
+        let mut files = BTreeMap::new();
+        for folder in folders {
+            for (path, format) in project_files(folder, program.is_none(), &mut unread) {
+                files.insert(path, (None, format));
+            }
+        }
+        let program = program.map(|p| Path::new(p).file_stem().unwrap_or_default());
+        for (agent, path, format) in self.agents() {
+            let command = match agent {
+                "Claude Code" => "claude",
+                "VS Code" => "code",
+                other => other,
+            };
+            if program.is_some_and(|p| !p.eq_ignore_ascii_case(command)) {
+                continue;
+            }
+            match path.try_exists() {
+                Ok(true) => {
+                    files.insert(path, (Some(agent), format));
+                }
+                Ok(false) => {}
+                Err(error) => unread.push((path, error.to_string())),
+            }
+        }
+        for (path, (agent, format)) in files {
+            match read_file(&path, format) {
+                Ok((reading, text)) => visit(agent, path, format, reading, text),
+                Err(error) => unread.push((path, error.to_string())),
+            }
+        }
+        unread
     }
 
     fn short(&self, path: &Path) -> String {
@@ -258,28 +355,56 @@ impl Pc {
 /// Reads the folder, the agents' settings, and the account's variables.
 pub fn scan(pc: &Pc, folder: &Path) -> Scan {
     let mut scan = Scan::default();
-    let mut files = Vec::new();
-    walk(folder, &mut files);
-    files.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for (path, format) in files {
-        let label = path.strip_prefix(folder).unwrap_or(&path);
-        let label = label.display().to_string();
-        scan.file(Group::Folder, label, path, format);
-    }
-    for (agent, path, format) in pc.agents() {
-        let label = format!("{agent}  {}", pc.short(&path));
-        let known = |p: &Place| matches!(&p.source, Source::File { path: p, .. } if *p == path);
-        if path.is_file() && !scan.places.iter().any(known) {
-            scan.file(Group::Agents, label, path, format);
+    scan.unread = pc.read_files(
+        std::iter::once(folder),
+        None,
+        |agent, path, format, reading, text| {
+            let (group, label) = match agent {
+                Some(agent) => (Group::Agents, format!("{agent}  {}", pc.short(&path))),
+                None => (
+                    Group::Folder,
+                    path.strip_prefix(folder)
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string(),
+                ),
+            };
+            scan.place(group, label, Source::File { path, format }, text, reading);
+        },
+    );
+    match account::read(&pc.variables) {
+        Ok(values) => {
+            for (variable, text) in values {
+                let label = format!("Windows variable {}", variable.name);
+                let reading = variable.reading(&text);
+                scan.place(
+                    Group::Windows,
+                    label,
+                    Source::Account(variable),
+                    text,
+                    reading,
+                );
+            }
         }
+        Err(error) => scan
+            .unread
+            .push((pc.variables.clone().into(), error.to_string())),
     }
-    if let Ok((text, reading)) = account::read(&pc.variables) {
-        let label = "Variables of your Windows account".to_owned();
-        let source = Source::Account(pc.variables.clone());
-        scan.place(Group::Windows, label, source, text, reading);
-    }
-    for path in pc.copies() {
-        scan.copy(pc, path);
+    for folder in [pc.home.clone(), pc.home.join(".claude/backups")] {
+        if folder != pc.home && matches!(folder.try_exists(), Ok(false)) {
+            continue;
+        }
+        let mut errors = Vec::new();
+        for entry in entries(&folder, &mut errors) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".claude.json.")
+            {
+                scan.copy(pc, entry.path());
+            }
+        }
+        scan.unread.extend(errors);
     }
     scan
 }
@@ -301,38 +426,93 @@ const SKIPPED: [&str; 14] = [
     ".tox",
 ];
 
-fn walk(folder: &Path, files: &mut Vec<(PathBuf, Format)>) {
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        // Links are not followed: they can lead out of the folder or in a circle.
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if kind.is_dir() && !SKIPPED.contains(&&*name) {
-            walk(&entry.path(), files);
-        } else if kind.is_file()
-            && let Some(format) = settings_file(&name, folder)
-        {
-            files.push((entry.path(), format));
+fn entries<'a>(
+    folder: &'a Path,
+    unread: &'a mut Vec<(PathBuf, String)>,
+) -> impl Iterator<Item = std::fs::DirEntry> + 'a {
+    let dir = match std::fs::read_dir(folder) {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            unread.push((folder.into(), error.to_string()));
+            None
         }
-    }
+    };
+    dir.into_iter().flatten().filter_map(|entry| match entry {
+        Ok(entry) => Some(entry),
+        Err(error) => {
+            unread.push((folder.into(), error.to_string()));
+            None
+        }
+    })
 }
 
-fn settings_file(name: &str, folder: &Path) -> Option<Format> {
-    let sample = ["example", "sample", "template", "dist"];
-    if name == ".env" || name.starts_with(".env.") {
-        let last = name.rsplit('.').next().unwrap_or_default();
-        return (!sample.contains(&last)).then_some(Format::Env);
+// Scan descends into projects. Run visits each ancestor up to the project root
+// and only its settings directories. Both recognize the same paths.
+const SETTINGS: &[(&str, &str, Format)] = &[
+    (".cursor", "mcp.json", Format::Json),
+    (".vscode", "mcp.json", Format::Json),
+    (".gemini", "settings.json", Format::Json),
+    (".claude", "settings.json", Format::Json),
+    (".claude", "settings.local.json", Format::Json),
+    (".codex", "config.toml", Format::Toml),
+];
+
+fn project_files(
+    folder: &Path,
+    recursive: bool,
+    unread: &mut Vec<(PathBuf, String)>,
+) -> Vec<(PathBuf, Format)> {
+    let mut files = Vec::new();
+    let mut pending = vec![folder.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let inside = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let mut errors = Vec::new();
+        for entry in entries(&dir, &mut errors) {
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    unread.push((entry.path(), error.to_string()));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if kind.is_dir() {
+                if (recursive && !SKIPPED.iter().any(|d| d.eq_ignore_ascii_case(&name)))
+                    || (dir == folder && SETTINGS.iter().any(|(d, _, _)| *d == name))
+                {
+                    pending.push(entry.path());
+                }
+            } else if kind.is_file() {
+                let format = match name.as_str() {
+                    ".mcp.json" => Some(Format::Json),
+                    ".env" => Some(Format::Env),
+                    n if n.starts_with(".env.") => {
+                        let sample = ["example", "sample", "template", "dist"];
+                        (!sample.contains(&n.rsplit('.').next().unwrap_or_default()))
+                            .then_some(Format::Env)
+                    }
+                    _ => SETTINGS
+                        .iter()
+                        .find(|(d, n, _)| *d == inside && *n == name)
+                        .map(|(_, _, f)| *f),
+                };
+                if let Some(format) = format {
+                    files.push((entry.path(), format));
+                }
+            }
+        }
+        unread.extend(errors);
     }
-    let inside = folder.file_name().unwrap_or_default().to_string_lossy();
-    match (&*inside, name) {
-        (_, ".mcp.json") | (".cursor" | ".vscode", "mcp.json") => Some(Format::Json),
-        (".gemini", "settings.json") => Some(Format::Json),
-        (".claude", "settings.json" | "settings.local.json") => Some(Format::Json),
-        (".codex", "config.toml") => Some(Format::Toml),
-        _ => None,
-    }
+    files
+}
+
+fn read_file(path: &Path, format: Format) -> Result<(Reading, String), Fail> {
+    let text = std::fs::read_to_string(path)?;
+    Ok((read(format, &text)?, text))
 }
 
 fn read(format: Format, text: &str) -> Result<Reading, Fail> {
@@ -345,16 +525,6 @@ fn read(format: Format, text: &str) -> Result<Reading, Fail> {
 }
 
 impl Scan {
-    fn file(&mut self, group: Group, label: String, path: PathBuf, format: Format) {
-        let text = std::fs::read_to_string(&path).map_err(Fail::from);
-        match text.and_then(|text| Ok((read(format, &text)?, text))) {
-            Ok((reading, text)) => {
-                self.place(group, label, Source::File { path, format }, text, reading);
-            }
-            Err(error) => self.unread.push((path, error.to_string())),
-        }
-    }
-
     fn place(
         &mut self,
         group: Group,
@@ -412,14 +582,18 @@ impl Scan {
 
     /// Looks in a backup for the keys that were found in the real files.
     fn copy(&mut self, pc: &Pc, path: PathBuf) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.unread.push((path, error.to_string()));
+                return;
+            }
         };
         let mut known = BTreeMap::new();
         for found in self.places.iter().flat_map(|p| &p.found) {
             known.entry(found.secret.as_str()).or_insert(found);
         }
-        let found: Vec<Found> = known
+        let mut found: Vec<Found> = known
             .iter()
             .flat_map(|(secret, first)| {
                 text.match_indices(secret).map(|(at, _)| Found {
@@ -432,6 +606,17 @@ impl Scan {
                 })
             })
             .collect();
+        // A longer value can include a shorter one. Each byte belongs to
+        // at most one match, with the longest prefix taking precedence.
+        found.sort_by_key(|f| (f.at.start, std::cmp::Reverse(f.at.end)));
+        let mut end = 0;
+        found.retain(|f| {
+            if f.at.start < end {
+                return false;
+            }
+            end = f.at.end;
+            true
+        });
         if !found.is_empty() {
             self.places.push(Place {
                 group: Group::Agents,
@@ -475,210 +660,144 @@ pub fn move_keys(
     chosen: impl Fn(&Kind) -> bool,
     now: u64,
 ) -> Result<Moved, Fail> {
-    let mut names: BTreeMap<&str, (String, &Kind)> = BTreeMap::new();
-    for place in &scan.places {
-        for found in place.found.iter().filter(|f| chosen(&f.kind)) {
-            if !names.contains_key(found.secret.as_str()) {
-                let name = safe.put(NewKey {
-                    name: found.name.clone(),
-                    value: found.secret.clone(),
-                    rule: judge::rule(&found.name, &found.kind),
-                    provider: found.kind.provider().map(|p| p.name.clone()),
-                })?;
-                names.insert(&found.secret, (name, &found.kind));
-            }
-        }
-    }
-
+    let _guard = safe.pipe().map(exclusive).transpose()?;
     let mut change = Change {
+        id: vault::random_text(26)?,
         at: now,
         files: Vec::new(),
     };
     let mut writes = Vec::new();
+    let mut names = BTreeMap::new();
+    let mut stored: Vec<(&str, Rule, String)> = vec![];
+    let mut skipped = Vec::new();
+    // A raw backup has no field names. A shared value there is ambiguous
+    // when the person accepted one use and declined another.
+    // Scan appends the backups after all the original fields.
+    let mut declined = BTreeSet::new();
     for place in &scan.places {
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut file = ChangedFile {
-            source: place.source.clone(),
-            names: BTreeSet::new(),
-            wrapped: BTreeSet::new(),
-            before: fingerprint(&place.text),
-        };
+        let copy = matches!(
+            place.source,
+            Source::File {
+                format: Format::Copy,
+                ..
+            }
+        );
+        let mut edits = vec![];
+        let mut keys = BTreeMap::new();
         let mut servers = BTreeSet::new();
         for found in &place.found {
-            let Some((name, _)) = names.get(found.secret.as_str()) else {
+            if !chosen(&found.kind) {
+                declined.insert(found.secret.as_str());
                 continue;
+            }
+            if copy && declined.contains(found.secret.as_str()) {
+                continue;
+            }
+            let rule = judge::rule(&found.name, &found.kind);
+            let name = if let Some((_, _, name)) = stored
+                .iter()
+                .find(|(value, r, _)| *value == found.secret.as_str() && *r == rule)
+            {
+                name.clone()
+            } else {
+                let name = safe.put(NewKey {
+                    name: found.name.clone(),
+                    value: found.secret.clone(),
+                    rule: rule.clone(),
+                    provider: found.kind.provider().map(|p| p.name.clone()),
+                })?;
+                stored.push((&found.secret, rule, name.clone()));
+                name
             };
             edits.push((found.at.clone(), format!("{REFERENCE}{name}")));
-            file.names.insert(name.clone());
+            keys.insert(name.clone(), fingerprint(&found.secret));
+            names.insert(name, found.kind.clone());
             servers.extend(found.server);
+        }
+        if edits.is_empty() {
+            continue;
         }
         for server in servers.iter().map(|n| &place.reading.servers[*n]) {
             if let Some(command) = server.command.as_ref().filter(|c| !c.is_wrapped()) {
                 edits.extend(command.wrap());
-                file.wrapped.insert(server.name.clone());
             }
         }
-        if !edits.is_empty() {
-            writes.push((place, apply_all(&place.text, edits)));
-            change.files.push(file);
+        match ChangedFile::prepare(place, edits, keys) {
+            Ok((file, text)) => {
+                change.files.push(file);
+                writes.push((place, text));
+            }
+            Err(_) => skipped.push(format!("{} could not be rewritten safely", place.label)),
         }
     }
-    if writes.is_empty() {
-        return Ok(Moved {
-            files: 0,
-            names: BTreeMap::new(),
-            skipped: Vec::new(),
-        });
-    }
-    safe.remember(&change)?;
-
-    let mut skipped = Vec::new();
-    for (place, text) in &writes {
-        if !matches!(write(&place.source, &place.text, text), Ok(true)) {
-            skipped.push(place.label.clone());
+    let mut written = 0;
+    if !writes.is_empty() {
+        safe.remember(&change)?;
+        let mut kept = change.clone();
+        let mut pending = Vec::new();
+        for (file, (place, text)) in kept.files.drain(..).zip(&writes) {
+            let result = write(&file.source, &file.stage, &place.text, text, || {
+                // Only moved keys belong to undo. Verify the other references
+                // in the same file too, without opening their values.
+                let mut expected = BTreeMap::new();
+                let mut check = |value: &str| {
+                    for name in crate::swap::names_in(value) {
+                        expected.insert(name.to_owned(), None);
+                    }
+                };
+                if matches!(
+                    file.source,
+                    Source::File {
+                        format: Format::Copy,
+                        ..
+                    }
+                ) {
+                    check(text);
+                } else {
+                    for slot in &place.reading.slots {
+                        check(&slot.value);
+                    }
+                }
+                expected.extend(file.keys.iter().map(|(k, v)| (k.clone(), Some(v.clone()))));
+                safe.verify(expected)
+            });
+            match result {
+                Ok(true) => {
+                    written += 1;
+                    pending.push(file);
+                }
+                Ok(false) => {
+                    skipped.push(format!("{} changed. Kept the newer version", place.label))
+                }
+                Err(error) => {
+                    skipped.push(format!("{} ({error})", place.label));
+                    // A failed rollback is still undoable. Never drop that record.
+                    if file.needs_undo() {
+                        pending.push(file);
+                    }
+                }
+            }
         }
+        kept.files = pending;
+        if kept.files.len() != change.files.len() {
+            safe.finish(&change, &kept)?;
+        }
+        names.retain(|name, _| kept.files.iter().any(|file| file.keys.contains_key(name)));
     }
-    let names = names.into_values().map(|(name, kind)| (name, kind.clone()));
     Ok(Moved {
-        files: writes.len() - skipped.len(),
-        names: names.collect(),
+        files: written,
+        names,
         skipped,
     })
 }
 
-/// A wrapped command starts where its first argument stands, and that argument
-/// can be a key, so edits at one place keep their order.
-fn apply_all(text: &str, mut edits: Vec<Edit>) -> Zeroizing<String> {
-    edits.sort_by_key(|(at, _)| (at.start, at.end));
-    Zeroizing::new(apply(text, edits))
-}
-
-pub struct Undone {
-    /// Files that are byte for byte what they were.
-    pub same: usize,
-    /// Files that changed since. Only the keys were put back.
-    pub newer: Vec<PathBuf>,
-    pub missing: Vec<PathBuf>,
-    /// Keys that were forgotten since the scan.
-    pub gone: BTreeSet<String>,
-}
-
-/// Puts the keys of the last change back where their names stand now.
-pub fn undo(safe: &mut dyn Safe) -> Result<Option<Undone>, Fail> {
-    let Some(change) = safe.last_change()? else {
-        return Ok(None);
-    };
-    let keys = safe.give_back()?;
-    let names = change.files.iter().flat_map(|file| &file.names);
-    let mut undone = Undone {
-        same: 0,
-        newer: Vec::new(),
-        missing: Vec::new(),
-        gone: names
-            .filter(|&name| keys.iter().all(|(kept, _)| kept != name))
-            .cloned()
-            .collect(),
-    };
-    for file in change.files {
-        let (path, format) = match &file.source {
-            Source::File { path, format } => (path.clone(), *format),
-            Source::Account(key) => (PathBuf::from(key), Format::Copy),
-        };
-        let now = match &file.source {
-            Source::File { path, .. } => std::fs::read_to_string(path).map_err(Fail::from),
-            Source::Account(key) => account::read(key).map(|(text, _)| text),
-        };
-        let Ok(now) = now.map(Zeroizing::new) else {
-            undone.missing.push(path);
-            continue;
-        };
-        let mut edits = Vec::new();
-        for (name, key) in keys.iter().filter(|(name, _)| file.names.contains(name)) {
-            let reference = format!("{REFERENCE}{name}");
-            for (at, _) in now.match_indices(&reference) {
-                let end = at + reference.len();
-                let whole = !now[end..].starts_with(|c: char| is_name(c));
-                if whole {
-                    edits.push((at..end, key.to_string()));
-                }
-            }
-        }
-        let text = Zeroizing::new(apply(&now, edits));
-        let mut unwrap = Vec::new();
-        for server in read(format, &text)?.servers {
-            if file.wrapped.contains(&server.name)
-                && let Some(edits) = server.command.and_then(|c| c.unwrap(&text))
-            {
-                unwrap.extend(edits);
-            }
-        }
-        let text = apply_all(&text, unwrap);
-        if !matches!(write(&file.source, &now, &text), Ok(true)) {
-            undone.missing.push(path);
-        } else if fingerprint(&text) == file.before {
-            undone.same += 1;
-        } else {
-            undone.newer.push(path);
-        }
-    }
-    if undone.missing.is_empty() {
-        safe.put_back()?;
-    }
-    Ok(Some(undone))
-}
-
-pub fn is_name(letter: char) -> bool {
-    letter.is_ascii_alphanumeric() || "_.-".contains(letter)
-}
-
-fn fingerprint(text: &str) -> String {
+pub(crate) fn fingerprint(text: &str) -> String {
     use std::fmt::Write;
     let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     hash.as_ref().iter().fold(String::new(), |mut hex, byte| {
         write!(hex, "{byte:02x}").expect("writing to a string");
         hex
     })
-}
-
-/// Replaces what `old` still describes. False when something else wrote first.
-fn write(source: &Source, old: &str, new: &str) -> Result<bool, Fail> {
-    let path = match source {
-        Source::File { path, .. } => std::fs::canonicalize(path)?,
-        Source::Account(key) => return account::write(key, old, new),
-    };
-    let next = path.with_added_extension("hushkey-new");
-    std::fs::write(&next, new)?;
-    std::fs::File::options()
-        .write(true)
-        .open(&next)?
-        .sync_all()?;
-    let unchanged = std::fs::read_to_string(&path).is_ok_and(|now| now == old);
-    let written = if unchanged {
-        replace(&path, &next).map(|()| true)
-    } else {
-        Ok(false)
-    };
-    // If the file is gone, the new one is the only copy.
-    if !matches!(written, Ok(true)) && path.exists() {
-        std::fs::remove_file(&next).ok();
-    }
-    Ok(written?)
-}
-
-/// A virus scanner or an editor may hold a file for a moment.
-fn replace(path: &Path, next: &Path) -> std::io::Result<()> {
-    for _ in 0..20 {
-        let done = match path.exists() {
-            true => account::replace_file(path, next),
-            // Windows removed the old file and then could not move the new one.
-            false => std::fs::rename(next, path),
-        };
-        if done.is_ok() {
-            return done;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Err(std::io::Error::other("The file is in use."))
 }
 
 #[cfg(test)]

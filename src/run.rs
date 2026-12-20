@@ -8,6 +8,7 @@ use std::process::Command;
 
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
+use crate::scan::{Format, Pc};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{names_in, replace_names};
 use crate::vault::Fail;
@@ -65,12 +66,13 @@ pub fn run(
         )
     })?;
     let folder = std::env::current_dir()?;
-    let mut plan = Plan::new(&folder, args, std::env::vars());
+    let mut plan = Plan::new(&Pc::this()?, name, &folder, args, std::env::vars())?;
+    plan.names.extend(with.iter().cloned());
     plan.leave_sign_in(name, with);
 
     let together = Together::new()?;
     let order = RunOrder {
-        names: plan.names.iter().chain(with).cloned().collect(),
+        names: plan.names.iter().cloned().collect(),
         signs_in: plan.signs_in.iter().cloned().collect(),
         program: program.clone(),
         arguments: args.join(" "),
@@ -176,25 +178,37 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(folder: &Path, args: &[String], env: impl Iterator<Item = (String, String)>) -> Self {
+    fn new(
+        pc: &Pc,
+        program: &str,
+        folder: &Path,
+        args: &[String],
+        env: impl Iterator<Item = (String, String)>,
+    ) -> Result<Self, Fail> {
         let mut plan = Self::default();
         let mut add = |text: &str| {
             plan.names
                 .extend(names_in(text).into_iter().map(String::from))
         };
         let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (path, is_env) in files(folder) {
-            let Ok(text) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            if !is_env {
+        let root = project(folder);
+        let ancestors = folder.ancestors().take_while(|d| d.starts_with(&root));
+        let unread = pc.read_files(ancestors, Some(program), |_, _, format, reading, text| {
+            if format != Format::Env {
                 add(&text);
-                continue;
             }
-            for (name, value) in text.lines().filter_map(variable) {
-                add(value);
-                found.entry(name.into()).or_default().insert(value.into());
+            for slot in reading.slots.into_iter().filter(|s| s.server.is_none()) {
+                add(&slot.value);
+                found.entry(slot.name).or_default().insert(slot.value);
             }
+        });
+        if !unread.is_empty() {
+            return Err(unread
+                .into_iter()
+                .map(|(path, why)| format!("Could not read {}: {why}", path.display()))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into());
         }
         for arg in args {
             add(arg);
@@ -206,7 +220,7 @@ impl Plan {
         found.retain(|_, values| values.len() == 1);
         let only = |(name, values): (_, BTreeSet<_>)| Some((name, values.into_iter().next()?));
         plan.variables = found.into_iter().filter_map(only).collect();
-        plan
+        Ok(plan)
     }
 
     /// An agent with a sign-in of its own must not find a key in its way.
@@ -230,37 +244,6 @@ impl Plan {
     }
 }
 
-/// The files that may name keys, from the folder up to its project, and whether
-/// each one holds variables.
-fn files(folder: &Path) -> Vec<(PathBuf, bool)> {
-    const SETTINGS: [&str; 5] = [
-        ".mcp.json",
-        ".cursor/mcp.json",
-        ".vscode/mcp.json",
-        ".codex/config.toml",
-        ".gemini/settings.json",
-    ];
-    const SAMPLES: [&str; 4] = ["example", "sample", "template", "dist"];
-    const LONGEST: u64 = 1024 * 1024;
-    let project = project(folder);
-    let inside = folder.ancestors().take_while(|f| f.starts_with(&project));
-    let mut files = Vec::new();
-    for folder in inside {
-        files.extend(SETTINGS.iter().map(|name| (folder.join(name), false)));
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let mut parts = name.split('.').skip(2);
-            if (name == ".env" || name.starts_with(".env."))
-                && !parts.any(|part| SAMPLES.contains(&part))
-            {
-                files.push((entry.path(), true));
-            }
-        }
-    }
-    files.retain(|(path, _)| std::fs::metadata(path).is_ok_and(|m| m.len() <= LONGEST));
-    files
-}
-
 /// The nearest folder above with a `.git`, otherwise the folder itself.
 fn project(folder: &Path) -> PathBuf {
     let mut above = folder.ancestors();
@@ -268,26 +251,6 @@ fn project(folder: &Path) -> PathBuf {
         .find(|f| f.join(".git").exists())
         .unwrap_or(folder)
         .to_owned()
-}
-
-/// `NAME=value` from a line of a `.env` file.
-fn variable(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim();
-    let (name, value) = line
-        .strip_prefix("export ")
-        .unwrap_or(line)
-        .split_once('=')?;
-    let (name, value) = (name.trim(), value.trim());
-    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
-    if name.is_empty() || !name.bytes().all(word) {
-        return None;
-    }
-    let quoted = ['"', '\'', '`'].iter().find_map(|quote| {
-        let inner = value.strip_prefix(*quote)?;
-        inner.split_once(*quote).map(|(value, _)| value)
-    });
-    let bare = || value.split(" #").next().unwrap_or_default().trim_end();
-    Some((name, quoted.unwrap_or_else(bare)))
 }
 
 /// A company's certificates, which the person named in these variables, would
@@ -361,7 +324,14 @@ mod tests {
         fn plan(&self, folder: &str, args: &[&str], env: &[(&str, &str)]) -> Plan {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             let env = env.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned()));
-            Plan::new(&self.0.join(folder), &args, env)
+            Plan::new(&self.pc(), "test", &self.0.join(folder), &args, env).unwrap()
+        }
+        fn pc(&self) -> Pc {
+            Pc {
+                home: self.0.join("profile"),
+                app_data: self.0.join("appdata"),
+                variables: String::new(),
+            }
         }
     }
 
@@ -369,6 +339,31 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).ok();
         }
+    }
+
+    #[test]
+    fn run_reads_only_its_agents_account_settings() {
+        let project = Project::new(&[
+            ("project/.env", "A=hushkey:A"),
+            (
+                "profile/.claude/settings.json",
+                r#"{"env":{"B":"hushkey:B"}}"#,
+            ),
+            (
+                "profile/.gemini/settings.json",
+                r#"{"env":{"C":"hushkey:C"}}"#,
+            ),
+        ]);
+        let plan = Plan::new(
+            &project.pc(),
+            "CLAUDE.exe",
+            &project.0.join("project"),
+            &[],
+            std::iter::empty(),
+        )
+        .unwrap();
+        assert_eq!(plan.names, BTreeSet::from(["A".into(), "B".into()]));
+        assert_eq!(plan.variables["B"], "hushkey:B");
     }
 
     #[test]
@@ -382,14 +377,18 @@ mod tests {
             ("# A=1", None),
             ("no value", None),
         ] {
-            assert_eq!(variable(line), want, "{line}");
+            let reading = crate::scan::slots::env(line);
+            let first = reading
+                .slots
+                .first()
+                .map(|slot| (slot.name.as_str(), slot.value.as_str()));
+            assert_eq!(first, want, "{line}");
         }
     }
 
     #[test]
     fn finds_every_name_up_to_the_project() {
         let project = Project::new(&[
-            ("../hushkey-outside/.env", "OUT=hushkey:OUTSIDE"),
             ("shop/.git/HEAD", ""),
             ("shop/.env", "DB=postgres://u:hushkey:DB@host/x\nPLAIN=1"),
             ("shop/.env.example", "X=hushkey:SAMPLE"),
@@ -403,7 +402,6 @@ mod tests {
         assert_eq!(names, ["ARG", "DB", "GITHUB", "MCP", "OPENAI"]);
         assert_eq!(plan.variables["OPENAI_API_KEY"], "hushkey:OPENAI");
         assert_eq!(plan.variables["GH_TOKEN"], "hushkey:GITHUB");
-        std::fs::remove_dir_all(project.0.with_file_name("hushkey-outside")).unwrap();
     }
 
     #[test]
@@ -439,5 +437,24 @@ mod tests {
             .insert("ANTHROPIC_API_KEY".into(), "their own".into());
         own.leave_sign_in("claude", &[]);
         assert!(own.remove.is_empty(), "a value without a name is theirs");
+    }
+
+    #[test]
+    fn run_reads_bom_large_and_claude_settings() {
+        let large = format!("#{}\nLARGE=hushkey:LARGE", " ".repeat(1024 * 1024));
+        let p = Project::new(&[
+            (".env", "\u{feff}FIRST=hushkey:FIRST"),
+            (".env.local", &large),
+            (".claude/settings.json", r#"{"env":{"A":"hushkey:AGENT"}}"#),
+            (
+                ".claude/settings.local.json",
+                r#"{"env":{"B":"hushkey:LOCAL"}}"#,
+            ),
+        ]);
+        let plan = p.plan("", &[], &[]);
+        for name in ["FIRST", "LARGE", "AGENT", "LOCAL"] {
+            assert!(plan.names.contains(name), "{name}");
+        }
+        assert_eq!(plan.variables["FIRST"], "hushkey:FIRST");
     }
 }

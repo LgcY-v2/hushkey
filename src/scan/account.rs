@@ -1,17 +1,18 @@
-//! The variables Windows gives to every program of this user, and replacing a
-//! file in one step.
+//! The variables Windows gives to every program of this user.
 
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM};
-use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+use windows_sys::Win32::Foundation::{
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, INVALID_HANDLE_VALUE, LPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-    RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
+    RegEnumValueW, RegOpenKeyExW, RegOpenKeyTransactedW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetShellWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
@@ -21,11 +22,101 @@ use windows_sys::core::BOOL;
 
 use super::slots::{Reading, Slot};
 use crate::vault::Fail;
+use serde::{Deserialize, Serialize};
 
-struct Variable {
-    name: String,
-    value: String,
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Variable {
+    pub key: String,
+    pub name: String,
     kind: u32,
+    terminator: bool,
+}
+
+impl Variable {
+    pub fn reading(&self, value: &str) -> Reading {
+        Reading {
+            slots: vec![Slot {
+                server: None,
+                name: self.name.clone(),
+                value: value.to_owned(),
+                at: 0..value.len(),
+            }],
+            servers: vec![],
+        }
+    }
+
+    pub fn current(&self) -> Result<String, Fail> {
+        self.get(&open(&self.key, KEY_READ)?)
+    }
+
+    fn get(&self, key: &Key) -> Result<String, Fail> {
+        variables(&self.key, key)?
+            .into_iter()
+            .find(|(var, _)| var == self)
+            .map(|(_, value)| value)
+            .ok_or_else(|| format!("{} was renamed, removed or changed type.", self.name).into())
+    }
+
+    /// The comparison and update share a registry transaction. A competing write
+    /// either goes first or causes a conflict, even if it happens during the read.
+    pub fn write(
+        &self,
+        old: &str,
+        new: &str,
+        verify: impl FnOnce() -> Result<(), Fail>,
+    ) -> Result<bool, Fail> {
+        // SAFETY: all optional arguments are null. The handle is owned here.
+        let transaction = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null()) };
+        if transaction == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: the unique transaction handle is valid until drop, which also
+        // rolls back on early return.
+        let transaction = unsafe { OwnedHandle::from_raw_handle(transaction) };
+        let mut handle = null_mut();
+        // SAFETY: both handles and the terminated path outlive the call.
+        check(unsafe {
+            RegOpenKeyTransactedW(
+                HKEY_CURRENT_USER,
+                wide(&self.key).as_ptr(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                &mut handle,
+                transaction.as_raw_handle(),
+                null(),
+            )
+        })?;
+        let key = Key(handle);
+        if self.get(&key)? != old {
+            return Ok(false);
+        }
+        let mut data = wide(new);
+        if !self.terminator {
+            data.pop();
+        }
+        // SAFETY: size is in bytes and the variable name is terminated.
+        check(unsafe {
+            RegSetValueExW(
+                key.0,
+                wide(&self.name).as_ptr(),
+                0,
+                self.kind,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        })?;
+        // Keep the original value until the vault confirms the write.
+        verify()?;
+        drop(key);
+        // SAFETY: this is the transaction used for the read and write above.
+        if unsafe { CommitTransaction(transaction.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if self.key == "Environment" {
+            tell_explorer();
+        }
+        Ok(true)
+    }
 }
 
 struct Key(HKEY);
@@ -37,54 +128,8 @@ impl Drop for Key {
     }
 }
 
-/// One slot per variable. The text is every value, each ended by a zero, so
-/// the same edits work here as in a file.
-pub fn read(key: &str) -> Result<(String, Reading), Fail> {
-    let mut text = String::new();
-    let mut reading = Reading::default();
-    for variable in variables(key)? {
-        let at = text.len()..text.len() + variable.value.len();
-        text.push_str(&variable.value);
-        text.push('\0');
-        reading.slots.push(Slot {
-            server: None,
-            name: variable.name,
-            value: variable.value,
-            at,
-        });
-    }
-    Ok((text, reading))
-}
-
-/// Writes the values that differ. False when the variables changed meanwhile.
-pub fn write(key: &str, old: &str, new: &str) -> Result<bool, Fail> {
-    let before = variables(key)?;
-    let same: String = before
-        .iter()
-        .flat_map(|v| [v.value.as_str(), "\0"])
-        .collect();
-    if same != old {
-        return Ok(false);
-    }
-    let open = open(key, KEY_SET_VALUE)?;
-    for (variable, value) in before.iter().zip(new.split('\0')) {
-        if variable.value != value {
-            let data = wide(value);
-            // SAFETY: the name is ended by a zero and the size counts its own.
-            check(unsafe {
-                RegSetValueExW(
-                    open.0,
-                    wide(&variable.name).as_ptr(),
-                    0,
-                    variable.kind,
-                    data.as_ptr().cast(),
-                    (data.len() * 2) as u32,
-                )
-            })?;
-        }
-    }
-    tell_explorer();
-    Ok(true)
+pub fn read(key: &str) -> Result<Vec<(Variable, String)>, Fail> {
+    variables(key, &open(key, KEY_READ)?)
 }
 
 /// Explorer gives its variables to the programs it starts. Telling every window
@@ -119,8 +164,7 @@ fn tell_explorer() {
     }
 }
 
-fn variables(key: &str) -> Result<Vec<Variable>, Fail> {
-    let open = open(key, KEY_READ)?;
+fn variables(key: &str, open: &Key) -> Result<Vec<(Variable, String)>, Fail> {
     let mut found = Vec::new();
     for index in 0.. {
         // The limits Windows sets: 16383 letters for a name, 32767 for a variable.
@@ -146,12 +190,27 @@ fn variables(key: &str) -> Result<Vec<Variable>, Fail> {
         }
         check(result)?;
         if kind == REG_SZ || kind == REG_EXPAND_SZ {
-            let text = String::from_utf16_lossy(&data[..size as usize / 2]);
-            found.push(Variable {
-                name: String::from_utf16_lossy(&name[..name_size as usize]),
-                value: text.trim_end_matches('\0').to_owned(),
-                kind,
-            });
+            let name = String::from_utf16(&name[..name_size as usize])?;
+            if !size.is_multiple_of(2) {
+                return Err(format!("Invalid size for {name}.").into());
+            }
+            let mut value = String::from_utf16(&data[..size as usize / 2])?;
+            let terminator = value.ends_with('\0');
+            if terminator {
+                value.pop();
+            }
+            if value.contains('\0') {
+                return Err(format!("Embedded zero in {name}.").into());
+            }
+            found.push((
+                Variable {
+                    key: key.to_owned(),
+                    name,
+                    kind,
+                    terminator,
+                },
+                value,
+            ));
         }
     }
     Ok(found)
@@ -162,25 +221,6 @@ fn open(key: &str, access: u32) -> io::Result<Key> {
     // SAFETY: the name is ended by a zero and `open` receives the handle.
     check(unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(key).as_ptr(), 0, access, &mut open) })?;
     Ok(Key(open))
-}
-
-/// Swaps in the new file and keeps the old one's permissions and attributes.
-pub fn replace_file(path: &Path, next: &Path) -> io::Result<()> {
-    // SAFETY: both paths are ended by a zero. No backup is asked for.
-    let done = unsafe {
-        ReplaceFileW(
-            wide(path).as_ptr(),
-            wide(next).as_ptr(),
-            null(),
-            REPLACEFILE_IGNORE_MERGE_ERRORS,
-            null(),
-            null(),
-        )
-    };
-    if done == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn check(result: u32) -> io::Result<()> {

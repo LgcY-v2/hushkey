@@ -63,11 +63,18 @@ impl Fake {
 struct Memory {
     keys: Vec<(String, Zeroizing<String>, Rule)>,
     change: Option<String>,
+    lose_key: bool,
+    interrupt: bool,
+    full: bool,
 }
 
 impl Safe for Memory {
     fn put(&mut self, key: NewKey) -> Result<String, Fail> {
-        if let Some((name, ..)) = self.keys.iter().find(|(_, value, _)| *value == key.value) {
+        if let Some((name, ..)) = self
+            .keys
+            .iter()
+            .find(|(_, value, rule)| *value == key.value && *rule == key.rule)
+        {
             return Ok(name.clone());
         }
         let mut name = key.name.clone();
@@ -93,8 +100,32 @@ impl Safe for Memory {
             .map(|(name, value, _)| (name.clone(), value.clone()))
             .collect())
     }
-    fn put_back(&mut self) -> Result<(), Fail> {
-        self.change = None;
+    fn verify(&mut self, keys: BTreeMap<String, Option<String>>) -> Result<(), Fail> {
+        if self.interrupt {
+            panic!("terminal closed after replacement");
+        }
+        if self.lose_key {
+            self.keys.clear();
+        }
+        for (name, digest) in keys {
+            if !self
+                .keys
+                .iter()
+                .any(|(n, v, _)| *n == name && digest.as_ref().is_none_or(|d| *d == fingerprint(v)))
+            {
+                return Err("A key is missing.".into());
+            }
+        }
+        Ok(())
+    }
+    fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail> {
+        if self.full && remaining.files.is_empty() {
+            return Err(std::io::Error::from_raw_os_error(112).into());
+        }
+        if self.change.as_deref() == Some(&serde_json::to_string(previous)?) {
+            self.change =
+                (!remaining.files.is_empty()).then(|| serde_json::to_string(remaining).unwrap());
+        }
         Ok(())
     }
 }
@@ -117,7 +148,16 @@ fn a_file_in_use_waits_for_the_next_undo() {
 
     std::fs::write(&path, "KEY=hushkey:KEY\n").unwrap();
     let busy = held();
-    assert!(write(&source, "KEY=hushkey:KEY\n", "KEY=real\n").is_err());
+    assert!(
+        write(
+            &source,
+            "busy",
+            "KEY=hushkey:KEY\n",
+            "KEY=real\n",
+            || Ok(())
+        )
+        .is_err()
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=hushkey:KEY\n");
     assert_eq!(
         std::fs::read_dir(&folder).unwrap().count(),
@@ -129,15 +169,19 @@ fn a_file_in_use_waits_for_the_next_undo() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         drop(busy);
     });
-    assert!(write(&source, "KEY=hushkey:KEY\n", "KEY=real\n").unwrap());
+    assert!(
+        write(
+            &source,
+            "busy",
+            "KEY=hushkey:KEY\n",
+            "KEY=real\n",
+            || Ok(())
+        )
+        .unwrap()
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=real\n");
     release.join().unwrap();
 
-    // Windows can lose the old file halfway. The new one then takes its place.
-    let next = path.with_added_extension("hushkey-new");
-    std::fs::rename(&path, &next).unwrap();
-    replace(&path, &next).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=real\n");
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -214,7 +258,11 @@ fn moves_every_key_and_puts_back_every_byte() {
     assert_eq!(moved.files, 8);
 
     let after = fake.files();
-    let (variables, _) = account::read(&fake.pc.variables).unwrap();
+    let variables: String = account::read(&fake.pc.variables)
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
     for secret in secrets {
         assert!(
             after
@@ -256,7 +304,11 @@ fn moves_every_key_and_puts_back_every_byte() {
         claude.replace("\"numStartups\":1", "\"numStartups\":2"),
     );
     assert_eq!(fake.files(), expected);
-    let (variables, _) = account::read(&fake.pc.variables).unwrap();
+    let variables: String = account::read(&fake.pc.variables)
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
     assert!(variables.contains(&account));
     assert!(undo(&mut safe).unwrap().is_none());
 }
@@ -329,4 +381,331 @@ fn show() {
     )
     .unwrap();
     report::print_moved(&moved, found.keys().len(), 0);
+}
+
+fn one_key(fake: &Fake) -> (PathBuf, String) {
+    let text = format!("OPENAI_API_KEY={}\n", random(&["sk", "-proj-"], 40));
+    (fake.write("code/.env", &text), text)
+}
+
+fn move_all(fake: &Fake, safe: &mut Memory) -> Moved {
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    move_keys(&found, safe, |_| true, 1).unwrap()
+}
+
+#[test]
+fn staging_leaves_a_neighbours_file_alone() {
+    let fake = Fake::new();
+    one_key(&fake);
+    let sibling = fake.write("code/.env.hushkey-new", "other work");
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).files, 1);
+    undo(&mut safe).unwrap();
+    assert_eq!(std::fs::read_to_string(sibling).unwrap(), "other work");
+}
+
+#[test]
+fn a_missing_key_rolls_back_the_file() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    let mut safe = Memory {
+        lose_key: true,
+        ..Memory::default()
+    };
+    let moved = move_all(&fake, &mut safe);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    assert_eq!((moved.files, moved.skipped.len()), (0, 1));
+}
+
+#[test]
+fn undo_only_restores_its_own_occurrence() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    let extra = "# hushkey:OPENAI_API_KEY\nOTHER=hushkey:OPENAI_API_KEY\n";
+    std::fs::write(
+        &path,
+        format!("OPENAI_API_KEY=hushkey:OPENAI_API_KEY\n{extra}"),
+    )
+    .unwrap();
+    let restored = undo(&mut safe).unwrap().unwrap();
+    assert_eq!(restored.newer, std::slice::from_ref(&path));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old + extra);
+}
+
+#[test]
+fn a_forgotten_or_rotated_key_stays_pending() {
+    for forget in [false, true] {
+        let fake = Fake::new();
+        let (path, _) = one_key(&fake);
+        let mut safe = Memory::default();
+        move_all(&fake, &mut safe);
+        let moved = std::fs::read(&path).unwrap();
+        if forget {
+            safe.keys.clear();
+        } else {
+            safe.keys[0].1 = random(&[], 40).into();
+        }
+        let undone = undo(&mut safe).unwrap().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), moved);
+        assert!(undone.gone.contains("OPENAI_API_KEY"));
+        assert!(safe.change.is_some());
+    }
+}
+
+#[test]
+fn a_renamed_windows_variable_is_not_the_original() {
+    let fake = Fake::new();
+    let key = &fake.pc.variables;
+    let value = random(&["tv", "ly-"], 32);
+    account::tests::create(key, &[("TAVILY_API_KEY", &value)]);
+    let found = scan(&fake.pc, &fake.pc.home);
+    assert_eq!(found.keys().len(), 1);
+    account::tests::remove(key);
+    account::tests::create(key, &[("SOMETHING_ELSE", &value)]);
+    let moved = move_keys(&found, &mut Memory::default(), |_| true, 1).unwrap();
+    assert_eq!((moved.files, moved.skipped.len()), (0, 1));
+}
+
+#[test]
+fn wrappers_round_trip_inline_tables_and_absent_args() {
+    let fake = Fake::new();
+    let key = random(&["sk", "-proj-"], 40);
+    let path = fake.write(
+        "code/.codex/config.toml",
+        &format!("[mcp_servers]\r\na = {{command='npx', env={{OPENAI_API_KEY='{key}'}}}}\r\n"),
+    );
+    fake.write(
+        "code/.mcp.json",
+        &format!(
+            r#"{{"mcpServers":{{"a":{{"command":"node","env":{{"OPENAI_API_KEY":"{key}"}}}}}}}}"#
+        ),
+    );
+    let before = fake.files();
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).files, 2);
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(
+        slots::toml(&text).unwrap().servers[0]
+            .command
+            .as_ref()
+            .unwrap()
+            .is_wrapped()
+    );
+    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 2);
+    assert_eq!(before, fake.files());
+}
+
+#[test]
+fn a_declined_equal_password_stays_in_the_url() {
+    let fake = Fake::new();
+    let key = random(&["sk", "-proj-"], 40);
+    let url = format!("DATABASE_URL=postgres://x:{key}@db.invalid/s\n");
+    let path = fake.write("code/.env", &format!("OPENAI_API_KEY={key}\n{url}"));
+    let backup = fake.write(".claude.json.backup.1", &url);
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert_eq!(found.places[0].found.len(), 2);
+    let mut safe = Memory::default();
+    move_keys(&found, &mut safe, |k| matches!(k, Kind::StandIn { .. }), 1).unwrap();
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), url);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("OPENAI_API_KEY=hushkey:OPENAI_API_KEY\n{url}")
+    );
+}
+
+#[test]
+fn overlapping_backup_matches_never_slice_backwards() {
+    let fake = Fake::new();
+    let key = random(&["sk", "-proj-"], 40);
+    fake.write(
+        "code/.env",
+        &format!("OPENAI_API_KEY={key}\nOTHER_API_KEY={key}2\n"),
+    );
+    let copy = fake.write(".claude.json.backup.1", &format!("{key}2"));
+    let before = fake.files();
+    let mut safe = Memory::default();
+    let moved = move_all(&fake, &mut safe);
+    assert_eq!(moved.files, 2);
+    assert_eq!(
+        std::fs::read_to_string(copy).unwrap(),
+        "hushkey:OTHER_API_KEY"
+    );
+    undo(&mut safe).unwrap();
+    assert_eq!(before, fake.files());
+}
+
+#[test]
+fn unread_locations_are_named() {
+    let fake = Fake::new();
+    let folder = fake.pc.home.join("absent");
+    assert_ne!(
+        report::scan_at(&fake.pc, &folder, true, &mut Memory::default()).unwrap(),
+        0
+    );
+    let backup = fake.write(".claude.json.backup.1", "");
+    std::fs::write(&backup, [0xff]).unwrap();
+    let found = scan(&fake.pc, &folder);
+    for path in [folder, backup, PathBuf::from(&fake.pc.variables)] {
+        assert!(
+            found.unread.iter().any(|(p, _)| p == &path),
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn interrupted_move_resumes_from_the_displaced_file() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    fake.write("code/.env.local", &old);
+    let before = fake.files();
+    let mut safe = Memory {
+        interrupt: true,
+        ..Memory::default()
+    };
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| move_all(&fake, &mut safe)));
+    assert!(result.is_err());
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), old);
+    let record = safe.last_change().unwrap().unwrap();
+    assert_eq!(record.files.len(), 2);
+    assert!(
+        !safe
+            .change
+            .as_ref()
+            .unwrap()
+            .contains(old.trim_end().split_once('=').unwrap().1)
+    );
+    for staged in [None, Some("old"), Some("new")] {
+        if let Some(name) = staged {
+            // The first pass simulated a crash after the swap. Now simulate
+            // Windows moving the old file aside but not installing the new one.
+            let stage = &record.files[0].stage;
+            let dir = path.with_file_name(format!(".hushkey-{stage}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::rename(&path, dir.join(name)).unwrap();
+            safe.change = Some(serde_json::to_string(&record).unwrap());
+        }
+        let restored = undo(&mut safe).unwrap().unwrap();
+        assert_eq!(restored.same, 2);
+        assert_eq!(fake.files(), before);
+        assert!(undo(&mut safe).unwrap().is_none());
+    }
+}
+
+#[test]
+fn interrupted_undo_can_finish_after_a_full_disk() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    safe.full = true;
+    assert!(undo(&mut safe).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    safe.full = false;
+    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert!(undo(&mut safe).unwrap().is_none());
+}
+
+#[test]
+fn changed_fields_stay_pending_without_revisiting_restored_files() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    let second = fake.write("code/.env.local", &old);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    let reference = std::fs::read_to_string(&second).unwrap();
+    let renamed = reference.replacen("OPENAI_API_KEY", "ANOTHER_SECRET", 1);
+    std::fs::write(&second, &renamed).unwrap();
+    let undo1 = undo(&mut safe).unwrap().unwrap();
+    assert_eq!(undo1.same, 1);
+    assert_eq!(undo1.missing, std::slice::from_ref(&second));
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), renamed);
+    assert_eq!(safe.last_change().unwrap().unwrap().files.len(), 1);
+    std::fs::write(&path, &reference).unwrap();
+    std::fs::write(&second, &reference).unwrap();
+    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), reference);
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), old);
+}
+
+#[test]
+fn a_second_move_or_undo_waits_for_the_client_to_close() {
+    let pipe = random(&[], 26);
+    let guard = exclusive(&pipe).unwrap();
+    let mut safe = InVault(pipe.clone());
+    assert!(
+        undo(&mut safe)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("in progress")
+    );
+    assert!(move_keys(&Scan::default(), &mut safe, |_| true, 1).is_err());
+    drop(guard);
+    exclusive(&pipe).unwrap();
+}
+
+#[test]
+fn a_retry_recognizes_restored_bytes_with_a_later_comment() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    let comment = "# a later note about hushkey:OPENAI_API_KEY\n";
+    let moved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, moved + comment).unwrap();
+    safe.full = true;
+    assert!(undo(&mut safe).is_err());
+    safe.full = false;
+    assert!(undo(&mut safe).unwrap().unwrap().missing.is_empty());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old + comment);
+    assert!(safe.change.is_none());
+}
+
+#[test]
+fn existing_missing_references_also_roll_back_the_move() {
+    let fake = Fake::new();
+    let (path, old) = one_key(&fake);
+    let text = format!("{old}OTHER=hushkey:MISSING\n");
+    std::fs::write(&path, &text).unwrap();
+    let mut safe = Memory::default();
+    let moved = move_all(&fake, &mut safe);
+    assert_eq!((moved.files, moved.skipped.len()), (0, 1));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    assert!(safe.change.is_none());
+}
+
+#[test]
+fn duplicate_assignments_are_ambiguous_even_at_the_old_offset() {
+    let fake = Fake::new();
+    let (path, _) = one_key(&fake);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    let text = std::fs::read_to_string(&path).unwrap().repeat(2);
+    std::fs::write(&path, &text).unwrap();
+    let result = undo(&mut safe).unwrap().unwrap();
+    assert_eq!(result.missing, std::slice::from_ref(&path));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    assert!(safe.change.is_some());
+}
+
+#[test]
+fn failed_verification_rolls_back_a_windows_variable() {
+    let fake = Fake::new();
+    let key = &fake.pc.variables;
+    let value = random(&["tv", "ly-"], 32);
+    account::tests::create(key, &[("TAVILY_API_KEY", &value)]);
+    let before = account::read(key).unwrap();
+    let mut safe = Memory {
+        lose_key: true,
+        ..Memory::default()
+    };
+    let moved = move_all(&fake, &mut safe);
+    assert_eq!((moved.files, moved.skipped.len()), (0, 1));
+    assert_eq!(account::read(key).unwrap(), before);
+    assert!(safe.change.is_none());
 }
