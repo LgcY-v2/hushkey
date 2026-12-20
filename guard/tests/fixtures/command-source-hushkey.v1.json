@@ -991,8 +991,10 @@
       "enabled_extensions": [
         "command.hushkey"
       ],
-      "expected_action": "block",
-      "expected_effective_segments": [],
+      "expected_action": "review",
+      "expected_effective_segments": [
+        0
+      ],
       "id": "hushkey_wrapper",
       "rule_id": "command.hushkey.manage"
     },

@@ -94,16 +94,15 @@ pub(super) fn scan_at(
     ))
 }
 
-/// How many keys stand in plain text after a move. None if a file cannot be read that
-/// could be read before, because then nobody knows.
+/// How many keys stand in plain text after a move. None if nobody knows: a file cannot
+/// be read that could be read before, or one that cannot be read is all that is left.
 pub(super) fn still_open(before: &Scan, after: &Scan, copies: &Copies) -> Option<usize> {
-    let was_unread = |path| before.unread.iter().any(|(known, _)| known == path);
-    if !after.unread.iter().all(|(path, _)| was_unread(path)) {
-        return None;
-    }
     let mut left = after.keys();
     left.extend(copies.values().flat_map(BTreeMap::values));
-    Some(left.len())
+    let was_unread = |path| before.unread.iter().any(|(known, _)| known == path);
+    let mut unread = after.unread.iter();
+    let is_known = unread.all(|(path, _)| !left.is_empty() && was_unread(path));
+    is_known.then_some(left.len())
 }
 
 fn ask(question: &str, note: &str, enter_means_yes: bool) -> Result<bool, Fail> {

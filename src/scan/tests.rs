@@ -337,8 +337,8 @@ fn leaves_a_file_alone_that_changed_in_the_meantime() {
 #[test]
 fn the_number_of_open_keys_is_unknown_once_a_file_cannot_be_read() {
     let fake = Fake::new();
-    let (path, _) = one_key(&fake);
-    fake.write("code/broken/.mcp.json", "{");
+    account::tests::create(&fake.pc.variables, &[]);
+    let (path, text) = one_key(&fake);
     let look = || scan(&fake.pc, &fake.pc.home.join("code"));
     let before = look();
     let moved = move_keys(&before, &mut Memory::default(), |_| true, 1).unwrap();
@@ -346,6 +346,16 @@ fn the_number_of_open_keys_is_unknown_once_a_file_cannot_be_read() {
     assert_eq!(left(&look()), Some(0));
     std::fs::write(&path, b"OPENAI_API_KEY=\xff").unwrap();
     assert_eq!(left(&look()), None);
+
+    // One that could not be read before either may hold the same key.
+    let broken = fake.write("code/broken/.mcp.json", "{");
+    std::fs::write(&path, text).unwrap();
+    let before = look();
+    let moved = move_keys(&before, &mut Memory::default(), |_| true, 1).unwrap();
+    let left = |after: &Scan| report::still_open(&before, after, &moved.copies(after));
+    assert_eq!((before.unread.len(), left(&look())), (1, None));
+    std::fs::remove_file(broken).unwrap();
+    assert_eq!(left(&look()), Some(0));
 }
 
 /// Someone saves a file between the scan and the move. What it holds then counts.
@@ -358,6 +368,7 @@ fn what_is_left_is_read_after_the_move() {
         ("PORT=1\n", 0),
     ] {
         let fake = Fake::new();
+        account::tests::create(&fake.pc.variables, &[]);
         let (_, text) = one_key(&fake);
         let key = text.trim_end().split_once('=').unwrap().1;
         let other = fake.write("code/.env.local", &text);
