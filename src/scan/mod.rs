@@ -646,6 +646,8 @@ impl Scan {
 
 pub struct Moved {
     pub files: usize,
+    /// MCP servers that now start through `hushkey run`.
+    pub servers: usize,
     pub names: BTreeMap<String, Kind>,
     /// Files that changed while `scan` waited. They still hold their keys.
     pub skipped: Vec<String>,
@@ -717,25 +719,29 @@ pub fn move_keys(
         if edits.is_empty() {
             continue;
         }
-        for server in servers.iter().map(|n| &place.reading.servers[*n]) {
-            if let Some(command) = server.command.as_ref().filter(|c| !c.is_wrapped()) {
-                edits.extend(command.wrap());
-            }
+        let commands = servers.iter().filter_map(|n| {
+            let command = place.reading.servers[*n].command.as_ref();
+            command.filter(|command| !command.is_wrapped())
+        });
+        let mut wrapped = 0;
+        for command in commands {
+            edits.extend(command.wrap());
+            wrapped += 1;
         }
         match ChangedFile::prepare(place, edits, keys) {
             Ok((file, text)) => {
                 change.files.push(file);
-                writes.push((place, text));
+                writes.push((place, text, wrapped));
             }
             Err(_) => skipped.push(format!("{} could not be rewritten safely", place.label)),
         }
     }
-    let mut written = 0;
+    let (mut written, mut started) = (0, 0);
     if !writes.is_empty() {
         safe.remember(&change)?;
         let mut kept = change.clone();
         let mut pending = Vec::new();
-        for (file, (place, text)) in kept.files.drain(..).zip(&writes) {
+        for (file, (place, text, wrapped)) in kept.files.drain(..).zip(&writes) {
             let result = write(&file.source, &file.stage, &place.text, text, || {
                 // Only moved keys belong to undo. Verify the other references
                 // in the same file too, without opening their values.
@@ -764,6 +770,7 @@ pub fn move_keys(
             match result {
                 Ok(true) => {
                     written += 1;
+                    started += wrapped;
                     pending.push(file);
                 }
                 Ok(false) => {
@@ -786,6 +793,7 @@ pub fn move_keys(
     }
     Ok(Moved {
         files: written,
+        servers: started,
         names,
         skipped,
     })

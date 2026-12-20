@@ -233,6 +233,12 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         key(strong(after))
     );
     println!("  files cleaned    {}", strong(moved.files));
+    if moved.servers > 0 {
+        println!(
+            "  MCP servers      {} now start through hushkey run",
+            strong(moved.servers)
+        );
+    }
     println!("  undo             hushkey undo\n");
 
     let named = |test: fn(&Kind) -> bool| -> Vec<&str> {

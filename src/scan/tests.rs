@@ -256,6 +256,8 @@ fn moves_every_key_and_puts_back_every_byte() {
     let moved = move_keys(&first, &mut safe, stays, 1).unwrap();
     assert!(moved.skipped.is_empty());
     assert_eq!(moved.files, 8);
+    // The fourth server is a web address, so nothing starts it.
+    assert_eq!(moved.servers, 3);
 
     let after = fake.files();
     let variables: String = account::read(&fake.pc.variables)
