@@ -1,0 +1,54 @@
+# Hushkey for HOL Guard
+
+The extension asks for review before `scan`, `add`, `run`, `undo`, `forget`, `lock`, or `export`.
+The same rule covers `exec`, `set`, `delete`, missing verbs, and new commands.
+
+`list`, `log`, `prove`, `help`, `-h`, and `--help` skip this rule.
+**Guard can still ask for review.** Its [unknown command policy](https://github.com/hashgraph-online/hol-guard/blob/ec0607ff62e5cc421db303c8e085d399538f6e12/docs/guard/extension-contributions.md#L231-L234) applies separately.
+Approving a command in Guard does not approve a key in Hushkey.
+
+The rule matches direct calls to `hushkey` and `hushkey.exe`. Wrappers have their own rules.
+The read-only paths are prefixes. Keep every suffix read-only or reject it before opening the vault.
+A child program's `--help` does not exempt `hushkey run`.
+
+## Check the contribution
+
+Copy these four files to the same paths in a clean [Guard checkout](https://github.com/hashgraph-online/hol-guard/tree/ec0607ff62e5cc421db303c8e085d399538f6e12).
+
+- [Command source](contributions/command-sources/command.hushkey.json)
+- [Fixture](tests/fixtures/command-source-hushkey.v1.json)
+- [External trust binding](contracts/extensions/trust/command.hushkey.v1.json)
+- [Generated descriptor](contributions/extensions/command.hushkey.json)
+
+From the checkout root, activate a Python environment with `hol-guard 3.62.0`.
+Use the compiler from the checkout for both steps in the [contribution guide](https://github.com/hashgraph-online/hol-guard/blob/ec0607ff62e5cc421db303c8e085d399538f6e12/docs/guard/extensions/contributing.md).
+
+```powershell
+$source = 'contributions/command-sources/command.hushkey.json'
+$fixture = 'tests/fixtures/command-source-hushkey.v1.json'
+cargo +stable build --locked --manifest-path rust/Cargo.toml -p guard-command --bin guard-command-source
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'rust/target' }
+$compiler = (Resolve-Path "$target/debug/guard-command-source.exe").Path
+python scripts/refresh_extension_artifacts.py --check-trust
+python scripts/prepare_extension_contribution.py --check --compiler $compiler --source $source --fixture $fixture
+hol-guard extensions handoff --repo . --source $source --fixture $fixture --compiler $compiler --json
+```
+
+## Installed Guard check
+
+On Windows, the unmodified Guard 3.62.0 catalog returned `NO_MATCH` for both commands after the local runtime finished starting.
+
+```powershell
+hol-guard command explain 'hushkey list'
+hol-guard command explain 'hushkey forget sample'
+```
+
+With this contribution in [Guard main at ec0607f](https://github.com/hashgraph-online/hol-guard/commit/ec0607ff62e5cc421db303c8e085d399538f6e12), all 40 native fixture cases matched.
+The Hushkey rule skipped `list` and requested review for `forget sample`.
+The external trust check and preparation succeeded. The handoff returned the following result.
+
+```json
+{"contributionId":"command.hushkey","readyForPullRequest":true,"targetCommandsExecuted":0}
+```
+
+These checks cover the source and the released catalog separately. No agent was connected.
