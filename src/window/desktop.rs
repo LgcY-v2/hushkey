@@ -595,6 +595,7 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
                 (Sheet::Recovery { .. }, Action::Saved)
                 | (Sheet::Undo { .. }, Action::Restore)
                 | (Sheet::Account { .. }, Action::Account)
+                | (Sheet::Delete { .. }, Action::Delete)
                 | (Sheet::Export { .. }, Action::Export) => return Ok((a, value)),
                 (Sheet::Add { .. }, Action::Add) if !value.is_empty() => return Ok((a, value)),
                 _ => return Ok(no()),

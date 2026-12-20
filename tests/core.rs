@@ -107,6 +107,7 @@ tests! {
     a_key_marked_every_time_asks_every_time
     a_key_that_is_handed_over_needs_a_yes_first
     forgetting_a_key_ends_it_in_open_runs
+    a_key_is_deleted_or_replaced_only_after_a_yes
     names_that_are_missing_are_reported
     an_agent_keeps_its_own_sign_in
     a_program_outside_the_run_gets_nothing
@@ -621,6 +622,33 @@ fn forgetting_a_key_ends_it_in_open_runs() {
         assert_eq!((status(&seen[0]), status(&seen[3])), (200, 403), "{seen:?}");
         assert!(body(&seen[3]).contains("hushkey add OPENAI_API_KEY"));
     });
+}
+
+fn a_key_is_deleted_or_replaced_only_after_a_yes() {
+    let bench = Bench::new();
+    let name = || "OPENAI_API_KEY".to_owned();
+    let replace = || Order::Add {
+        name: name(),
+        value: Some(format!("sk-proj-{}", "n".repeat(40)).into()),
+        random: false,
+        rule: Some(openai()),
+        provider: None,
+    };
+    bench.person.says(Answer::No);
+    for order in [replace(), Order::Forget { name: name() }] {
+        let reply = bench.order(order);
+        assert!(matches!(reply, Ok(Reply::No(_))), "the person said no");
+    }
+    bench.person.says(Answer::Once);
+    bench.simple(json!([get("/v1/json")]));
+    assert_eq!(
+        bench.arrived()[0]["key"],
+        "real",
+        "the old key is still there"
+    );
+    assert!(matches!(bench.order(replace()), Ok(Reply::Done)));
+    bench.simple(json!([get("/v1/json")]));
+    assert_eq!(bench.arrived()[0]["key"], "other");
 }
 
 fn names_that_are_missing_are_reported() {

@@ -116,6 +116,16 @@ fn fixture(name: &str) -> (Sheet, Frame) {
             return (Sheet::Add { add: q.key }, f);
         }
         "export" => return (Sheet::Export { export: q.key }, f),
+        "delete" | "replace" => {
+            let by_new = name == "replace";
+            return (
+                Sheet::Delete {
+                    delete: q.key,
+                    by_new,
+                },
+                f,
+            );
+        }
         _ => unreachable!(),
     }
     if matches!(f.result, Some(Action::Once)) {
@@ -180,6 +190,8 @@ fn run(folder: &Path) -> Result<usize> {
         "add",
         "hidden",
         "export",
+        "delete",
+        "replace",
     ] {
         let (sheet, f) = fixture(name);
         assert!(sheet.valid());

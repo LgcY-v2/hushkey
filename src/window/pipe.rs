@@ -163,6 +163,12 @@ pub fn export(name: &str) -> bool {
         export: name.into(),
     }) == Answer::Once
 }
+pub fn delete(name: &str, by_new: bool) -> bool {
+    answer(Sheet::Delete {
+        delete: name.into(),
+        by_new,
+    }) == Answer::Once
+}
 pub fn add(name: &str) -> Option<Zeroizing<String>> {
     let reply = exchange(&Sheet::Add { add: name.into() }, &|| false)?;
     let value = Zeroizing::new(serde_json::from_slice::<(String,)>(&reply).ok()?.0);
@@ -267,6 +273,7 @@ pub fn serve() -> i32 {
                     Action::Once
                     | Action::Saved
                     | Action::Export
+                    | Action::Delete
                     | Action::Restore
                     | Action::Account => Answer::Once,
                     Action::Project => Answer::Project,

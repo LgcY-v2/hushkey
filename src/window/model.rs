@@ -43,11 +43,26 @@ use zeroize::Zeroize;
 #[serde(untagged, deny_unknown_fields)]
 pub enum Sheet {
     Ask(Question),
-    Recovery { recovery: String },
-    Add { add: String },
-    Export { export: String },
-    Undo { undo: Vec<String> },
-    Account { account_only: bool },
+    Recovery {
+        recovery: String,
+    },
+    Add {
+        add: String,
+    },
+    Export {
+        export: String,
+    },
+    /// `by_new` when another value takes its place.
+    Delete {
+        delete: String,
+        by_new: bool,
+    },
+    Undo {
+        undo: Vec<String>,
+    },
+    Account {
+        account_only: bool,
+    },
 }
 
 impl Drop for Sheet {
@@ -112,6 +127,7 @@ impl Sheet {
             Self::Recovery { recovery } => name(recovery),
             Self::Add { add } => name(add),
             Self::Export { export } => name(export),
+            Self::Delete { delete, .. } => name(delete),
             Self::Undo { undo } => !undo.is_empty() && undo.iter().all(|s| name(s)),
             Self::Account { account_only } => *account_only,
         }
@@ -171,6 +187,10 @@ impl Sheet {
             Self::Export { export } => {
                 format!("Hold Copy to clipboard to export {export}, then use Windows Hello.")
             }
+            Self::Delete { delete, by_new } => match by_new {
+                true => format!("Replace {delete}? Hold Replace key to continue."),
+                false => format!("Delete {delete}? Hold Delete key to continue."),
+            },
         };
         format!(
             "Hushkey. {detail} Click inside the window, then use Tab and Space. Escape cancels."
@@ -188,6 +208,7 @@ pub enum Action {
     Paste,
     Add,
     Export,
+    Delete,
     Restore,
     Account,
 }
@@ -196,7 +217,12 @@ impl Action {
     pub fn hold(self) -> bool {
         matches!(
             self,
-            Self::Once | Self::Project | Self::Export | Self::Restore | Self::Account
+            Self::Once
+                | Self::Project
+                | Self::Export
+                | Self::Delete
+                | Self::Restore
+                | Self::Account
         )
     }
 }
@@ -275,6 +301,13 @@ impl Frame {
             Sheet::Export { .. } => vec![
                 cancel,
                 (Export, "Copy to clipboard", "then Windows Hello".into()),
+            ],
+            Sheet::Delete { by_new, .. } => vec![
+                cancel,
+                match by_new {
+                    true => (Delete, "Replace key", "with the new one".into()),
+                    false => (Delete, "Delete key", "from the vault".into()),
+                },
             ],
             Sheet::Account { .. } => vec![
                 cancel,

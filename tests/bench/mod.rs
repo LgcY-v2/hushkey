@@ -156,6 +156,9 @@ impl Person for Someone {
     fn may_export(&self, _: &str) -> bool {
         self.export
     }
+    fn may_delete(&self, _: &str, _: bool) -> bool {
+        *self.answer.lock().unwrap() == Some(Answer::Once)
+    }
     fn may_put_back(&self, _: &hushkey::vault::Change) -> bool {
         *self.answer.lock().unwrap() == Some(Answer::Once)
     }

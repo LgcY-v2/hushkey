@@ -324,6 +324,12 @@ impl Office {
             } => {
                 check_name(&name)?;
                 vault.create(person)?;
+                // Whoever types the new value into the window sees the name there.
+                let typed = value.is_none() && !random;
+                let replaces = vault.file()?.keys.contains_key(&name);
+                if replaces && !typed && !person.may_delete(&name, true) {
+                    return Ok(Reply::No(format!("{name} stays as it is.")));
+                }
                 let value = match (value, random) {
                     (Some(value), _) => value,
                     (None, true) => random_text(40)?.into(),
@@ -341,6 +347,10 @@ impl Office {
             }
             Order::Forget { name } => {
                 vault.unlock(person)?;
+                let known = vault.file()?.keys.contains_key(&name);
+                if known && !person.may_delete(&name, false) {
+                    return Ok(Reply::No(format!("{name} was not deleted.")));
+                }
                 vault.forget(&name)?;
                 desk.close(&name);
                 Reply::Done

@@ -53,6 +53,10 @@ pub trait Person: Send + Sync {
     fn may_export(&self, _name: &str) -> bool {
         false
     }
+    /// Whether a key may go for good, or give way to a new value.
+    fn may_delete(&self, _name: &str, _by_new: bool) -> bool {
+        false
+    }
     /// Whether real keys may go back into the files of this change.
     fn may_put_back(&self, _change: &Change) -> bool {
         false
@@ -101,6 +105,9 @@ impl Person for AtThisPc {
     }
     fn may_export(&self, name: &str) -> bool {
         window::export(name)
+    }
+    fn may_delete(&self, name: &str, by_new: bool) -> bool {
+        window::delete(name, by_new)
     }
     fn may_put_back(&self, change: &Change) -> bool {
         window::undo(&change.files)

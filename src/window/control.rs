@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn both_timing_boundaries_and_no() {
         let mut c = Control::default();
-        for a in [No, Once, Project, Export, Copy, Paste, Add, Saved] {
+        for a in [No, Once, Project, Export, Delete, Copy, Paste, Add, Saved] {
             assert_eq!(c.press(Device::Mouse, a, 399), None);
             assert!(c.hold.is_none());
         }

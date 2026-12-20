@@ -104,6 +104,8 @@ fn paint(
         Sheet::Add { .. } => "Add a key".into(),
         Sheet::Recovery { .. } => "Recovery".into(),
         Sheet::Export { .. } => "Export".into(),
+        Sheet::Delete { by_new: true, .. } => "Replace".into(),
+        Sheet::Delete { .. } => "Delete".into(),
         Sheet::Account { .. } => "Vault setup".into(),
         Sheet::Undo { .. } => "Undo".into(),
     };
@@ -202,6 +204,21 @@ fn paint(
                 false,
             )?;
             (y, "Hold Copy to clipboard to continue.")
+        }
+        Sheet::Delete { delete, by_new } => {
+            let (title, about, hold) = match by_new {
+                true => (
+                    "Replace this key?",
+                    "The one in the vault now will be gone.",
+                    "Hold Replace key to continue.",
+                ),
+                false => (
+                    "Delete this key?",
+                    "There is no way back.",
+                    "Hold Delete key to continue.",
+                ),
+            };
+            (field(s, t, title, about, delete, false)?, hold)
         }
     };
     let choices = f.choices(sheet);
