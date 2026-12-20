@@ -45,6 +45,8 @@ hushkey run claude
 
 `scan` finds the keys that sit in plain text and moves them into a vault. `run` starts your agent, or anything else, with stand-ins in their place.
 
+The file is not signed yet, so Windows may warn you about it, and Smart App Control can block it.
+
 If you would rather not pipe a script, take `hushkey.exe` from the [latest release](https://github.com/LgcY-v2/hushkey/releases/latest) and put it in a folder on your `PATH`. GitHub builds every release from this repository, and you can check your file:
 
 ```powershell
@@ -153,4 +155,4 @@ How it works inside is in [DESIGN.md](DESIGN.md). What is protected, what is not
 
 Made by [LgcY](https://x.com/raiychuu). [fluffysnaff](https://github.com/fluffysnaff) hardened the first version.
 
-[MIT](LICENSE)
+[MIT](LICENSE). The licenses of everything inside the program are in `THIRD-PARTY.txt` beside each release.

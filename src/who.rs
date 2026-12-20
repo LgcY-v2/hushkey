@@ -112,10 +112,10 @@ impl Process {
         (ok != 0).then(|| u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime))
     }
 
-    /// False when Windows does not say when both began.
+    /// Windows notes a start to 100 nanoseconds. False when it does not say both.
     fn is_older_than(&self, other: &Self) -> bool {
         let both = self.born().zip(other.born());
-        both.is_some_and(|(own, others)| own <= others)
+        both.is_some_and(|(own, others)| own < others)
     }
 }
 
@@ -432,7 +432,7 @@ mod tests {
         let me = Process::open(std::process::id()).unwrap();
         assert_eq!(me.path().unwrap(), std::env::current_exe().unwrap());
         assert!(me.command_line().unwrap().contains("hushkey"));
-        assert!(me.is_older_than(&me));
+        assert!(!me.is_older_than(&me));
     }
 
     #[test]
