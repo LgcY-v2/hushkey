@@ -18,7 +18,7 @@ The helper loads only libraries that Microsoft signed, writes no crash dumps, an
 
 ## What happens to a request
 
-1. `hushkey run` reads the `hushkey:NAME` entries in the folder's `.env` files and agent settings, and asks the helper for a stand-in for each. A stand-in has the public beginning of the key, such as `sk-proj-`, then the word `hushkey`, so that nobody takes it for a real key, and then at least 22 random letters. It is as long as the key, or longer if the key is short.
+1. `hushkey run` reads the `hushkey:NAME` entries in the `.env` files of the project and in the settings of your agents, and asks the helper for a stand-in for each. Variables come only from the folder you are in and those above it, as far as the project goes. From the folders below, it takes the names alone, because a program there reads its own file and sends what stands in it. A stand-in has the public beginning of the key, such as `sk-proj-`, then the word `hushkey`, so that nobody takes it for a real key, and then at least 22 random letters. It is as long as the key, or longer if the key is short.
 2. The helper opens a port on `127.0.0.1` for this run only. It serves two ways in: an HTTPS proxy with a certificate that only this command trusts, and an address for each key, for programs that do not accept that certificate. The address is `HUSHKEY_URL` with the name of the key behind it, and also stands in `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL`. `gh` accepts neither and gets a local socket.
 3. For each connection, the helper asks Windows which process is at the other end, and whether it belongs to this run. Everything a run starts is held in one job object. Windows takes programs from the Microsoft Store out of it, so those count through the program that started them.
 4. The helper swaps the stand-in for the key only if the site, the place in the request (such as `Authorization: Bearer`), and the method are the ones the key is set to. Anything else is refused or passes unchanged, with the stand-in in it.
@@ -72,4 +72,4 @@ Windows gives no way to take its prompt back. When the command behind it ends, t
 | `src/ask.rs`, `src/who.rs`, `src/window/` | Questions, who asks, and the window |
 | `src/scan/`, `providers.toml` | Finding and moving keys, and the known services |
 | `src/prove.rs` | The hostile program |
-| `tests/core.rs` | The promises above, as checks that fail without their protection. [SECURITY.md](SECURITY.md#windows-hello-by-design) says how to check Windows Hello itself |
+| `tests/core.rs`, `src/scan/tests.rs`, and the end of most files | The promises above, as checks that fail without their protection. [SECURITY.md](SECURITY.md#windows-hello-by-design) says how to check Windows Hello itself |
