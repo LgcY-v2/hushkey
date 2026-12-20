@@ -126,7 +126,7 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         ["recover"] => {
             let reply = tell(Order::Recover)?;
             println!(
-                "{} Save the new recovery code from the window.",
+                "{} From now on, only the new recovery code works.",
                 good("The vault is open again.")
             );
             if let Reply::Lost(names) = reply
