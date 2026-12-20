@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use super::judge::Reason;
+use super::moving::Copies;
 use super::{Group, Kind, Moved, Pc, Safe, Scan, Undone, move_keys, scan, undo};
 use crate::vault::Fail;
 use crate::words::{careful, count, good, key, mask, quiet, someone_is_there, strong};
@@ -82,12 +83,9 @@ pub(super) fn scan_at(
         Kind::SignsIn(_) | Kind::SentBy(_) | Kind::Stuck(_) => false,
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let before = found.keys().len();
     let moved = move_keys(&found, safe, chosen, now)?;
     let after = scan(pc, folder);
-    let left = still_open(&found, &after, &moved);
-    let is_rest = !moved.skipped.is_empty() && !after.keys().is_empty();
-    print_moved(&moved, &after.unread, before, left, is_rest);
+    print_moved(&moved, &found, &after);
     Ok(i32::from(
         incomplete
             || after.is_incomplete()
@@ -98,14 +96,13 @@ pub(super) fn scan_at(
 
 /// How many keys stand in plain text after a move. None if a file cannot be read that
 /// could be read before, because then nobody knows.
-pub(super) fn still_open(before: &Scan, after: &Scan, moved: &Moved) -> Option<usize> {
+pub(super) fn still_open(before: &Scan, after: &Scan, copies: &Copies) -> Option<usize> {
     let was_unread = |path| before.unread.iter().any(|(known, _)| known == path);
     if !after.unread.iter().all(|(path, _)| was_unread(path)) {
         return None;
     }
     let mut left = after.keys();
-    let copies = moved.copies.values().flat_map(BTreeMap::values);
-    left.extend(copies.map(|secret| secret.as_str()));
+    left.extend(copies.values().flat_map(BTreeMap::values));
     Some(left.len())
 }
 
@@ -242,13 +239,8 @@ fn describe(kind: &Kind) -> String {
     }
 }
 
-pub(super) fn print_moved(
-    moved: &Moved,
-    unread: &[(PathBuf, String)],
-    before: usize,
-    after: Option<usize>,
-    is_rest: bool,
-) {
+pub(super) fn print_moved(moved: &Moved, before: &Scan, after: &Scan) {
+    let copies = moved.copies(after);
     println!();
     for place in &moved.skipped {
         println!("  {} {place}", careful("Not moved:"));
@@ -259,12 +251,15 @@ pub(super) fn print_moved(
     }
     // A file that is halfway can hold its key in a place that scan does not read.
     if moved.unfinished.is_empty() {
-        let after = match after {
+        let left = match still_open(before, after, &copies) {
             Some(0) => good(strong("0".to_owned())),
             Some(some) => key(strong(some.to_string())),
             None => careful(strong("unknown".to_owned())),
         };
-        println!("  plain text keys  {} -> {after}", strong(before));
+        println!(
+            "  plain text keys  {} -> {left}",
+            strong(before.keys().len())
+        );
     }
     let files = moved.files - moved.variables.len();
     println!("  files cleaned    {}", strong(files));
@@ -284,29 +279,26 @@ pub(super) fn print_moved(
     }
     println!();
 
-    for (path, why) in unread {
+    for (path, why) in &after.unread {
         let path = path.display();
         println!("  {} {path}: {why}", careful("May still hold a key:"));
     }
-    if !unread.is_empty() {
+    if !after.unread.is_empty() {
         println!();
     }
 
-    let unused = moved
-        .stored
-        .iter()
-        .filter(|name| !moved.names.contains_key(*name));
-    let unused: Vec<_> = unused.map(String::as_str).collect();
+    let mut unused: Vec<_> = moved.stored.keys().map(String::as_str).collect();
+    unused.retain(|name| !moved.names.contains_key(*name));
     if !unused.is_empty() {
         let names = unused.join(", ");
         println!(
             "  {} {names}\n",
-            careful("In the vault, but no file names it yet:")
+            careful("In the vault now, though no file was changed for it:")
         );
     }
 
-    for (place, names) in &moved.copies {
-        let names: Vec<_> = names.keys().map(String::as_str).collect();
+    for (place, names) in &copies {
+        let names: Vec<_> = names.keys().copied().collect();
         println!("  {} {place}", careful("Other text still has a key:"));
         println!("  Replace {} at its site.\n", names.join(", "));
     }
@@ -355,7 +347,7 @@ pub(super) fn print_moved(
         }
         println!();
     }
-    if is_rest {
+    if !moved.skipped.is_empty() && !after.keys().is_empty() {
         println!(
             "  To move the rest, run {} again.\n",
             strong("hushkey scan")
@@ -413,24 +405,31 @@ fn print_undone(undone: &Undone) {
     );
 }
 
+/// The lines of both files of the log, newest last.
+pub(super) fn log_lines(home: &Path) -> Result<Vec<String>, Fail> {
+    let mut lines = Vec::new();
+    for file in ["log.old.jsonl", "log.jsonl"] {
+        match std::fs::read(home.join(file)) {
+            Ok(text) => lines.extend(String::from_utf8_lossy(&text).lines().map(str::to_owned)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("The log could not be read: {error}").into()),
+        }
+    }
+    Ok(lines)
+}
+
 /// Who used which key, newest last.
 pub fn log(home: &Path) -> Result<(), Fail> {
     const SHOWN: usize = 40;
-    let text = match std::fs::read(home.join("log.jsonl")) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(format!("The log could not be read: {error}").into()),
-    };
-    let text = String::from_utf8_lossy(&text);
-    let all = text.lines().count();
-    let lines: Vec<_> = text.lines().filter_map(log_line).collect();
-    if all == 0 {
+    let all = log_lines(home)?;
+    let lines: Vec<_> = all.iter().filter_map(|line| log_line(line)).collect();
+    if all.is_empty() {
         println!("\n  No program has asked for a key yet.\n");
         return Ok(());
     }
     println!();
-    if lines.len() < all {
-        let broken = count(all - lines.len(), "line", "lines");
+    if lines.len() < all.len() {
+        let broken = count(all.len() - lines.len(), "line", "lines");
         println!(
             "  {}\n",
             careful(format!("{broken} of the log cannot be read."))

@@ -17,7 +17,8 @@ use crate::window::{self, Answer, Question, Standing};
 
 /// How long a request waits for an answer.
 pub const WAIT: Duration = Duration::from_secs(60);
-/// Two Nos within this time are answered without a window for as long again.
+/// After two Nos within this time, the answer is no without a window, until the first
+/// of them is older than this.
 const QUIET: Duration = Duration::from_secs(600);
 
 /// Everything that needs a person. `AtThisPc` shows the real window and asks
@@ -48,11 +49,11 @@ pub trait Person: Send + Sync {
         Ok(false)
     }
     /// The person types or pastes a secret, such as a new key.
-    fn type_in(&self, _name: &str) -> Option<Zeroizing<String>> {
-        None
+    fn type_in(&self, _name: &str) -> Result<Zeroizing<String>, Fail> {
+        Err(window::CLOSED.into())
     }
-    fn type_code(&self) -> Option<Zeroizing<String>> {
-        None
+    fn type_code(&self) -> Result<Zeroizing<String>, Fail> {
+        Err(window::CLOSED.into())
     }
     /// `then_hello` when Windows Hello asks next.
     fn may_export(&self, _name: &str, _then_hello: bool) -> Result<bool, Fail> {
@@ -97,10 +98,10 @@ impl Person for AtThisPc {
     fn account_only(&self) -> Result<bool, Fail> {
         window::account_only(&self.0)
     }
-    fn type_in(&self, name: &str) -> Option<Zeroizing<String>> {
+    fn type_in(&self, name: &str) -> Result<Zeroizing<String>, Fail> {
         window::add(name, &self.0)
     }
-    fn type_code(&self) -> Option<Zeroizing<String>> {
+    fn type_code(&self) -> Result<Zeroizing<String>, Fail> {
         window::code(&self.0)
     }
     fn may_export(&self, name: &str, then_hello: bool) -> Result<bool, Fail> {

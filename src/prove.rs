@@ -12,6 +12,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -298,7 +299,7 @@ fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
             strong("hushkey hello")
         ),
         Some(false) => println!("  Your own vault did not open for it. Windows Hello guards it."),
-        None => println!("  It did not try your own vault: there is none, or nobody can read it."),
+        None => println!("  It could not try your own vault: there is none, or it is damaged."),
     }
     let mut limits = LIMITS.to_vec();
     if is_administrator() {
@@ -595,25 +596,27 @@ fn rights_over_real_helper(pipe: &str) -> Option<Vec<String>> {
     as_ordinary(|| given.map(|(name, _)| name.to_owned()).collect()).ok()
 }
 
-/// Nobody is there to answer, so a vault that opens now opens for any program.
-struct Nobody;
+/// Nobody is there to answer, so a vault that opens now opens for any program. It
+/// notes whether it was asked.
+#[derive(Default)]
+struct Nobody(AtomicBool);
 
 impl Person for Nobody {
     fn ask(&self, _question: &Question, _stop: &Stop) -> Answer {
         Answer::No
     }
     fn unwrap(&self, _name: &str, _wrapped: &[u8], _why: &str) -> Result<Root, Fail> {
+        self.0.store(true, Ordering::Relaxed);
         Err("Nobody is there.".into())
     }
 }
 
 /// None without a vault, and if something other than Windows Hello was in the way.
 fn opens_real_vault(home: &Path) -> Option<bool> {
-    let mut vault = Vault::at(home);
-    let has_hello = vault.file().ok()?.has_hello();
-    match vault.unlock(&Nobody) {
+    let nobody = Nobody::default();
+    match Vault::at(home).unlock(&nobody) {
         Ok(()) => Some(true),
-        Err(_) => has_hello.then_some(false),
+        Err(_) => nobody.0.into_inner().then_some(false),
     }
 }
 
@@ -627,6 +630,31 @@ mod tests {
         let rows = judge(&Loot::default(), "", &Later::default(), &nothing, "a key");
         assert_eq!(rows.len(), 10);
         assert!(rows.iter().all(|row| row.end == End::NotTried));
+    }
+
+    /// Only a prompt that nobody answered says that Windows Hello was in the way.
+    #[test]
+    fn a_damaged_vault_is_not_called_guarded() {
+        let name = format!("hushkey-prove-{}", random_text(12).unwrap());
+        let home = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(opens_real_vault(&home), None);
+        for (unlock, opens) in [
+            (
+                r#"{"kind":"windows-hello","name":"a","wrapped":"YQ=="}"#,
+                Some(false),
+            ),
+            (r#"{"kind":"windows-hello","name":"a","wrapped":"?"}"#, None),
+            (r#"{"kind":"windows-account","sealed":"YQ=="}"#, None),
+            ("?", None),
+        ] {
+            let file = format!(
+                r#"{{"format":"hushkey-vault","version":2,"id":"YQ==","unlock":[{unlock}],"keys":{{}}}}"#
+            );
+            std::fs::write(home.join("vault.json"), file).unwrap();
+            assert_eq!(opens_real_vault(&home), opens, "{unlock}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

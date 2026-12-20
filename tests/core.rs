@@ -1737,7 +1737,7 @@ fn an_ordinary_copy_has_no_administrator_rights() {
 
 fn a_window_closes_when_nobody_needs_its_answer() {
     let opens: [fn(&dyn Person, &str) -> bool; 3] = [
-        |person, key| person.type_in(key).is_some(),
+        |person, key| person.type_in(key).is_ok(),
         |person, key| person.may_export(key, true).is_ok(),
         |person, key| person.may_delete(key, false).is_ok(),
     ];

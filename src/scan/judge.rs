@@ -204,14 +204,17 @@ pub fn name(slot: &Slot, kind: &Kind) -> String {
         Some(provider) if !usable || slot.name.eq_ignore_ascii_case("authorization") => {
             provider.vars[0].clone()
         }
-        // Behind `://`, only a name in large letters is a reference.
-        _ if usable && *kind == Kind::HandedOver(Reason::InsideAddress) => slot
-            .name
-            .chars()
-            .take(90)
-            .collect::<String>()
-            .to_ascii_uppercase(),
-        _ if usable => slot.name.chars().take(90).collect(),
+        _ if usable => {
+            let mut name: String = slot.name.chars().take(90).collect();
+            // Behind `://`, a reference has large letters, and `_` if it has a number.
+            if *kind == Kind::HandedOver(Reason::InsideAddress) {
+                name.make_ascii_uppercase();
+                if !name.contains('_') && name.contains(|c: char| c.is_ascii_digit()) {
+                    name.push_str("_KEY");
+                }
+            }
+            name
+        }
         _ => "KEY".to_owned(),
     }
 }
@@ -328,15 +331,15 @@ fn secrets_in_sign_in(value: &str, moved: &[Range<usize>]) -> Vec<Range<usize>> 
     let (user, password) = (start..colon, end.min(colon + 1)..end);
 
     let is_key = |user: &str| looks_random(user) && providers::find("", user).is_some();
+    let user = is_key(&value[user.clone()]).then_some(user);
+    let is_user_secret = name.is_some() || user.is_some();
     let is_secret = |password: &str| {
         // What services want there when the user is the key.
-        let is_fixed = ["x", "X", "x-oauth-basic"].contains(&password);
+        let is_fixed = is_user_secret && ["x", "X", "x-oauth-basic"].contains(&password);
         !password.is_empty() && !is_fixed && !is_placeholder(password)
     };
-    let mut all = Vec::new();
-    all.extend(is_key(&value[user.clone()]).then_some(user));
-    all.extend(is_secret(&value[password.clone()]).then_some(password));
-    all
+    let password = is_secret(&value[password.clone()]).then_some(password);
+    user.into_iter().chain(password).collect()
 }
 
 /// `?password=...&apiKey=...` behind an address: where the secrets stand.

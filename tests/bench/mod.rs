@@ -184,12 +184,12 @@ impl Person for Someone {
             false => Ok(self.kept.lock().unwrap()[name].clone()),
         }
     }
-    fn type_in(&self, _: &str) -> Option<Zeroizing<String>> {
+    fn type_in(&self, _: &str) -> Result<Zeroizing<String>, Fail> {
         let stop = self.stop.lock().unwrap().clone();
         self.typing.fetch_add(1, Ordering::SeqCst);
         until(Duration::from_secs(30), || stop.is_set());
         self.typing.fetch_sub(1, Ordering::SeqCst);
-        None
+        Err(hushkey::window::CLOSED.into())
     }
     fn until(&self, stop: &Arc<Stop>) -> Option<Arc<dyn Person>> {
         *self.stop.lock().unwrap() = stop.clone();

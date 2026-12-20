@@ -203,7 +203,18 @@ impl ChangedFile {
         let in_line = |other: &&Reference| other.is_in_line_of(this);
         let earlier: Vec<_> = self.earlier.iter().filter(in_field).collect();
         if earlier.is_empty() {
-            return Whose::Ours;
+            // One that is gone from its own field can have been renamed to this one.
+            let is_gone = |one: &Reference| {
+                let in_its_field = |other: &&Reference| other.is_in_field_of(one);
+                let then = self.earlier.iter().chain(&self.ours).filter(in_its_field);
+                let now = all.iter().copied().filter(in_its_field);
+                one.key == this.key && !all.contains(&one) && now.count() < then.count()
+            };
+            let is_as_written = self.ours.contains(this);
+            return match !is_as_written && self.earlier.iter().any(is_gone) {
+                true => Whose::Unclear,
+                false => Whose::Ours,
+            };
         }
         let now = all.iter().copied().filter(in_field).count();
         if !self.ours.iter().any(|ours| in_field(&ours)) && now <= earlier.len() {

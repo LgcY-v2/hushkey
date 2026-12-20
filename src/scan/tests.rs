@@ -328,7 +328,7 @@ fn leaves_a_file_alone_that_changed_in_the_meantime() {
     std::fs::write(&file, &newer).unwrap();
     let moved = move_keys(&found, &mut Memory::default(), |_| true, 1).unwrap();
     assert_eq!((moved.files, moved.skipped.len()), (0, 1));
-    assert!(moved.names.is_empty() && moved.stored.contains("OPENAI_API_KEY"));
+    assert!(moved.names.is_empty() && moved.stored.contains_key("OPENAI_API_KEY"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
     assert_eq!(fake.files().len(), 1, "no second file stays behind");
 }
@@ -341,9 +341,40 @@ fn the_number_of_open_keys_is_unknown_once_a_file_cannot_be_read() {
     let look = || scan(&fake.pc, &fake.pc.home.join("code"));
     let before = look();
     let moved = move_keys(&before, &mut Memory::default(), |_| true, 1).unwrap();
-    assert_eq!(report::still_open(&before, &look(), &moved), Some(0));
+    let left = |after: &Scan| report::still_open(&before, after, &moved.copies(after));
+    assert_eq!(left(&look()), Some(0));
     std::fs::write(&path, b"OPENAI_API_KEY=\xff").unwrap();
-    assert_eq!(report::still_open(&before, &look(), &moved), None);
+    assert_eq!(left(&look()), None);
+}
+
+/// Someone saves a file between the scan and the move. What it holds then counts.
+#[test]
+fn what_is_left_is_read_after_the_move() {
+    for (now, places) in [
+        ("OPENAI_API_KEY=KEY\n# KEY\n", 0),
+        ("PORT=1\nOPENAI_API_KEY=KEY\n", 0),
+        ("# it was KEY\n", 1),
+        ("PORT=1\n", 0),
+    ] {
+        let fake = Fake::new();
+        let (_, text) = one_key(&fake);
+        let key = text.trim_end().split_once('=').unwrap().1;
+        let other = fake.write("code/.env.local", &text);
+        let look = || scan(&fake.pc, &fake.pc.home.join("code"));
+        let before = look();
+        std::fs::write(&other, now.replace("KEY\n", &format!("{key}\n"))).unwrap();
+        let moved = move_keys(&before, &mut Memory::default(), |_| true, 1).unwrap();
+        assert_eq!((moved.files, moved.skipped.len()), (1, 1));
+        let after = look();
+        let copies = moved.copies(&after);
+        assert_eq!(copies.len(), places, "{now}");
+        let left = usize::from(now.contains("KEY\n"));
+        assert_eq!(
+            report::still_open(&before, &after, &copies),
+            Some(left),
+            "{now}"
+        );
+    }
 }
 
 #[test]
@@ -403,7 +434,8 @@ fn show() {
         1,
     )
     .unwrap();
-    report::print_moved(&moved, &[], found.keys().len(), Some(0), false);
+    let after = scan(&fake.pc, &fake.pc.home.join("code"));
+    report::print_moved(&moved, &found, &after);
 }
 
 fn one_key(fake: &Fake) -> (PathBuf, String) {
@@ -414,6 +446,17 @@ fn one_key(fake: &Fake) -> (PathBuf, String) {
 fn move_all(fake: &Fake, safe: &mut Memory) -> Moved {
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     move_keys(&found, safe, |_| true, 1).unwrap()
+}
+
+/// The places that still hold a moved key, and the names of the keys.
+fn copies(fake: &Fake, moved: &Moved) -> Vec<(String, Vec<String>)> {
+    let after = scan(&fake.pc, &fake.pc.home.join("code"));
+    let copies = moved.copies(&after);
+    let names = |all: BTreeMap<&str, &str>| all.into_keys().map(str::to_owned).collect();
+    let copies = copies.into_iter();
+    copies
+        .map(|(place, all)| (place.to_owned(), names(all)))
+        .collect()
 }
 
 #[test]
@@ -830,7 +873,7 @@ fn a_copy_outside_the_settings_is_named() {
     let chosen = |kind: &Kind| !matches!(kind, Kind::SignsIn(_));
     let moved = move_keys(&found, &mut Memory::default(), chosen, 1).unwrap();
     assert_eq!(moved.files, 2);
-    let copies: Vec<_> = moved.copies.into_iter().collect();
+    let copies = copies(&fake, &moved);
     assert_eq!(copies.len(), 1, "a key that was to stay is no copy");
     assert!(copies[0].0.ends_with(".claude.json"));
     assert_eq!(copies[0].1.len(), 1, "one name for one key");
@@ -1392,13 +1435,9 @@ fn every_place_that_still_holds_a_moved_key_is_named() {
     let moved = move_all(&fake, &mut safe);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("s3cret") && !text.contains(key), "{text}");
-    assert_eq!(moved.copies.len(), 1);
-    assert!(
-        moved
-            .copies
-            .keys()
-            .all(|place| place.contains(".claude.json"))
-    );
+    let copies = copies(&fake, &moved);
+    assert_eq!(copies.len(), 1);
+    assert!(copies[0].0.contains(".claude.json"));
 }
 
 /// Some installers write two zeros at the end of a value.
@@ -1469,6 +1508,10 @@ fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
         (
             ENV,
             "repo_url=https://ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789@github.com/a\n".into(),
+        ),
+        (
+            ENV,
+            "repo2=https://ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789@github.com/a\nDB_PASSWORD=Abcd1234\n".into(),
         ),
         (ENV, "URL=postgres://Abcd1234xy:Abcd1234xy@db/app\n".into()),
         (
@@ -1553,6 +1596,12 @@ fn an_address_with_two_secrets_is_named_and_one_without_is_not() {
     ] {
         let (kind, _) = first(format!("DATABASE_URL={address}\n")).unwrap();
         assert!(matches!(kind, Kind::Stuck(why) if why.contains("two")));
+    }
+    // As a password of a person, these are passwords.
+    for password in ["x", "X", "x-oauth-basic"] {
+        let (kind, count) = first(format!("URL=postgres://shop:{password}@db/app\n")).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(kind, Kind::HandedOver(judge::Reason::InsideAddress));
     }
     // What GitHub wants there when the user is the key.
     let alone = first(format!("REPO=https://{token}:x-oauth-basic@github.com/a\n"));
@@ -1715,6 +1764,10 @@ fn a_broken_log_is_not_an_empty_one() {
     let log = fake.write("log.jsonl", "");
     std::fs::write(&log, b"\xff\xff\n{}\n").unwrap();
     assert!(report::log(&fake.pc.home).is_ok());
+    // The file before this one, which ended in the middle of a line.
+    fake.write("log.old.jsonl", "first\nsecond");
+    let lines = report::log_lines(&fake.pc.home).unwrap();
+    assert_eq!(lines, ["first", "second", "\u{fffd}\u{fffd}", "{}"]);
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir(&log).unwrap();
     assert!(report::log(&fake.pc.home).is_err());
@@ -1760,6 +1813,13 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
                 .map(|line| format!("{line}\n"))
                 .collect(),
             "DB_PASSWORD=Abcdef123\nOTHER=hushkey:DB_PASSWORD\n".to_owned(),
+        ),
+        // The reference from before is gone, and the new one is as the move wrote it.
+        (
+            ENV,
+            two,
+            "DB_PASSWORD=hushkey:DB_PASSWORD\n".to_owned(),
+            "DB_PASSWORD=Abcdef123\n".to_owned(),
         ),
         // A server that is written wrong, in a file that is not.
         (
@@ -1919,8 +1979,8 @@ fn a_backup_that_cannot_change_is_counted() {
     let moved = move_all(&fake, &mut Memory::default());
     read_only(false);
     assert_eq!((moved.files, moved.skipped.len()), (1, 1));
-    let copies = moved.copies.values().flat_map(|names| names.keys());
-    assert_eq!(copies.collect::<Vec<_>>(), ["DB_PASSWORD"]);
+    let copies = copies(&fake, &moved);
+    assert_eq!((copies.len(), &*copies[0].1[0]), (1, "DB_PASSWORD"));
 }
 
 #[test]
@@ -1983,6 +2043,11 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
             "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
             format!("DB_PASSWORD={reference} # kept\n").repeat(2),
         ),
+        // The earlier one has another name now, and the new one another note.
+        (
+            "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
+            format!("RENAMED={reference} # kept\nDB_PASSWORD={reference} # b\n"),
+        ),
     ];
     for (old, left) in cases {
         let (_fake, mut safe, path, _) = moved(ENV, old);
@@ -1991,6 +2056,16 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
         assert!(undone.stay[0].contains("cannot tell"), "{left}");
         assert_eq!(read(&path), left);
     }
+
+    // The one that stands as the move wrote it is clear all the same.
+    let old = "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n";
+    let (_fake, mut safe, path, _) = moved(ENV, old);
+    let left = format!("DB_PASSWORD={reference} # moved\nRENAMED={reference} # kept\n");
+    std::fs::write(&path, &left).unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert_eq!(undone.stay.len(), 1);
+    let restored = format!("DB_PASSWORD=Abcdef123 # moved\nRENAMED={reference} # kept\n");
+    assert_eq!(read(&path), restored);
 }
 
 /// Only its first line would move, and the key would stay.
@@ -2185,7 +2260,7 @@ fn a_password_of_digits_stays_in_a_backup_and_is_named() {
     let backup = r#"{"number":12345678,"text":"12345678"}"#;
     let path = fake.write(".claude.json.backup.1", backup);
     let moved = move_all(&fake, &mut Memory::default());
-    assert_eq!((moved.files, moved.copies.len()), (1, 1));
+    assert_eq!((moved.files, copies(&fake, &moved).len()), (1, 1));
     assert_eq!(read(&path), backup);
 }
 

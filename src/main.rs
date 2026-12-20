@@ -39,7 +39,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "run",
-        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env files and in your agent settings works\n  for the command, until it ends. The project is the folder with .git, or this\n  folder if there is none. A password that only a folder below names does not: start\n  the program that needs it there. --with adds a key that no file names. An agent's\n  own sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add\n  it.\n\n  Ends with the code of the command. If that did not start, it is 77 because you\n  said no, 75 because nobody answered, or 1 for anything else.",
+        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env files and in your agent settings works\n  for the command, until it ends. The project is the folder with .git, or this\n  folder if there is none. A password whose .env file is in a folder below does not:\n  start the program that needs it in that folder. --with adds a key that no file\n  names. An agent's own sign-in key, such as ANTHROPIC_API_KEY for claude, is left\n  out unless you add it.\n\n  Ends with the code of the command. If that did not start, it is 77 because you\n  said no, 75 because nobody answered, or 1 for anything else.",
     ),
     (
         "add",
@@ -63,7 +63,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "lock",
-        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. The next use opens it again, with Windows Hello if\n  the vault has it. Without this, it stays open until you sign out of Windows.",
+        "hushkey lock\n\n  Closes the vault now. Every run loses its keys and its connection, so start\n  your agents again afterwards. A program that got a password as it is keeps it.\n  The next use opens the vault again, with Windows Hello if it has that. Without\n  this, it stays open until you sign out of Windows.",
     ),
     (
         "forget",

@@ -138,6 +138,7 @@ pub fn show(question: Question, stop: &Stop) -> Answer {
 
 /// The text for `Answer::NotShown`.
 pub const NOT_SHOWN: &str = "Hushkey could not show its window, so nobody was asked. Try again.";
+pub const CLOSED: &str = "Nothing was changed, because the window was closed.";
 
 /// A yes or a no, or why nobody was asked.
 type Confirmed = std::result::Result<bool, Fail>;
@@ -172,16 +173,31 @@ pub fn delete(name: &str, by_new: bool, stop: &Stop) -> Confirmed {
     };
     confirmed(sheet, stop)
 }
-pub fn add(name: &str, stop: &Stop) -> Option<Zeroizing<String>> {
+pub fn add(name: &str, stop: &Stop) -> Typed {
     typed(&Sheet::Add { add: name.into() }, stop)
 }
-pub fn code(stop: &Stop) -> Option<Zeroizing<String>> {
+pub fn code(stop: &Stop) -> Typed {
     typed(&Sheet::Code { enter_code: true }, stop)
 }
-fn typed(sheet: &Sheet, stop: &Stop) -> Option<Zeroizing<String>> {
-    let reply = exchange(sheet, stop)?;
-    let value = Zeroizing::new(serde_json::from_slice::<(String,)>(&reply).ok()?.0);
-    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
+
+/// What the person typed, or why there is nothing.
+type Typed = std::result::Result<Zeroizing<String>, Fail>;
+
+fn typed(sheet: &Sheet, stop: &Stop) -> Typed {
+    what_was_typed(&exchange(sheet, stop).ok_or(NOT_SHOWN)?)
+}
+
+fn what_was_typed(reply: &[u8]) -> Typed {
+    if let Ok((value,)) = serde_json::from_slice(reply) {
+        let value = Zeroizing::<String>::new(value);
+        if !value.is_empty() && !value.chars().any(char::is_control) {
+            return Ok(value);
+        }
+    }
+    match serde_json::from_slice(reply) {
+        Ok(Answer::NotShown) => Err(NOT_SHOWN.into()),
+        _ => Err(CLOSED.into()),
+    }
 }
 
 fn creator(pipe: HANDLE) -> Result<u32> {
@@ -292,6 +308,19 @@ pub fn serve() -> i32 {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_window_that_did_not_open_was_not_closed() {
+        assert_eq!(*what_was_typed(br#"["a key"]"#).unwrap(), "a key");
+        for (reply, why) in [
+            (&br#""not-shown""#[..], NOT_SHOWN),
+            (br#""dismiss""#, CLOSED),
+            (br#"[""]"#, CLOSED),
+            (br#"["a\nkey"]"#, CLOSED),
+        ] {
+            assert_eq!(what_was_typed(reply).unwrap_err().to_string(), why);
+        }
+    }
 
     #[test]
     fn rejects_partial_second_or_oversized_lines() {

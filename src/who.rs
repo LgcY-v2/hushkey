@@ -396,13 +396,14 @@ pub fn is_visible(c: char) -> bool {
         | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
-/// A text with the other letters as their number, such as `\u{200d}` in `👩‍💻`.
+/// A text with the other letters as their number, such as `[U+200D]` in `👩‍💻`. A
+/// backslash there would look like a folder.
 pub fn visible(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         match is_visible(c) {
             true => out.push(c),
-            false => out.extend(c.escape_unicode()),
+            false => out.push_str(&format!("[U+{:04X}]", u32::from(c))),
         }
     }
     out
@@ -561,7 +562,7 @@ mod tests {
             ("x sk-proj-abcdefgh12345678", "•••"),
             ("x 8f14e45fceea167a5a36dedd4bea2543", "•••"),
             ("x hushkey:OPENAI_API_KEY", "hushkey:OPENAI_API_KEY"),
-            ("x a\u{202e}b\u{7}c\nd", "a\\u{202e}b\\u{7}c d"),
+            ("x a\u{202e}b\u{7}c\nd", "a[U+202E]b[U+0007]c d"),
         ] {
             assert_eq!(shown_arguments(without_program(line)), want, "{line}");
         }

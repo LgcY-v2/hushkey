@@ -715,8 +715,7 @@ impl Vault {
     }
 }
 
-/// Makes Windows Hello and a recovery code the only ways in, and saves that. An
-/// older code works until then.
+/// Opens the vault with Windows Hello if it has that, else with the Windows account.
 fn ask_for_root(file: &File, why: &str, person: &dyn Person) -> Result<Root, Fail> {
     let hello = file.unlock.iter().find_map(|u| match u {
         Unlock::WindowsHello(w) => Some(w),
@@ -745,6 +744,8 @@ fn unwrap(lock: &Wrapped, why: &str, way_out: &str, person: &dyn Person) -> Resu
     })
 }
 
+/// Makes Windows Hello and a recovery code the only ways in, and saves that. An
+/// older code works until then.
 fn lock_with_hello(
     file: &mut File,
     root: &Root,

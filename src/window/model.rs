@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn a_folder_with_an_invisible_letter_is_shown() {
         let path = "C:\\Work\\👩\u{200d}💻\\.env";
-        let shown = "C:\\Work\\👩\\u{200d}💻\\.env";
+        let shown = "C:\\Work\\👩[U+200D]💻\\.env";
         let Sheet::Undo { undo } = &Sheet::undo(&[path.into()]) else {
             panic!("another sheet");
         };

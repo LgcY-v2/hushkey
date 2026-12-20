@@ -169,7 +169,9 @@ fn settings(
         set("GIT_CONFIG_COUNT", (n + 1).to_string());
     }
     for (name, address) in &opened.addresses {
-        if std::env::var_os(name).is_none() && !plan.variables.contains_key(name) {
+        let mut from_files = plan.variables.keys().chain(plan.unsure.keys());
+        let is_set = from_files.any(|set| set.eq_ignore_ascii_case(name));
+        if !is_set && std::env::var_os(name).is_none() {
             set(name, address.clone());
         }
     }
@@ -238,6 +240,12 @@ impl Plan {
         };
         let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut quoted = BTreeSet::new();
+        // For Windows, names in other letters are the same variable.
+        let mut spellings = BTreeMap::new();
+        let mut first_spelling = |name: String| -> String {
+            let spelling = spellings.entry(name.to_ascii_uppercase());
+            spelling.or_insert(name).clone()
+        };
         let root = project(folder);
         let ancestors = folder.ancestors().take_while(|d| d.starts_with(&root));
         let unread = pc.read_files(ancestors, Some(program), |_, _, format, reading, text| {
@@ -251,6 +259,7 @@ impl Plan {
                 last.insert(slot.name, (slot.value, slot.spelling));
             }
             for (name, (value, spelling)) in last {
+                let name = first_spelling(name);
                 if spelling == Spelling::Quotes('"') {
                     quoted.insert(name.clone());
                 }
@@ -276,6 +285,7 @@ impl Plan {
         let account = account.into_iter().map(|(v, value)| (v.name, value));
         let mut open = BTreeSet::new();
         for (name, value) in account.chain(env) {
+            let name = first_spelling(name);
             if value.contains(REFERENCE) {
                 add(&value);
                 quoted.remove(&name);
@@ -292,9 +302,7 @@ impl Plan {
         found.retain(|_, values| values.len() == 1);
         let only = |(name, values): (_, BTreeSet<_>)| Some((name, values.into_iter().next()?));
         plan.variables = found.into_iter().filter_map(only).collect();
-        // For Windows, names in other letters are the same variable.
-        let is_set = |name: &String| plan.variables.keys().any(|v| v.eq_ignore_ascii_case(name));
-        open.retain(|name| !is_set(name));
+        open.retain(|name| !plan.variables.contains_key(name));
         plan.open = open;
         plan.quoted = quoted;
         // The folder of the person, or a whole drive, is no project.
@@ -589,6 +597,39 @@ mod tests {
         assert_eq!(plan.names.len(), 3, "both names still work");
         assert!(!plan.variables.contains_key("STRIPE"));
         assert_eq!(plan.variables["SAME"], "hushkey:SAME");
+    }
+
+    #[test]
+    fn names_in_other_letters_are_one_variable() {
+        let project = Project::new(&[
+            (".env", "Db_Password=hushkey:OLD\nStripe=hushkey:TEST"),
+            (".env.production", "STRIPE=hushkey:LIVE"),
+        ]);
+        let plan = project.plan("", &[], &[("DB_PASSWORD", "hushkey:NEW")]);
+        let set: Vec<_> = plan.variables.values().map(String::as_str).collect();
+        assert_eq!(set, ["hushkey:NEW"], "what the terminal says wins");
+        assert_eq!(plan.unsure.len(), 1);
+    }
+
+    /// The address of a key is a help for programs that have none of their own.
+    #[test]
+    fn an_address_in_a_file_wins_over_the_one_of_hushkey() {
+        let name = "HUSHKEY_TEST_BASE_URL";
+        let opened = Opened {
+            addresses: vec![(name.into(), "http://127.0.0.1:1/K/v1".into())],
+            ..Opened::default()
+        };
+        let own = "hushkey_test_base_url=https://one.test";
+        let other = "HUSHKEY_TEST_BASE_URL=https://two.test";
+        for (files, is_set) in [
+            (vec![(".env", "PORT=1")], true),
+            (vec![(".env", own)], false),
+            (vec![(".env", own), (".env.local", other)], false),
+        ] {
+            let plan = Project::new(&files).plan("", &[], &[]);
+            let env = settings(&opened, &plan, &[], str::to_owned);
+            assert_eq!(env.contains_key(name), is_set, "{files:?}");
+        }
     }
 
     #[test]

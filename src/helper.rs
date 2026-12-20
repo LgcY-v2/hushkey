@@ -379,7 +379,7 @@ impl Office {
     /// Every order that is not a run.
     fn other(&self, order: Order, person: &dyn Person) -> Result<Reply, Fail> {
         let desk = &self.desk;
-        let closed = || Fail::from("Nothing was changed, because the window was closed.");
+
         let _editing = match order {
             Order::Add { .. } | Order::Forget { .. } | Order::Import { .. } => {
                 Some(crate::scan::exclusive(&self.pipe)?)
@@ -419,7 +419,7 @@ impl Office {
                 let value = match (value, random) {
                     (Some(value), _) => value,
                     (None, true) => random_text(40)?.into(),
-                    (None, false) => person.type_in(&name).ok_or_else(closed)?,
+                    (None, false) => person.type_in(&name)?,
                 };
                 let rule = rule.or_else(|| (self.rule)(&name, &value));
                 let rule = rule.unwrap_or_else(|| Rule {
@@ -501,7 +501,7 @@ impl Office {
                 Reply::Done
             }
             Order::Recover => {
-                let code = person.type_code().ok_or_else(closed)?;
+                let code = person.type_code()?;
                 Reply::Lost(vault.recover(&code, person)?)
             }
         })
