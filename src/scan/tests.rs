@@ -868,16 +868,20 @@ fn a_copy_outside_the_settings_is_named() {
     let sign_in = random(&["sk", "-ant-api03-"], 60);
     fake.write(
         ".claude/settings.json",
-        &format!(r#"{{"env":{{"ANTHROPIC_API_KEY":"{sign_in}","TAVILY_API_KEY":"{key}"}}}}"#),
+        &format!(
+            r#"{{"env":{{"ANTHROPIC_API_KEY":"{sign_in}","TAVILY_API_KEY":"{key}"}},"note":"or {key}"}}"#
+        ),
     );
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     let chosen = |kind: &Kind| !matches!(kind, Kind::SignsIn(_));
     let moved = move_keys(&found, &mut Memory::default(), chosen, 1).unwrap();
     assert_eq!(moved.files, 2);
     let copies = copies(&fake, &moved);
-    assert_eq!(copies.len(), 1, "a key that was to stay is no copy");
+    // The second file has a key that stays, and a copy of the one that does not.
+    assert_eq!(copies.len(), 2);
     assert!(copies[0].0.ends_with(".claude.json"));
-    assert_eq!(copies[0].1.len(), 1, "one name for one key");
+    let is_one = |(_, names): &(String, Vec<String>)| names.len() == 1 && names == &copies[0].1;
+    assert!(copies.iter().all(is_one), "{copies:?}");
 }
 
 #[test]

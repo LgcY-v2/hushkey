@@ -299,7 +299,7 @@ fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
             strong("hushkey hello")
         ),
         Some(false) => println!("  Your own vault did not open for it. Windows Hello guards it."),
-        None => println!("  It could not try your own vault: there is none, or it is damaged."),
+        None => println!("  It could not try your own vault. There is none, or it cannot be read."),
     }
     let mut limits = LIMITS.to_vec();
     if is_administrator() {

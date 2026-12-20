@@ -19,11 +19,11 @@ fn fixture(name: &str) -> (Sheet, Frame) {
     let mut q = Question {
         asker: Some("Claude Code".into()),
         signer: Some("Python Software Foundation".into()),
-        program: "python".into(),
+        program: r"C:\Program Files\Python314\python.exe".into(),
         args: "deploy.py".into(),
         key: "OPENAI_API_KEY".into(),
         host: "api.openai.com".into(),
-        folder: r"~\code\storefront".into(),
+        folder: r"C:\code\storefront".into(),
         standing: Standing::StandIn,
         waiting: 0,
     };
@@ -47,7 +47,7 @@ fn fixture(name: &str) -> (Sheet, Frame) {
         }
         "path" => {
             q.program =
-                r"C:\Users\Jordan\AppData\Local\Programs\Python\Python313\python.exe".into();
+                r"C:\Users\Jordan\AppData\Local\Programs\Python\Python314\python.exe".into();
             q.folder = r"C:\Work\storefront".into();
         }
         "long" => {
@@ -60,11 +60,10 @@ fn fixture(name: &str) -> (Sheet, Frame) {
         }
         "unusual" => {
             q.signer = None;
-            q.program = "python.exe".into();
             q.folder = r"C:\Users\Jordan\AppData\Local\Temp".into();
         }
         "handover" => {
-            q.program = "psql".into();
+            q.program = r"C:\Program Files\PostgreSQL\18\bin\psql.exe".into();
             q.args = "storefront".into();
             q.key = "PGPASSWORD".into();
             q.host.clear();

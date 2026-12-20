@@ -1,7 +1,7 @@
 # Installs Hushkey for this Windows account. No administrator needed.
 #   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
 # Remove it again:
-#   1. hushkey undo, until nothing is left to undo. It puts the keys back into your files.
+#   1. hushkey undo, until nothing is left to undo. It puts the keys back and names each one that it could not.
 #   2. hushkey list, and hushkey export NAME for each key that you have nowhere else.
 #   3. hushkey lock, then delete ~\.hushkey, which also holds the vault, and the entry
 #      ~\.hushkey\bin in your Path.

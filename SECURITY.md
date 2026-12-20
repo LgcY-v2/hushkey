@@ -44,7 +44,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - A company that installed its own root certificate on this PC can read what goes to a site, also the key. Hushkey trusts what an administrator installed for the whole PC, because nothing would work in such a network otherwise. It does not trust a certificate that only your account has, since your agent could add one.
 - Within a run you allowed, `hushkey:NAME` works like the stand-in. Before you share a file, look for secrets that `scan` did not know.
 - Only the headers of a request are swapped. A key in the address, such as `?key=`, in the body, or in a WebSocket message stays a stand-in, and the site refuses it.
-- Programs in WSL or in a container are not part of a run and get nothing. Everything that goes to the site of a key passes through Hushkey, which speaks HTTP/1.1, so a program that needs HTTP/2 there does not work.
+- Programs in WSL or in a container are not part of a run and get nothing. Hushkey opens each connection to the site of a key that comes through its proxy, and speaks HTTP/1.1 there, so a program that needs HTTP/2 does not work.
 - A site can return a secret in a form that Hushkey does not look for. It knows the key as it is and in base64, hex, URL, and JSON form, in replies and in each WebSocket message. A key that a site cuts over two messages gets through. That cannot make an untrusted site safe.
 - A key set to `--as-it-is` goes to the program as the real value, and the program can keep it. Hushkey asks every time. `export` puts a key on the clipboard, and `undo` puts keys back into files, where other programs and backups can copy them.
 - Moving a key does not reach the copies made before. Replace it at the site it belongs to.
@@ -54,7 +54,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - The helper never has administrator rights, also when an administrator starts it. Programs started from an administrator's terminal have them and can read every key.
 - Every program you start has the same rights as you. One that takes control of a program inside a run counts as that program. One that changes `hushkey run` in memory as it starts can name another folder or program for that run. Windows gives an ordinary program no way to tell.
 - A program that puts the whole old `vault.json` back also brings back the old keys and the old yeses.
-- `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. `Get-Command hushkey` shows which file starts. Check it with `gh attestation verify "$HOME\.hushkey\bin\hushkey.exe" --repo LgcY-v2/hushkey`.
+- `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. `Get-Command hushkey` shows which file starts. Check that one with `gh attestation verify (Get-Command hushkey).Path --repo LgcY-v2/hushkey`.
 - With [Windows account protection alone](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), another program running as you can also open the vault. Set up Windows Hello, and `hushkey hello` moves the vault to it.
 
 ## Windows Hello, by design

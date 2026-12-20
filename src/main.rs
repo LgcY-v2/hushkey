@@ -79,7 +79,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "recover",
-        "hushkey recover\n\n  Opens the vault with your recovery code, after a new PIN or a repaired PC. Set up\n  Windows Hello first. You get a new code, and the old one stops working.",
+        "hushkey recover\n\n  Opens the vault with your recovery code, after you reset your PIN or had the PC\n  repaired. Set up Windows Hello first. You get a new code, and the old one stops\n  working.",
     ),
 ];
 

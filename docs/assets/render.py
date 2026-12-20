@@ -105,12 +105,13 @@ def terminal(theme, lines, command):
 {body}</pre></div>"""
 
 
-def window(theme, states):
+def window(picture, pointer=""):
     """The approval window as the program draws it, with its round corners."""
-    picture = (states / f"question-{theme}-200.png").resolve().as_uri()
+    with Image.open(picture) as image:
+        width, height = (side // 2 for side in image.size)
     return f"""
-<div id=picture style="width:580px;height:365px;border-radius:10px">
-  <img src="{picture}" width=580 height=365></div>"""
+<div id=picture style="width:{width}px;height:{height}px;border-radius:10px">
+  <img src="{picture.resolve().as_uri()}" width={width} height={height}>{pointer}</div>"""
 
 
 POINTER = """<svg style="left:{}px;top:{}px" width="14" height="21" viewBox="-1 -1 14 21">
@@ -119,12 +120,12 @@ POINTER = """<svg style="left:{}px;top:{}px" width="14" height="21" viewBox="-1 
 
 def moving(page, theme, states):
     """Someone holds Once for as long as the program asks them to."""
-    start, end = (470, 338), (350, 301)
+    start, end = (470, 360), (350, 323)
     steps = [(f"question-{theme}-200.png", start, 1600)]
     for step in range(1, 13):
         part = 1 - (1 - step / 12) ** 3
         at = [a + (b - a) * part for a, b in zip(start, end)]
-        over = "moving-{}-00.png" if at[0] < 374 and at[1] < 320 else "question-{}-200.png"
+        over = "moving-{}-00.png" if at[0] < 374 and at[1] < 342 else "question-{}-200.png"
         steps.append((over.format(theme), at, 40))
     steps.append((f"moving-{theme}-00.png", end, 300))
     steps += [(f"moving-{theme}-{step:02}.png", end, 41) for step in range(1, 17)]
@@ -132,17 +133,14 @@ def moving(page, theme, states):
 
     frames = []
     for name, at, _ in steps:
-        picture = (states / name).resolve().as_uri()
-        frames.append(Image.open(io.BytesIO(shoot(page, f"""
-<div id=picture style="width:580px;height:365px;border-radius:10px">
-  <img src="{picture}" width=580 height=365>{POINTER.format(*at)}</div>"""))))
+        frames.append(Image.open(io.BytesIO(shoot(page, window(states / name, POINTER.format(*at))))))
     frames[0].save(HERE / f"moving-{theme}.png", save_all=True, append_images=frames[1:],
                    duration=[time for *_, time in steps], loop=0, optimize=True)
 
 
 def draw(states):
     pictures = {"hero": lambda t: crossing(t, 440, 48, 84, 1216),
-                "window": lambda t: window(t, states)}
+                "window": lambda t: window(states / f"question-{t}-200.png")}
     for record in sorted((HERE / "printed").glob("*.txt")):
         command, _, lines = record.read_text(encoding="utf-8").partition("\n")
         pictures[record.stem] = lambda t, l=lines.rstrip("\n"), c=command: terminal(t, l, c)
