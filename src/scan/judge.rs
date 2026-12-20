@@ -201,15 +201,27 @@ fn names_a_secret(name: &str) -> bool {
         .any(|word| WORDS.contains(&word))
 }
 
+/// Agents by their command and name, and the variables that make them bill an
+/// account instead of using the person's own sign-in.
+pub const SIGNS_IN: [(&str, &str, &[&str]); 3] = [
+    (
+        "claude",
+        "Claude Code",
+        &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+    ),
+    ("codex", "Codex", &["OPENAI_API_KEY"]),
+    ("gemini", "Gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+];
+
 fn signs_in(name: &str, agent: Option<&str>) -> Option<&'static str> {
-    let owner = match name {
-        "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" => "Claude Code",
-        "GEMINI_API_KEY" => "Gemini",
-        _ => return None,
+    let mut agents = SIGNS_IN.iter();
+    let (_, owner, _) = agents.find(|(.., variables)| variables.contains(&name))?;
+    let is_its_own = match agent? {
+        // As Windows variables, these two are for every program.
+        "" => !matches!(name, "OPENAI_API_KEY" | "GOOGLE_API_KEY"),
+        agent => agent == *owner,
     };
-    agent
-        .is_some_and(|agent| agent.is_empty() || agent == owner)
-        .then_some(owner)
+    is_its_own.then_some(owner)
 }
 
 /// Skips what stands in front of a key in a header or an argument.

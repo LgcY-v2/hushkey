@@ -41,7 +41,7 @@ impl Variable {
                 value: value.to_owned(),
                 at: 0..value.len(),
             }],
-            servers: vec![],
+            ..Reading::default()
         }
     }
 

@@ -42,6 +42,8 @@ pub struct RunOrder {
 pub struct Opened {
     /// Key names and what stands in for them.
     pub values: Vec<(String, Zeroizing<String>)>,
+    /// The ones among them whose real value the program gets.
+    pub handed_over: Vec<String>,
     /// Variables for the stand-ins, for keys that nothing in the folder names.
     pub vars: Vec<(String, String)>,
     /// Address variables. A value the person set themselves wins.
@@ -72,6 +74,7 @@ impl Session {
         let failed = |error: Fail| Refusal::Failed(error.to_string());
         let mut reply = Opened {
             values: Vec::new(),
+            handed_over: Vec::new(),
             vars: Vec::new(),
             addresses: Vec::new(),
             env: Vec::new(),
@@ -100,6 +103,7 @@ impl Session {
             if entry.rule.standing == Standing::HandedOver {
                 let real = hand_over(&office.desk, name, entry, &order).await?;
                 reply.values.push((name.clone(), real));
+                reply.handed_over.push(name.clone());
             }
         }
         entries.retain(|(_, entry)| entry.rule.standing == Standing::StandIn);

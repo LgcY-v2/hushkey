@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::swap::REFERENCE;
 use crate::vault::{self, Fail, Rule};
-pub use judge::{Kind, is_open_key};
+pub use judge::{Kind, SIGNS_IN, is_open_key};
 pub use moving::{Moved, move_keys};
 use replace::write;
 pub(crate) use safe::exclusive;
@@ -366,7 +366,13 @@ fn project_files(
                 {
                     pending.push(entry.path());
                 }
-            } else if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
+            } else if entry.path().is_dir() {
+                // A link to a folder can lead anywhere, also in a circle.
+                if recursive && !SKIPPED.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+                    let why = "a link to another folder, which was not searched";
+                    unread.push((entry.path(), why.into()));
+                }
+            } else {
                 let format = match name.as_str() {
                     ".mcp.json" => Some(Format::Json),
                     ".env" => Some(Format::Env),
@@ -407,7 +413,7 @@ fn read(format: Format, text: &str) -> Result<Reading, Fail> {
                 value: text.to_owned(),
                 at: 0..text.len(),
             }],
-            servers: Vec::new(),
+            ..Reading::default()
         }),
     }
 }
@@ -427,7 +433,7 @@ impl Scan {
             Source::Account(_) => None,
         };
         let mut found = Vec::new();
-        for slot in &reading.slots {
+        for slot in reading.slots.iter().chain(&reading.notes) {
             let beside = reading.slots.iter().filter(|s| s.server == slot.server);
             let (at, kind) = match judge::judge(slot, beside, agent) {
                 judge::Verdict::Key(at, kind) => {
@@ -450,15 +456,21 @@ impl Scan {
                 judge::Verdict::Nothing => continue,
             };
             let name = judge::name(slot, &kind);
-            let server = slot.server.map(|n| reading.servers[n].name.as_str());
-            found.push(Found {
-                shown: server.map_or(name.clone(), |server| format!("{server} > {name}")),
-                name,
-                secret: Zeroizing::new(slot.value[at.clone()].to_owned()),
-                kind,
-                at: slot.at.start + at.start..slot.at.start + at.end,
-                server: slot.server,
-            });
+            let server = slot.server.map(|n| reading.servers[n].name());
+            let shown = server.map_or(name.clone(), |server| format!("{server} > {name}"));
+            let secret = &slot.value[at.clone()];
+            // An address can hold its password a second time.
+            let again = whole(&slot.value, secret).filter(|other| *other != at);
+            for at in std::iter::once(at.clone()).chain(again) {
+                found.push(Found {
+                    shown: shown.clone(),
+                    name: name.clone(),
+                    secret: Zeroizing::new(secret.to_owned()),
+                    kind: kind.clone(),
+                    at: slot.at.start + at.start..slot.at.start + at.end,
+                    server: slot.server,
+                });
+            }
         }
         if !found.is_empty() {
             self.places.push(Place {
@@ -472,8 +484,7 @@ impl Scan {
         }
     }
 
-    /// Looks in a backup for the keys that were found in the real files. Part of
-    /// a longer word is something else.
+    /// Looks in a backup for the keys that were found in the real files.
     fn copy(&mut self, pc: &Pc, path: PathBuf) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -489,17 +500,12 @@ impl Scan {
         let mut found: Vec<Found> = known
             .iter()
             .flat_map(|(secret, first)| {
-                let whole = |at: usize| {
-                    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-                    !text[..at].ends_with(part) && !text[at + secret.len()..].starts_with(part)
-                };
-                let found = text.match_indices(secret).filter(move |(at, _)| whole(*at));
-                found.map(|(at, _)| Found {
+                whole(&text, secret).map(|at| Found {
                     shown: first.name.clone(),
                     name: first.name.clone(),
                     secret: first.secret.clone(),
                     kind: first.kind.clone(),
-                    at: at..at + secret.len(),
+                    at,
                     server: None,
                 })
             })
@@ -539,6 +545,25 @@ impl Scan {
         let found = self.places.iter().flat_map(|p| &p.found);
         let chosen = found.filter(|f| test(&f.kind)).map(|f| f.secret.as_str());
         chosen.collect::<BTreeSet<_>>().len()
+    }
+}
+
+/// Where a secret stands in a text. Part of a longer word is something else, and
+/// so is a short password such as `admin`.
+fn whole<'a>(text: &'a str, secret: &'a str) -> impl Iterator<Item = Range<usize>> {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let all = text.match_indices(secret).filter(|_| secret.len() >= 8);
+    all.map(|(at, _)| at..at + secret.len())
+        .filter(move |at| !text[..at.start].ends_with(part) && !text[at.end..].starts_with(part))
+}
+
+/// What went wrong, in words for the person.
+fn why(error: &Fail) -> String {
+    let system = error.downcast_ref::<std::io::Error>();
+    match system.and_then(std::io::Error::raw_os_error) {
+        Some(5) => "Windows does not let you change it".into(),
+        Some(32 | 33) => "another program has it open".into(),
+        _ => error.to_string(),
     }
 }
 

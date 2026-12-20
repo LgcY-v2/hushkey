@@ -10,7 +10,7 @@ use memchr::memmem;
 
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
-use crate::scan::{Format, Pc, account, is_open_key};
+use crate::scan::{Format, Pc, SIGNS_IN, account, is_open_key};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{REFERENCE, names_in, replace_names};
 use crate::vault::Fail;
@@ -40,14 +40,6 @@ impl std::fmt::Display for NotAllowed {
 }
 
 impl std::error::Error for NotAllowed {}
-
-/// Agents and the variables that make them bill an account instead of using the
-/// person's own sign-in.
-const SIGNS_IN: [(&str, &[&str]); 3] = [
-    ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]),
-    ("codex", &["OPENAI_API_KEY"]),
-    ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
-];
 
 /// Runs `command` with every key the folder and the environment name, and with
 /// the keys in `with`, also those the agent would sign in with. `before` sees
@@ -103,6 +95,14 @@ pub fn run(
         without_site: opened.without_site.clone(),
     };
     before(&ended);
+    for (variable, keys) in &plan.unsure {
+        if opened.handed_over.iter().any(|key| keys.contains(key)) {
+            eprintln!(
+                "hushkey: {variable} has several values in this folder, so {name} does not get \
+                 the password in it. Set the one you want in this terminal first."
+            );
+        }
+    }
     add_own_certificates(&opened.trust)?;
 
     leave_ctrl_c_to_command();
@@ -199,12 +199,19 @@ struct Plan {
     /// Variables from the environment and from `.env` files. A variable that two
     /// files set differently is left to the program, which knows the file it reads.
     variables: BTreeMap<String, String>,
+    /// Those variables, and the keys that their values name.
+    unsure: BTreeMap<String, BTreeSet<String>>,
     remove: Vec<String>,
     signs_in: BTreeSet<String>,
     /// Files that Windows did not let us read. They may name a key.
     unread: Vec<String>,
     /// Variables of this terminal that are real keys.
     open: BTreeSet<String>,
+}
+
+fn names_of(values: &BTreeSet<String>) -> BTreeSet<String> {
+    let names = values.iter().flat_map(|value| names_in(value));
+    names.map(String::from).collect()
 }
 
 impl Plan {
@@ -245,7 +252,8 @@ impl Plan {
             add(arg);
         }
         // A terminal that was open when `scan` moved a Windows variable still has
-        // the real key under that name. What Windows says now comes first.
+        // the real key under that name, so a name that Windows has now wins over it.
+        // A name that the person sets in the terminal wins over both.
         let account = account::read(&pc.variables)?;
         let account = account.into_iter().map(|(v, value)| (v.name, value));
         let mut open = BTreeSet::new();
@@ -257,10 +265,17 @@ impl Plan {
                 open.insert(name);
             }
         }
+        for (name, values) in &found {
+            if values.len() > 1 {
+                plan.unsure.insert(name.clone(), names_of(values));
+            }
+        }
         found.retain(|_, values| values.len() == 1);
         let only = |(name, values): (_, BTreeSet<_>)| Some((name, values.into_iter().next()?));
         plan.variables = found.into_iter().filter_map(only).collect();
-        open.retain(|name| !plan.variables.contains_key(name));
+        // For Windows, names in other letters are the same variable.
+        let is_set = |name: &String| plan.variables.keys().any(|v| v.eq_ignore_ascii_case(name));
+        open.retain(|name| !is_set(name));
         plan.open = open;
         Ok(plan)
     }
@@ -270,8 +285,8 @@ impl Plan {
         let program = Path::new(program).file_stem().unwrap_or_default();
         let known = SIGNS_IN
             .iter()
-            .find(|(agent, _)| program.eq_ignore_ascii_case(agent));
-        for variable in known.map_or(&[][..], |(_, variables)| variables) {
+            .find(|(agent, ..)| program.eq_ignore_ascii_case(agent));
+        for variable in known.map_or(&[][..], |(.., variables)| variables) {
             let Some(value) = self.variables.get(*variable) else {
                 continue;
             };

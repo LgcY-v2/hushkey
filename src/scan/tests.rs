@@ -419,48 +419,74 @@ fn a_missing_key_rolls_back_the_file() {
     assert_eq!((moved.files, moved.skipped.len()), (0, 1));
 }
 
+/// In a file that someone changed, a reference means its key wherever it stands:
+/// twice, under another name, in a comment, or in text with escapes.
 #[test]
-fn undo_only_restores_its_own_occurrence() {
+fn every_reference_in_a_changed_file_becomes_its_key() {
     let fake = Fake::new();
     let (path, old) = one_key(&fake);
+    let key = old.trim_end().split_once('=').unwrap().1;
+    let agent = fake.write(
+        "code/.mcp.json",
+        &format!(r#"{{"mcpServers":{{"a":{{"command":"node","args":["--token","{key}"]}}}}}}"#),
+    );
     let mut safe = Memory::default();
-    move_all(&fake, &mut safe);
-    let extra = "# hushkey:OPENAI_API_KEY\nOTHER=hushkey:OPENAI_API_KEY\n";
-    std::fs::write(
-        &path,
-        format!("OPENAI_API_KEY=hushkey:OPENAI_API_KEY\n{extra}"),
-    )
-    .unwrap();
-    let restored = undo(&mut safe).unwrap().unwrap();
-    assert_eq!(Path::new(&restored.newer[0]), path);
-    assert_eq!(std::fs::read_to_string(path).unwrap(), old + extra);
+    assert_eq!(move_all(&fake, &mut safe).files, 2);
+    let reference = "hushkey:OPENAI_API_KEY";
+    let env =
+        format!("# {reference}\nA={reference},{reference}\nB='{reference}'\nC=hushkey:OTHER\n");
+    std::fs::write(&path, &env).unwrap();
+    let json = format!(
+        "{{\n// why\n\"mcpServers\":{{\"a\":{{\"command\":\"hushkey\",\"args\":[\"run\",\"node\",\n// this\n\
+         \"--other\",\"{reference}\"],\"env\":{{\"NOTE\":\"one\\n{reference}\"}}}}}}}}"
+    );
+    std::fs::write(&agent, &json).unwrap();
+    let undone = undo(&mut safe).unwrap().unwrap();
+    assert_eq!(
+        (undone.newer.len(), undone.stay.len()),
+        (2, 0),
+        "{:?}",
+        undone.stay
+    );
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&path), env.replace(reference, key));
+    let json = json
+        .replace(reference, key)
+        .replace("\"hushkey\"", "\"node\"");
+    assert_eq!(read(&agent), json.replace("\"run\",\"node\",\n", ""));
+    assert!(undo(&mut safe).unwrap().is_none());
 }
 
-/// Undo can do nothing about such a key, now or later. The others go back, and
-/// what was moved before can be undone too.
+/// A key that was replaced since then goes back as it is now.
 #[test]
-fn a_forgotten_or_rotated_key_stays_and_the_others_go_back() {
-    for forget in [false, true] {
+fn a_replaced_key_goes_back_new_and_a_deleted_one_is_named() {
+    for deleted in [false, true] {
         let fake = Fake::new();
-        let other = random(&["sk", "_live_"], 40);
-        let line = format!("STRIPE_SECRET_KEY={other}\n");
         let (path, old) = one_key(&fake);
+        let line = format!("STRIPE_SECRET_KEY={}\n", random(&["sk", "_live_"], 40));
         std::fs::write(&path, old + &line).unwrap();
         let mut safe = Memory::default();
         move_all(&fake, &mut safe);
-        let at = safe
-            .keys
-            .iter()
-            .position(|(name, ..)| name == "OPENAI_API_KEY");
-        match forget {
-            true => drop(safe.keys.remove(at.unwrap())),
-            false => safe.keys[at.unwrap()].1 = random(&[], 40).into(),
+        let mut all = safe.keys.iter();
+        let at = all.position(|(name, ..)| name == "OPENAI_API_KEY").unwrap();
+        let newer = random(&["sk", "-proj-"], 40);
+        match deleted {
+            true => drop(safe.keys.remove(at)),
+            false => safe.keys[at].1 = newer.clone().into(),
         }
         let undone = undo(&mut safe).unwrap().unwrap();
-        let reference = "OPENAI_API_KEY=hushkey:OPENAI_API_KEY\n";
+        let stands = if deleted {
+            "hushkey:OPENAI_API_KEY"
+        } else {
+            &newer
+        };
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, format!("{reference}{line}"));
-        assert!(undone.stay[0].contains("hushkey:OPENAI_API_KEY, because"));
+        assert_eq!(text, format!("OPENAI_API_KEY={stands}\n{line}"));
+        let named = undone
+            .stay
+            .iter()
+            .any(|line| line.contains("you deleted the key"));
+        assert_eq!((undone.same, named), (0, deleted));
         assert!(safe.change.is_none());
     }
 }
@@ -622,21 +648,181 @@ fn interrupted_undo_can_finish_after_a_full_disk() {
     assert!(undo(&mut safe).unwrap().is_none());
 }
 
+/// Each of these once made undo wait for ever, and everything moved before it.
 #[test]
-fn a_reference_that_someone_moved_stays_and_is_named() {
+fn undo_ends_whatever_someone_did_to_the_file() {
+    let key = random(&["sk", "-proj-"], 40);
+    let start = r#"{"mcpServers":{"a":{"command":"node","args":["x"],"env":{"OPENAI_API_KEY":""#;
+    let old = format!(r#"{start}{key}"}}}}}}}}"#);
+    let with = |text: &str, stays: &str| (text.as_bytes().to_vec(), stays.to_owned());
+    let utf16 = "{}".encode_utf16().flat_map(u16::to_le_bytes);
+    let cases = [
+        with("{ broken hushkey:OPENAI_API_KEY", ""),
+        with(
+            r#"{"mcpServers":{"a":{"command":"hushkey"}}}"#,
+            "in front of a",
+        ),
+        with(
+            r#"{"mcpServers":{"a":{"command":"hushkey","args":["run","--with","B","node"]}}}"#,
+            "in front of a",
+        ),
+        with(
+            r#"{"mcpServers":{"a":{"command":"hushkey","args":"run"}}}"#,
+            "",
+        ),
+        (
+            [0xff, 0xfe].into_iter().chain(utf16).collect(),
+            "UTF-8".to_owned(),
+        ),
+    ];
+    for (text, stays) in cases {
+        let fake = Fake::new();
+        let path = fake.write("code/.mcp.json", &old);
+        let mut safe = Memory::default();
+        assert_eq!(move_all(&fake, &mut safe).files, 1);
+        std::fs::write(&path, &text).unwrap();
+        let undone = undo(&mut safe).unwrap().unwrap();
+        assert!(undone.waiting.is_empty() && safe.change.is_none());
+        assert_eq!(undone.stay.len(), usize::from(!stays.is_empty()));
+        assert!(
+            undone.stay.iter().all(|line| line.contains(&stays)),
+            "{:?}",
+            undone.stay
+        );
+        let text = String::from_utf8_lossy(&text).replace("hushkey:OPENAI_API_KEY", &key);
+        assert_eq!(
+            String::from_utf8_lossy(&std::fs::read(&path).unwrap()),
+            text
+        );
+    }
+}
+
+/// The first try had already told the vault which text it would write.
+#[test]
+fn a_second_undo_after_a_failed_write_does_not_use_old_positions() {
+    use std::os::windows::fs::OpenOptionsExt;
     let fake = Fake::new();
-    let (_, old) = one_key(&fake);
-    let second = fake.write("code/.env.local", &old);
+    let (path, old) = one_key(&fake);
     let mut safe = Memory::default();
     move_all(&fake, &mut safe);
-    let reference = std::fs::read_to_string(&second).unwrap();
-    let renamed = reference.replacen("OPENAI_API_KEY", "ANOTHER_SECRET", 1);
-    std::fs::write(&second, &renamed).unwrap();
+    let moved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("PORT=3000\n{moved}")).unwrap();
+    let busy = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path);
     let undone = undo(&mut safe).unwrap().unwrap();
-    assert_eq!((undone.same, undone.stay.len()), (1, 1));
-    assert!(undone.stay[0].contains("because someone moved it"));
-    assert_eq!(std::fs::read_to_string(&second).unwrap(), renamed);
-    assert!(undo(&mut safe).unwrap().is_none());
+    assert!(
+        undone.waiting[0].1.contains("has it open"),
+        "{:?}",
+        undone.waiting
+    );
+    drop(busy);
+    let undone = undo(&mut safe).unwrap().unwrap();
+    assert_eq!((undone.same, undone.newer.len()), (0, 1));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("PORT=3000\n{old}")
+    );
+    assert!(safe.change.is_none());
+}
+
+/// Someone else's file in the folder of a write stays there and is named.
+#[test]
+fn a_strangers_file_beside_a_write_is_kept_and_named() {
+    for name in ["old", "replaced", "desktop.ini"] {
+        let fake = Fake::new();
+        let (path, old) = one_key(&fake);
+        let mut safe = Memory::default();
+        move_all(&fake, &mut safe);
+        let stage = &safe.last_change().unwrap().unwrap().files[0].stage;
+        let theirs = fake.write(&format!("code/.hushkey-{stage}/{name}"), "PORT=77\n");
+        std::fs::write(&path, "PORT=1\nOPENAI_API_KEY=hushkey:OPENAI_API_KEY\n").unwrap();
+        let undone = undo(&mut safe).unwrap().unwrap();
+        assert!(
+            undone.waiting.is_empty() && undone.stay[0].contains(stage),
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "PORT=77\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("PORT=1\n{old}")
+        );
+    }
+}
+
+/// Two projects can have a server of the same name.
+#[test]
+fn undo_leaves_the_server_of_another_project_alone() {
+    let fake = Fake::new();
+    let key = random(&["sk", "-proj-"], 40);
+    let text = format!(
+        r#"{{"projects":{{"A":{{"mcpServers":{{"db":{{"command":"node","args":["x"],"env":{{"OPENAI_API_KEY":"{key}"}}}}}}}},"B":{{"mcpServers":{{"db":{{"command":"hushkey","args":["run","python"]}}}}}}}}}}"#
+    );
+    let path = fake.write(".claude.json", &text);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    let moved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{moved}\n")).unwrap();
+    undo(&mut safe).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{text}\n"));
+}
+
+/// No program reads a line that is commented out, but an agent can.
+#[test]
+fn keys_in_comments_and_second_copies_move_too() {
+    let fake = Fake::new();
+    let (key, password) = (random(&["sk", "-proj-"], 40), random(&[], 20));
+    let old = format!(
+        "#OPENAI_API_KEY={key}\n  # export OPENAI_API_KEY='{key}' # old\n# see https://x.test/?a=b\n\
+         DATABASE_URL=postgres://u:{password}@db/app?password={password}\n"
+    );
+    let path = fake.write("code/.env", &old);
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).files, 1);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(&key) && !text.contains(&password), "{text}");
+    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+}
+
+#[test]
+fn a_copy_outside_the_settings_is_named() {
+    let fake = Fake::new();
+    let key = random(&["sk", "-proj-"], 40);
+    fake.write(
+        ".claude.json",
+        &format!(r#"{{"env":{{"OPENAI_API_KEY":"{key}"}},"history":["use {key}"]}}"#),
+    );
+    let sign_in = random(&["sk", "-ant-api03-"], 60);
+    fake.write(
+        ".claude/settings.json",
+        &format!(r#"{{"env":{{"ANTHROPIC_API_KEY":"{sign_in}","TAVILY_API_KEY":"{key}"}}}}"#),
+    );
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    let chosen = |kind: &Kind| !matches!(kind, Kind::SignsIn(_));
+    let moved = move_keys(&found, &mut Memory::default(), chosen, 1).unwrap();
+    assert_eq!(moved.files, 2);
+    let copies: Vec<_> = moved.copies.into_iter().collect();
+    assert_eq!(copies.len(), 1, "a key that was to stay is no copy");
+    assert!(copies[0].0.ends_with(".claude.json"));
+    assert_eq!(copies[0].1, BTreeSet::from(["OPENAI_API_KEY".to_owned()]));
+}
+
+#[test]
+fn a_link_to_a_folder_is_named_and_not_followed() {
+    let fake = Fake::new();
+    let (path, _) = one_key(&fake);
+    let outside = fake.write("outside/.env", "A=1\n");
+    let link = path.with_file_name("link");
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, outside.parent().unwrap()])
+        .output();
+    assert!(made.unwrap().status.success());
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert!(found.unread.iter().any(|(path, _)| *path == link));
+    std::fs::remove_dir(&link).unwrap();
 }
 
 #[test]
@@ -662,7 +848,7 @@ fn a_retry_recognizes_restored_bytes_with_a_later_comment() {
     let (path, old) = one_key(&fake);
     let mut safe = Memory::default();
     move_all(&fake, &mut safe);
-    let comment = "# a later note about hushkey:OPENAI_API_KEY\n";
+    let comment = "# a later note\n";
     let moved = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, moved + comment).unwrap();
     safe.full = true;
@@ -687,17 +873,15 @@ fn a_reference_to_an_unknown_key_does_not_keep_others_in_plain_text() {
 }
 
 #[test]
-fn duplicate_assignments_are_ambiguous_even_at_the_old_offset() {
+fn a_line_that_was_copied_gets_the_key_twice() {
     let fake = Fake::new();
-    let (path, _) = one_key(&fake);
+    let (path, old) = one_key(&fake);
     let mut safe = Memory::default();
     move_all(&fake, &mut safe);
     let text = std::fs::read_to_string(&path).unwrap().repeat(2);
     std::fs::write(&path, &text).unwrap();
-    let result = undo(&mut safe).unwrap().unwrap();
-    assert_eq!(Path::new(&result.waiting[0].0), path);
-    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-    assert!(safe.change.is_some());
+    assert_eq!(undo(&mut safe).unwrap().unwrap().newer.len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old.repeat(2));
 }
 
 #[test]
@@ -800,6 +984,7 @@ fn files_that_are_gone_do_not_stand_in_the_way() {
     std::fs::write(&third, "PORT=1\n").unwrap();
     let undone = undo(&mut safe).unwrap().unwrap();
     assert_eq!((undone.same, undone.waiting.len()), (1, 0));
+    assert_eq!(undone.gone.len(), 1);
     assert_eq!(std::fs::read_to_string(path).unwrap(), old);
     assert_eq!(std::fs::read_to_string(third).unwrap(), "PORT=1\n");
     assert!(undo(&mut safe).unwrap().is_none());

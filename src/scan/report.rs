@@ -1,5 +1,6 @@
 //! What `hushkey scan` and `hushkey undo` print.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -86,9 +87,13 @@ pub(super) fn scan_at(
             );
         }
     }
-    print_moved(&moved, before, after.keys().len());
+    let copied: BTreeSet<_> = moved.copies.values().flatten().collect();
+    print_moved(&moved, before, after.keys().len() + copied.len());
     Ok(i32::from(
-        incomplete || !after.unread.is_empty() || !moved.skipped.is_empty(),
+        incomplete
+            || !after.unread.is_empty()
+            || !moved.skipped.is_empty()
+            || !moved.unfinished.is_empty(),
     ))
 }
 
@@ -154,7 +159,7 @@ pub(super) fn print_found(found: &Scan, took: Duration) {
         (Group::Agents, "Agent settings"),
         (Group::Windows, "Your Windows variables"),
     ];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for (group, title) in groups {
         let mut places = found.places.iter().filter(|p| p.group == group).peekable();
         if places.peek().is_some() {
@@ -233,7 +238,11 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         strong(before),
         key(strong(after))
     );
-    println!("  files cleaned    {}", strong(moved.files));
+    let files = moved.files - moved.variables.len();
+    println!("  files cleaned    {}", strong(files));
+    if !moved.variables.is_empty() {
+        println!("  variables        {}", strong(moved.variables.len()));
+    }
     if moved.servers > 0 {
         println!(
             "  MCP servers      {} now start through hushkey run",
@@ -241,6 +250,12 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         );
     }
     println!("  undo             hushkey undo\n");
+
+    for (place, names) in &moved.copies {
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        println!("  {} {place}", careful("Old text still has a key:"));
+        println!("  Replace {} at its site.\n", names.join(", "));
+    }
 
     if !moved.variables.is_empty() {
         println!(
@@ -285,6 +300,13 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
         }
         println!();
     }
+    if !moved.skipped.is_empty() {
+        println!(
+            "  To move the rest, run {} again.\n",
+            strong("hushkey scan")
+        );
+        return;
+    }
     println!(
         "  Now start your agent like this:  {}\n",
         strong("hushkey run claude")
@@ -298,11 +320,14 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
     };
     println!();
     if undone.same > 0 {
-        let files = count(undone.same, "file is", "files are");
-        println!("  {} {files} exactly as before.", good("Put back."));
+        let places = count(undone.same, "place is", "places are");
+        println!("  {} {places} exactly as before.", good("Put back."));
     }
     for place in &undone.newer {
         println!("  {} {place}", good("Keys put back, newer changes kept:"));
+    }
+    for place in &undone.gone {
+        println!("  {} {place}", quiet("Not there any more:"));
     }
     for place in &undone.stay {
         println!("  {} {place}", careful("Stays:"));
@@ -318,6 +343,7 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
         newer,
         stay,
         waiting,
+        ..
     } = &undone;
     if *same == 0 && newer.is_empty() && stay.is_empty() && waiting.is_empty() {
         println!("  Nothing of that move was left to put back.");

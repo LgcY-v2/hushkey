@@ -6,6 +6,7 @@ use std::ops::Range;
 use jsonc_parser::ast::{Object, Value as Json};
 use toml_edit::{Document, TableLike, Value as Toml};
 
+use crate::swap::names_in;
 use crate::vault::Fail;
 
 /// One value in a file.
@@ -21,7 +22,10 @@ pub struct Slot {
 /// A program an agent starts. Hushkey can stand in front of it.
 #[derive(Debug)]
 pub struct Server {
-    pub name: String,
+    /// Where it stands in the file. Two projects can have a server of one name.
+    pub path: Vec<String>,
+    /// Whether one of its variables or arguments names a key in the vault.
+    pub reads_the_vault: bool,
     /// Nothing for a server that is reached over the network.
     pub command: Option<Command>,
 }
@@ -39,7 +43,8 @@ pub struct Command {
 struct Args {
     /// The end of what stands between the brackets.
     end: usize,
-    /// Each argument with its quotes. Anything but text counts as empty.
+    /// Each argument with its quotes and the comma behind it, up to the next one
+    /// or to a comment. Anything but text counts as empty.
     all: Vec<(String, Range<usize>)>,
 }
 
@@ -54,12 +59,14 @@ enum Syntax {
 #[derive(Default, Debug)]
 pub struct Reading {
     pub slots: Vec<Slot>,
+    /// Assignments that are commented out. No program reads them, an agent can.
+    pub notes: Vec<Slot>,
     pub servers: Vec<Server>,
 }
 
-impl Reading {
-    pub fn server(&self, slot: &Slot) -> Option<&str> {
-        slot.server.map(|number| self.servers[number].name.as_str())
+impl Server {
+    pub fn name(&self) -> &str {
+        self.path.last().map_or("", String::as_str)
     }
 }
 
@@ -94,18 +101,17 @@ impl Command {
 
     /// Takes `hushkey run` away again, however the file is laid out by now.
     pub fn unwrap(&self) -> Option<Vec<Edit>> {
-        let args = self.args.as_ref()?;
-        let [(run, first), (command, _), rest @ ..] = &args.all[..] else {
+        let [(run, first), (command, second), ..] = &self.args.as_ref()?.all[..] else {
             return None;
         };
         // An option of `run` would stand where the command is expected.
         if !self.is_wrapped() || run != "run" || command.is_empty() || command.starts_with('-') {
             return None;
         }
-        let end = rest.first().map_or(args.end, |(_, next)| next.start);
         Some(vec![
             (self.at.clone(), quote(command)),
-            (first.start..end, String::new()),
+            (first.clone(), String::new()),
+            (second.clone(), String::new()),
         ])
     }
 }
@@ -143,43 +149,59 @@ pub(super) fn edit(
 /// `NAME=value` lines as dotenv tools read them: comments, `export`, quotes,
 /// and quoted values over several lines.
 pub fn env(text: &str) -> Reading {
-    let mut slots = Vec::new();
+    let mut reading = Reading::default();
     let mut at = usize::from(text.starts_with('\u{feff}')) * 3;
     while at < text.len() {
-        // Readers of these files also accept the line ending of old Macs.
-        let end = text[at..].find(['\n', '\r']).map_or(text.len(), |n| at + n);
+        let end = line_end(text, at);
+        let line = &text[at..end];
+        let note = line.trim_start().strip_prefix('#');
+        let line = note.unwrap_or(line);
         let mut next = end + 1;
-        if let Some((name, start)) = assignment(&text[at..end]) {
-            let start = at + start;
-            let value = match text[start..].chars().next() {
-                Some(mark @ ('"' | '\'' | '`')) => {
-                    let close = text[start + 1..].find(mark).map(|n| start + 1 + n);
-                    close.map(|close| {
-                        next = text[close..].find('\n').map_or(text.len(), |n| close + n) + 1;
-                        start + 1..close
-                    })
-                }
-                _ => {
-                    let line = &text[start..end.max(start)];
-                    let line = line.find(" #").map_or(line, |comment| &line[..comment]);
-                    Some(start..start + line.trim_end().len())
-                }
+        if let Some((name, start)) = assignment(line) {
+            let start = end - line.len() + start;
+            let quoted = quoted(text, start).filter(|value| note.is_none() || value.end < end);
+            let value = quoted.unwrap_or_else(|| {
+                // A quote that is never closed is an ordinary letter.
+                let start = start + usize::from(text[start..end].starts_with(QUOTES));
+                let value = &text[start..end];
+                let value = value.find(" #").map_or(value, |comment| &value[..comment]);
+                start..start + value.trim_end().len()
+            });
+            next = line_end(text, value.end) + 1;
+            let slot = Slot {
+                server: None,
+                name: name.to_owned(),
+                value: text[value.clone()].to_owned(),
+                at: value,
             };
-            if let Some(at) = value {
-                slots.push(Slot {
-                    server: None,
-                    name: name.to_owned(),
-                    value: text[at.clone()].to_owned(),
-                    at,
-                });
+            match note {
+                None => reading.slots.push(slot),
+                Some(_) => reading.notes.push(slot),
             }
         }
         at = next;
     }
-    Reading {
-        slots,
-        servers: Vec::new(),
-    }
+    reading
+}
+
+const QUOTES: [char; 3] = ['"', '\'', '`'];
+
+/// Readers of these files also accept the line ending of old Macs.
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find(['\n', '\r']).map_or(text.len(), |n| at + n)
+}
+
+/// What stands between two quotes, if nothing but a comment follows them.
+fn quoted(text: &str, start: usize) -> Option<Range<usize>> {
+    let mark = text[start..]
+        .chars()
+        .next()
+        .filter(|c| QUOTES.contains(c))?;
+    let inside = start + 1;
+    let mut ends = text[inside..].match_indices(mark).map(|(n, _)| inside + n);
+    let end = ends.find(|end| !text[inside..*end].ends_with('\\'))?;
+    let rest = text[end + 1..line_end(text, end)].trim_start();
+    (rest.is_empty() || rest.starts_with('#')).then_some(inside..end)
 }
 
 fn assignment(line: &str) -> Option<(&str, usize)> {
@@ -201,76 +223,117 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
     let mut reading = Reading::default();
     if let Some(Json::Object(root)) = &parsed.value {
         if let Some(env) = root.get_object("env") {
-            json_texts(text, env, None, &mut reading.slots);
+            for property in &env.properties {
+                let name = property.name.as_str();
+                json_slot(text, name, &property.value, None, &mut reading.slots);
+            }
         }
-        json_servers(text, root, &mut reading)?;
+        json_servers(text, root, &mut Vec::new(), &mut reading)?;
     }
     Ok(reading)
 }
 
-fn json_servers(text: &str, object: &Object, reading: &mut Reading) -> Result<(), Fail> {
+fn json_servers(
+    text: &str,
+    object: &Object,
+    path: &mut Vec<String>,
+    reading: &mut Reading,
+) -> Result<(), Fail> {
     for property in &object.properties {
         let Json::Object(inner) = &property.value else {
             continue;
         };
-        if !matches!(property.name.as_str(), "mcpServers" | "servers") {
-            json_servers(text, inner, reading)?;
-            continue;
-        }
-        for server in &inner.properties {
-            let Json::Object(settings) = &server.value else {
-                continue;
-            };
-            let number = Some(reading.servers.len());
-            let args = settings.get_array("args");
-            if args.is_none() && settings.get("args").is_some() {
-                let name = server.name.as_str();
-                return Err(format!("The \"args\" of {name} are not a list.").into());
-            }
-            let command = settings.get_string("command").map(|command| Command {
-                text: command.value.to_string(),
-                at: command.range.start..command.range.end,
-                args: args.map(|a| Args {
-                    end: a.range.end - 1,
-                    all: a.elements.iter().map(json_arg).collect(),
-                }),
-                syntax: Syntax::Json,
-            });
-            for values in ["env", "headers"] {
-                if let Some(values) = settings.get_object(values) {
-                    json_texts(text, values, number, &mut reading.slots);
+        path.push(property.name.as_str().to_owned());
+        if matches!(path[path.len() - 1].as_str(), "mcpServers" | "servers") {
+            for server in &inner.properties {
+                if let Json::Object(settings) = &server.value {
+                    path.push(server.name.as_str().to_owned());
+                    json_server(text, settings, path, reading)?;
+                    path.pop();
                 }
             }
-            for arg in args.iter().flat_map(|a| &a.elements) {
-                json_slot(text, "", arg, number, &mut reading.slots);
-            }
-            reading.servers.push(Server {
-                name: server.name.as_str().to_owned(),
-                command,
-            });
+        } else {
+            json_servers(text, inner, path, reading)?;
         }
+        path.pop();
     }
     Ok(())
 }
 
-fn json_arg(value: &Json) -> (String, Range<usize>) {
+fn json_server(
+    text: &str,
+    settings: &Object,
+    path: &[String],
+    reading: &mut Reading,
+) -> Result<(), Fail> {
+    let number = Some(reading.servers.len());
+    let args = settings.get_array("args");
+    if args.is_none() && settings.get("args").is_some() {
+        let name = &path[path.len() - 1];
+        return Err(format!("The \"args\" of {name} are not a list.").into());
+    }
+    let command = settings.get_string("command").map(|command| Command {
+        text: command.value.to_string(),
+        at: command.range.start..command.range.end,
+        args: args.map(|a| Args {
+            end: a.range.end - 1,
+            all: a.elements.iter().map(|arg| json_arg(text, arg)).collect(),
+        }),
+        syntax: Syntax::Json,
+    });
+    let mut reads_the_vault = false;
+    for values in ["env", "headers"] {
+        for property in settings
+            .get_object(values)
+            .iter()
+            .flat_map(|v| &v.properties)
+        {
+            let name = property.name.as_str();
+            reads_the_vault |= json_slot(text, name, &property.value, number, &mut reading.slots);
+        }
+    }
+    for arg in args.iter().flat_map(|a| &a.elements) {
+        reads_the_vault |= json_slot(text, "", arg, number, &mut reading.slots);
+    }
+    reading.servers.push(Server {
+        path: path.to_vec(),
+        reads_the_vault,
+        command,
+    });
+    Ok(())
+}
+
+fn json_arg(text: &str, value: &Json) -> (String, Range<usize>) {
     use jsonc_parser::common::Ranged;
-    let text = value.as_string_lit().map(|text| text.value.to_string());
+    let word = value.as_string_lit().map(|text| text.value.to_string());
     let range = value.range();
-    (text.unwrap_or_default(), range.start..range.end)
+    let at = range.start..with_comma(text, range.end);
+    (word.unwrap_or_default(), at)
 }
 
-fn json_texts(text: &str, object: &Object, server: Option<usize>, slots: &mut Vec<Slot>) {
-    for property in &object.properties {
-        json_slot(text, property.name.as_str(), &property.value, server, slots);
+/// Where an element of a list ends with the comma and the space behind it.
+fn with_comma(text: &str, end: usize) -> usize {
+    let rest = text[end..].trim_start();
+    match rest.strip_prefix(',') {
+        Some(rest) => text.len() - rest.trim_start().len(),
+        None => end,
     }
 }
 
-fn json_slot(text: &str, name: &str, value: &Json, server: Option<usize>, slots: &mut Vec<Slot>) {
-    if let Json::StringLit(string) = value {
-        let at = string.range.start + 1..string.range.end - 1;
-        push_plain(text, name, &string.value, at, server, slots);
-    }
+/// Adds a value that is text. True if it names a key in the vault.
+fn json_slot(
+    text: &str,
+    name: &str,
+    value: &Json,
+    server: Option<usize>,
+    slots: &mut Vec<Slot>,
+) -> bool {
+    let Json::StringLit(string) = value else {
+        return false;
+    };
+    let at = string.range.start + 1..string.range.end - 1;
+    push_plain(text, name, &string.value, at, server, slots);
+    !names_in(&string.value).is_empty()
 }
 
 /// Text written with escapes has no one to one position, and no key needs one.
@@ -314,7 +377,10 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
                 args: match args {
                     Some(args) => Some(Args {
                         end: args.span()?.end - 1,
-                        all: args.iter().map(toml_arg).collect::<Option<_>>()?,
+                        all: args
+                            .iter()
+                            .map(|arg| toml_arg(text, arg))
+                            .collect::<Option<_>>()?,
                     }),
                     None => None,
                 },
@@ -335,33 +401,45 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
                 },
             })
         });
+        let mut reads_the_vault = false;
         for values in ["env", "http_headers"] {
             let values = settings.get(values).and_then(|item| item.as_table_like());
             for (name, value) in values.iter().flat_map(|v| TableLike::iter(*v)) {
                 if let Some(value) = value.as_value() {
-                    toml_slot(text, name, value, number, &mut reading.slots);
+                    reads_the_vault |= toml_slot(text, name, value, number, &mut reading.slots);
                 }
             }
         }
         for arg in args.iter().flat_map(|a| a.iter()) {
-            toml_slot(text, "", arg, number, &mut reading.slots);
+            reads_the_vault |= toml_slot(text, "", arg, number, &mut reading.slots);
         }
         reading.servers.push(Server {
-            name: name.to_owned(),
+            path: vec![name.to_owned()],
+            reads_the_vault,
             command,
         });
     }
     Ok(reading)
 }
 
-fn toml_arg(value: &Toml) -> Option<(String, Range<usize>)> {
-    Some((value.as_str().unwrap_or_default().to_owned(), value.span()?))
+fn toml_arg(text: &str, value: &Toml) -> Option<(String, Range<usize>)> {
+    let (word, at) = (value.as_str().unwrap_or_default(), value.span()?);
+    Some((word.to_owned(), at.start..with_comma(text, at.end)))
 }
 
-fn toml_slot(text: &str, name: &str, value: &Toml, server: Option<usize>, slots: &mut Vec<Slot>) {
-    if let (Some(string), Some(at)) = (value.as_str(), value.span()) {
-        push_plain(text, name, string, at.start + 1..at.end - 1, server, slots);
-    }
+/// Like `json_slot`.
+fn toml_slot(
+    text: &str,
+    name: &str,
+    value: &Toml,
+    server: Option<usize>,
+    slots: &mut Vec<Slot>,
+) -> bool {
+    let (Some(string), Some(at)) = (value.as_str(), value.span()) else {
+        return false;
+    };
+    push_plain(text, name, string, at.start + 1..at.end - 1, server, slots);
+    !names_in(string).is_empty()
 }
 
 #[cfg(test)]
@@ -513,7 +591,11 @@ mod tests {
             [("A", "1"), ("B", "2"), ("C", "3")]
         );
         // Both common readers go on after a quote that is never closed.
-        assert_eq!(pairs(&env("A=\"open\nB=2\n")), [("B", "2")]);
+        assert_eq!(pairs(&env("A=\"open\nB=2\n")), [("A", "open"), ("B", "2")]);
+        let later = env("A=\"open\nB=2\nC=\"three\"\n");
+        assert_eq!(pairs(&later), [("A", "open"), ("B", "2"), ("C", "three")]);
+        let inside = env("A=\"x\\\"y\"\nB='1'\rC=2\r");
+        assert_eq!(pairs(&inside), [("A", "x\\\"y"), ("B", "1"), ("C", "2")]);
         let text = "\u{feff}{\"env\":{\"A\":\"1\"}}";
         let reading = json(text).unwrap();
         assert_eq!(pairs(&reading), [("A", "1")]);

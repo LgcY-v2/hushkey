@@ -24,9 +24,10 @@ pub(super) fn pending(source: &Source, id: &str) -> bool {
         return false;
     };
     let dir = scratch(path, id);
-    dir.join("old").exists()
-        || dir.join("replaced").exists()
-        || (!path.exists() && dir.join("new").exists())
+    let may_be = |path: &Path| path.try_exists().unwrap_or(true);
+    may_be(&dir.join("old"))
+        || may_be(&dir.join("replaced"))
+        || (!path.exists() && may_be(&dir.join("new")))
 }
 
 pub(super) fn write(
@@ -252,13 +253,14 @@ fn swap(path: &Path, next: &Path, backup: &Path) -> io::Result<()> {
 
 /// Finishes a write that was interrupted. Afterwards the file has its name again
 /// and holds the text of `before`, of `after`, or what someone saved since.
-pub(super) fn resume(file: &ChangedFile) -> Result<(), Fail> {
+/// Returns the folder of the write if it holds anything that is not ours.
+pub(super) fn resume(file: &ChangedFile) -> Result<Option<PathBuf>, Fail> {
     let Source::File { path, .. } = &file.source else {
-        return Ok(());
+        return Ok(None);
     };
     let dir = scratch(path, &file.stage);
     if !dir.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let [old, replaced, new] = ["old", "replaced", "new"].map(|name| dir.join(name));
     if !path.try_exists()? {
@@ -271,32 +273,26 @@ pub(super) fn resume(file: &ChangedFile) -> Result<(), Fail> {
         }
     }
     let is_ours = |text: &[u8]| [&file.before, &file.after].contains(&&fingerprint(text));
-    if old.try_exists()? {
-        let (now, displaced) = (fs::read(path)?, fs::read(&old)?);
-        if !is_ours(&now) && !is_ours(&displaced) {
-            let text = format!(
-                "someone saved it twice, and the other version is {}",
-                old.display()
-            );
-            return Err(text.into());
-        }
-        if is_ours(&now) && fingerprint(&displaced) != file.after {
-            restore(path, &old, &now)?;
-        } else {
-            discard(&old, &displaced)?;
-        }
-    }
-    for copy in [&replaced, &new] {
+    let discard_ours = |copy: &Path| -> Result<(), Fail> {
         if copy.try_exists()? {
             let text = fs::read(copy)?;
             if is_ours(&text) {
                 discard(copy, &text)?;
             }
         }
+        Ok(())
+    };
+    discard_ours(&replaced)?;
+    if old.try_exists()? && !replaced.try_exists()? {
+        let (now, displaced) = (fs::read(path)?, fs::read(&old)?);
+        // The text from before the move, or what someone saved during the write.
+        if is_ours(&now) && fingerprint(&displaced) != file.after {
+            restore(path, &old, &now)?;
+        }
     }
-    // Something that is not ours may lie in there. It stays.
-    fs::remove_dir(&dir).ok();
-    Ok(())
+    discard_ours(&old)?;
+    discard_ours(&new)?;
+    Ok(fs::remove_dir(&dir).is_err().then_some(dir))
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! places, and fingerprints, never a key.
 
 use super::*;
-use crate::swap::{names_in, replace_names};
+use crate::swap::replace_names;
 use slots::{Edit, apply};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -16,17 +16,16 @@ pub struct Change {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChangedFile {
     pub source: Source,
-    /// The moved keys and their fingerprints.
-    pub(super) keys: BTreeMap<String, String>,
+    /// The keys that went from here into the vault.
+    pub(super) names: BTreeSet<String>,
     /// Fingerprints of the whole text.
     pub(super) before: String,
     pub(super) after: String,
     /// Takes the text of `after` back to the text of `before`, byte for byte.
+    /// Empty once an undo has begun to write a text that is neither.
     inverse: Vec<Patch>,
-    /// Where the keys stood, for a file that someone changed since then.
-    fields: Vec<Field>,
     /// MCP servers that this move put `hushkey run` in front of.
-    pub(super) wrapped: Vec<String>,
+    pub(super) wrapped: Vec<Vec<String>>,
     /// The folder beside the file that holds both versions during a write.
     pub(super) stage: String,
 }
@@ -39,21 +38,14 @@ struct Patch {
     literal: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-struct Field {
-    server: Option<String>,
-    name: String,
-    key: String,
-}
-
 type Keys = BTreeMap<String, Zeroizing<String>>;
 
 impl ChangedFile {
     pub(super) fn prepare(
         place: &Place,
         edits: Vec<Edit>,
-        keys: BTreeMap<String, String>,
-        wrapped: Vec<String>,
+        names: BTreeSet<String>,
+        wrapped: Vec<Vec<String>>,
     ) -> Result<(Self, Zeroizing<String>), Fail> {
         let mut inverse = Vec::new();
         let text = Zeroizing::new(slots::edit(
@@ -68,24 +60,12 @@ impl ChangedFile {
                 });
             },
         )?);
-        let reading = place.source.reading(&text)?;
-        let field = |patch: &Patch| {
-            let inside = |s: &&Slot| s.at.start <= patch.at.start && patch.at.end <= s.at.end;
-            let slot = reading.slots.iter().find(inside)?;
-            Some(Field {
-                server: reading.server(slot).map(String::from),
-                name: slot.name.clone(),
-                key: patch.inserted.strip_prefix(REFERENCE)?.to_owned(),
-            })
-        };
-        let moved = inverse.iter().filter(|patch| patch.literal.is_none());
-        let fields = moved.map(field).collect::<Option<_>>();
+        place.source.reading(&text)?;
         let file = Self {
             source: place.source.clone(),
-            keys,
+            names,
             before: fingerprint(&*place.text),
             after: fingerprint(&*text),
-            fields: fields.ok_or("a key would stand where nobody reads it")?,
             inverse,
             wrapped,
             stage: vault::random_text(26)?,
@@ -93,95 +73,68 @@ impl ChangedFile {
         Ok((file, text))
     }
 
-    /// The text of `now` with the keys back in it. Names the keys that cannot go back.
+    /// The text of `now` with the keys back in it. `stay` hears what is left.
+    ///
+    /// A file that is as the move left it gets its old bytes. In any other, each
+    /// reference to a key of this move becomes the key, wherever it stands by now.
     fn restored(
         &self,
         now: &str,
         keys: &Keys,
         stay: &mut Vec<String>,
     ) -> Result<Zeroizing<String>, Fail> {
-        let real = |name: &str| {
-            let same =
-                |key: &&Zeroizing<String>| self.keys.get(name) == Some(&fingerprint(&***key));
-            keys.get(name).filter(same).map(|key| key.to_string())
-        };
-        let all_there = self.keys.keys().all(|name| real(name).is_some());
-        let edits = if all_there && fingerprint(now) == self.after {
+        if !self.inverse.is_empty() && fingerprint(now) == self.after {
             let old = |patch: &Patch| match &patch.literal {
                 Some(text) => Some(text.clone()),
-                None => real(patch.inserted.strip_prefix(REFERENCE)?),
+                None => {
+                    let name = patch.inserted.strip_prefix(REFERENCE)?;
+                    Some(keys.get(name)?.to_string())
+                }
             };
             let edits = self.inverse.iter().map(|p| Some((p.at.clone(), old(p)?)));
-            edits
-                .collect::<Option<_>>()
-                .ok_or("The record is damaged.")?
-        } else {
-            self.edits_for(now, real, stay)?
-        };
-        let text = Zeroizing::new(apply(now, edits)?);
-        self.source.reading(&text)?;
-        Ok(text)
+            if let Some(edits) = edits.collect() {
+                return Ok(Zeroizing::new(apply(now, edits)?));
+            }
+        }
+        let mut deleted = BTreeSet::new();
+        let text = Zeroizing::new(replace_names(now, |at| {
+            let name = self.names.get(&now[at])?;
+            let key = keys.get(name);
+            if key.is_none() {
+                deleted.insert(name);
+            }
+            key.map(|key| key.to_string())
+        }));
+        let deleted = deleted.into_iter();
+        stay.extend(deleted.map(|name| format!("{REFERENCE}{name}, because you deleted the key")));
+        self.unwrapped(text, stay)
     }
 
-    /// The edits for a file that looks different by now. A key goes back to the
-    /// same variable of the same server, wherever that stands.
-    fn edits_for(
+    /// Takes `hushkey run` away from the servers that need nothing from it now.
+    fn unwrapped(
         &self,
-        now: &str,
-        real: impl Fn(&str) -> Option<String>,
+        text: Zeroizing<String>,
         stay: &mut Vec<String>,
-    ) -> Result<Vec<Edit>, Fail> {
-        let reading = self.source.reading(now)?;
-        let mut expected: BTreeMap<&Field, usize> = BTreeMap::new();
-        for field in &self.fields {
-            *expected.entry(field).or_default() += 1;
-        }
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut done = BTreeSet::new();
-        for (field, count) in expected {
-            let name = &field.key;
-            let slots = reading.slots.iter().filter(|slot| {
-                slot.name == field.name && reading.server(slot) == field.server.as_deref()
-            });
-            let found: Vec<_> = slots.flat_map(|slot| references(slot, name)).collect();
-            // One of them is the person's own, and nothing says which.
-            if found.len() > count {
-                return Err(format!("{REFERENCE}{name} stands in it more than once").into());
-            }
-            match real(name) {
-                _ if found.is_empty() => continue,
-                Some(key) => edits.extend(found.into_iter().map(|at| (at, key.clone()))),
-                None => stay.push(format!(
-                    "{REFERENCE}{name}, because the key was deleted or replaced"
-                )),
-            }
-            done.insert(name.as_str());
-        }
-        for name in names_in(now) {
-            if self.keys.contains_key(name) && done.insert(name) {
-                stay.push(format!("{REFERENCE}{name}, because someone moved it"));
-            }
-        }
-        // A server that still reads from the vault needs `hushkey run`.
-        for (number, server) in reading.servers.iter().enumerate() {
+    ) -> Result<Zeroizing<String>, Fail> {
+        // The keys go back also into a file that someone left broken.
+        let servers = self.source.reading(&text).unwrap_or_default().servers;
+        let mut edits = Vec::new();
+        for server in servers.iter().filter(|s| self.wrapped.contains(&s.path)) {
             let command = server.command.as_ref().filter(|c| c.is_wrapped());
-            let (true, Some(command)) = (self.wrapped.contains(&server.name), command) else {
+            let Some(command) = command.filter(|_| !server.reads_the_vault) else {
                 continue;
             };
-            let mut slots = reading.slots.iter().filter(|s| s.server == Some(number));
-            let reads_on = slots.any(|slot| {
-                let names = names_in(&slot.value);
-                let back = edits
-                    .iter()
-                    .filter(|(at, _)| slot.at.start <= at.start && at.end <= slot.at.end);
-                names.len() > back.count()
-            });
-            if !reads_on {
-                let changed = || format!("the start of {} was changed", server.name);
-                edits.extend(command.unwrap().ok_or_else(changed)?);
+            match command.unwrap() {
+                Some(both) => edits.extend(both),
+                None => stay.push(format!(
+                    "hushkey run in front of {}, because its start was changed",
+                    server.name()
+                )),
             }
         }
-        Ok(edits)
+        let plain = Zeroizing::new(apply(&text, edits)?);
+        let is_sound = self.source.reading(&plain).is_ok();
+        Ok(if is_sound { plain } else { text })
     }
 
     /// Whether the file may still hold what this move wrote. Not knowing is a yes.
@@ -195,28 +148,17 @@ impl ChangedFile {
     }
 }
 
-/// Where `hushkey:name` stands in a file, inside this value.
-fn references(slot: &Slot, name: &str) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
-    replace_names(&slot.value, |at| {
-        if slot.value[at.clone()] == *name {
-            let start = slot.at.start + at.start - REFERENCE.len();
-            found.push(start..slot.at.start + at.end);
-        }
-        None
-    });
-    found
-}
-
 #[derive(Default)]
 pub struct Undone {
-    /// Files that are exactly as before.
+    /// Places that are exactly as before.
     pub same: usize,
-    /// Files with the keys back in and everything else as it was found.
+    /// Places with the keys back in and everything else as it was found.
     pub newer: Vec<String>,
-    /// References that this undo leaves in a file for good, and why.
+    /// Files and variables that are not there any more.
+    pub gone: Vec<String>,
+    /// What this undo leaves behind for good, and why.
     pub stay: Vec<String>,
-    /// Files that wait for the next undo, and why.
+    /// Places that wait for the next undo, and why.
     pub waiting: Vec<(String, String)>,
 }
 
@@ -229,9 +171,9 @@ pub fn undo(safe: &mut dyn Safe) -> Result<Option<Undone>, Fail> {
     let mut out = Undone::default();
     let mut waiting = Vec::new();
     for index in 0..change.files.len() {
-        if let Err(why) = put_back(index, &mut change, &keys, safe, &mut out) {
+        if let Err(error) = put_back(index, &mut change, &keys, safe, &mut out) {
             let file = change.files[index].clone();
-            out.waiting.push((file.source.to_string(), why.to_string()));
+            out.waiting.push((file.source.to_string(), why(&error)));
             waiting.push(file);
         }
     }
@@ -245,6 +187,7 @@ pub fn undo(safe: &mut dyn Safe) -> Result<Option<Undone>, Fail> {
     Ok(Some(out))
 }
 
+/// An error is one that can go away, such as a program that has the file open.
 fn put_back(
     index: usize,
     change: &mut Change,
@@ -253,39 +196,64 @@ fn put_back(
     out: &mut Undone,
 ) -> Result<(), Fail> {
     let file = &change.files[index];
-    replace::resume(file)?;
-    let Some(now) = file.source.current()? else {
-        return Ok(());
-    };
-    let found = fingerprint(&*now);
-    if found == file.before {
-        out.same += 1;
-        return Ok(());
+    let label = file.source.to_string();
+    if let Some(folder) = replace::resume(file)? {
+        out.stay.push(format!(
+            "{}, because it holds what someone else saved there",
+            folder.display()
+        ));
     }
+    let now = match file.source.current() {
+        Ok(Some(now)) => now,
+        Ok(None) => {
+            out.gone.push(label);
+            return Ok(());
+        }
+        Err(error) if is_no_text(&error) => {
+            out.stay
+                .push(format!("{label}, because it is not UTF-8 text any more"));
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let was_begun = file.inverse.is_empty();
+    let found = fingerprint(&*now);
     let mut stay = Vec::new();
-    let text = file.restored(&now, keys, &mut stay)?;
-    let (label, target) = (file.source.to_string(), fingerprint(&*text));
-    let is_same = target == file.before;
+    let text = match found == file.before {
+        true => now.clone(),
+        false => file.restored(&now, keys, &mut stay)?,
+    };
+    let target = fingerprint(&*text);
+    let is_same = target == file.before && !was_begun;
     if target != found {
         // If the terminal closes after the write, the next undo has to know this
         // text as restored. So the vault hears of it first.
+        let mut sealed = change.clone();
+        let next = &mut sealed.files[index];
+        next.stage = vault::random_text(26)?;
         if !is_same {
-            let mut sealed = change.clone();
-            sealed.files[index].before = target;
-            sealed.files[index].after = found;
-            safe.finish(change, &sealed)?;
-            *change = sealed;
+            next.inverse.clear();
+            next.before = target;
+            next.after = found.clone();
         }
+        safe.finish(change, &sealed)?;
+        *change = sealed;
         let file = &change.files[index];
         if !write(&file.source, &file.stage, &now, &text, || Ok(()))? {
             return Err("it changed just now".into());
         }
-        match is_same {
-            true => out.same += 1,
-            false => out.newer.push(label.clone()),
-        }
+    }
+    if is_same {
+        out.same += 1;
+    } else if was_begun || now != text {
+        out.newer.push(label.clone());
     }
     let stay = stay.into_iter().map(|line| format!("{label}  {line}"));
     out.stay.extend(stay);
     Ok(())
+}
+
+fn is_no_text(error: &Fail) -> bool {
+    let error = error.downcast_ref::<std::io::Error>();
+    error.is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
 }
