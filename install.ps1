@@ -1,0 +1,50 @@
+# Installs Hushkey for this Windows account. No administrator needed.
+#   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
+# Remove it again:  hushkey undo; Remove-Item -Recurse ~\.hushkey
+
+& {
+    param([string]$From = 'https://github.com/LgcY-v2/hushkey/releases/latest/download')
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+
+    $bin = Join-Path $HOME '.hushkey\bin'
+    $exe = Join-Path $bin 'hushkey.exe'
+    $new = Join-Path $bin 'hushkey.new.exe'
+    New-Item -ItemType Directory -Force $bin | Out-Null
+
+    Invoke-WebRequest "$From/hushkey.exe" -OutFile $new -UseBasicParsing
+    $sum = (Invoke-WebRequest "$From/hushkey.exe.sha256" -UseBasicParsing).Content
+    if ($sum -is [byte[]]) { $sum = [Text.Encoding]::ASCII.GetString($sum) }
+    if ((Get-FileHash $new).Hash -ne $sum.Split()[0]) {
+        Remove-Item $new
+        throw 'The download does not match its checksum. Nothing was installed.'
+    }
+
+    # A running program can be renamed but not overwritten.
+    if (Test-Path $exe) {
+        Get-ChildItem $bin 'hushkey.old*.exe' | Remove-Item -ErrorAction SilentlyContinue
+        Rename-Item $exe "hushkey.old$(Get-Random).exe"
+    }
+    Rename-Item $new 'hushkey.exe'
+
+    # Reads and writes the raw value, so entries such as %USERPROFILE% stay as they are.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if ($path.Split(';') -notcontains $bin) {
+        $key.SetValue('Path', ($path.TrimEnd(';') + ";$bin").TrimStart(';'), 'ExpandString')
+        # Any change through this call tells running programs to read the variables again.
+        [Environment]::SetEnvironmentVariable('HUSHKEY_INSTALL', $null, 'User')
+    }
+    $key.Close()
+    if ($env:Path.Split(';') -notcontains $bin) { $env:Path += ";$bin" }
+
+    $size = '{0:N1} MB' -f ((Get-Item $exe).Length / 1MB)
+    Write-Host ''
+    Write-Host "  $(& $exe --version)   one file, $size, checksum ok"
+    Write-Host '  It works in this terminal already.'
+    Write-Host ''
+    Write-Host '  Next:  ' -NoNewline
+    Write-Host 'hushkey scan' -ForegroundColor White
+    Write-Host ''
+} @args
