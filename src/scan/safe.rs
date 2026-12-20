@@ -11,17 +11,24 @@ pub trait Safe {
     fn pipe(&self) -> Option<&str> {
         None
     }
-    /// Fails unless the vault has each of these keys with this fingerprint.
+    /// Fails unless the vault still has each of these keys with this generation.
     fn verify(&mut self, keys: BTreeMap<String, String>) -> Result<(), Fail>;
-    /// Stores a key and returns its name. A value that is already there keeps
+    /// Stores a key and says where. A value that is already there keeps
     /// its name; a new value under a taken name gets a suffix.
-    fn put(&mut self, key: NewKey) -> Result<String, Fail>;
+    fn put(&mut self, key: NewKey) -> Result<Stored, Fail>;
     /// Seals the list of files before any of them is written.
     fn remember(&mut self, change: &Change) -> Result<(), Fail>;
     fn last_change(&mut self) -> Result<Option<Change>, Fail>;
     /// Asks the person, then returns the real keys of the last change.
     fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail>;
     fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail>;
+}
+
+/// Where a key is in the vault, and which version of it.
+#[derive(Clone)]
+pub struct Stored {
+    pub name: String,
+    pub generation: String,
 }
 
 /// The vault behind the helper that listens on this pipe.
@@ -62,7 +69,7 @@ impl Safe for InVault {
         }
     }
 
-    fn put(&mut self, key: NewKey) -> Result<String, Fail> {
+    fn put(&mut self, key: NewKey) -> Result<Stored, Fail> {
         let order = Order::Put {
             name: key.name,
             value: key.value,
@@ -70,7 +77,7 @@ impl Safe for InVault {
             provider: key.provider,
         };
         match self.ask(order)? {
-            Reply::Name(name) => Ok(name),
+            Reply::Stored { name, generation } => Ok(Stored { name, generation }),
             _ => Err(unknown()),
         }
     }

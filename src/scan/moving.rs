@@ -22,6 +22,7 @@ struct Draft<'a> {
     file: ChangedFile,
     text: Zeroizing<String>,
     names: BTreeMap<String, Kind>,
+    generations: BTreeMap<String, String>,
 }
 
 /// Stores the chosen keys, seals the list of places, and then rewrites them.
@@ -51,10 +52,9 @@ pub fn move_keys(
     };
     for draft in drafts {
         let (file, label) = (draft.file, &draft.place.label);
-        let (old, keys) = (&draft.place.text, file.keys.clone());
-        match write(&file.source, &file.stage, old, &draft.text, || {
-            safe.verify(keys)
-        }) {
+        let check = || safe.verify(draft.generations);
+        let old = &draft.place.text;
+        match write(&file.source, &file.stage, old, &draft.text, check) {
             Ok(true) => {
                 moved.files += 1;
                 moved.servers += file.wrapped.len();
@@ -90,7 +90,7 @@ fn drafts<'a>(
         .map(|found| found.secret.as_str())
         .collect();
     // The same key under the same rule gets one name.
-    let mut stored: Vec<(&str, Rule, String)> = Vec::new();
+    let mut all_stored: Vec<(&str, Rule, Stored)> = Vec::new();
     let mut drafts = Vec::new();
     for place in &scan.places {
         let is_backup = matches!(
@@ -104,30 +104,32 @@ fn drafts<'a>(
         let stays = |secret: &str| is_backup && declined.iter().any(|d| secret.contains(d));
         let mut edits = Vec::new();
         let (mut names, mut keys) = (BTreeMap::new(), BTreeMap::new());
+        let mut generations = BTreeMap::new();
         let mut servers = BTreeSet::new();
         for found in &place.found {
             if !chosen(&found.kind) || stays(&found.secret) {
                 continue;
             }
             let rule = judge::rule(&found.name, &found.kind);
-            let known = stored
+            let known = all_stored
                 .iter()
                 .find(|(secret, r, _)| *secret == found.secret.as_str() && *r == rule);
-            let name = match known {
-                Some((_, _, name)) => name.clone(),
+            let Stored { name, generation } = match known {
+                Some((_, _, stored)) => stored.clone(),
                 None => {
-                    let name = safe.put(NewKey {
+                    let stored = safe.put(NewKey {
                         name: found.name.clone(),
                         value: found.secret.clone(),
                         rule: rule.clone(),
                         provider: found.kind.provider().map(|p| p.name.clone()),
                     })?;
-                    stored.push((&found.secret, rule, name.clone()));
-                    name
+                    all_stored.push((&found.secret, rule, stored.clone()));
+                    stored
                 }
             };
             edits.push((found.at.clone(), format!("{REFERENCE}{name}")));
             keys.insert(name.clone(), fingerprint(&*found.secret));
+            generations.insert(name.clone(), generation);
             names.insert(name, found.kind.clone());
             servers.extend(found.server);
         }
@@ -147,6 +149,7 @@ fn drafts<'a>(
                 file,
                 text,
                 names,
+                generations,
             }),
             Err(error) => skipped.push(format!("{}  {error}", place.label)),
         }

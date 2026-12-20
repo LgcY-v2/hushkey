@@ -36,9 +36,12 @@ Run `cargo test` on Windows. The following checks use fake keys.
 
 - The agent gets a stand-in, which is worth nothing and dies with the run. Only the helper on this PC and the site you allowed get the real key.
 - "Once" allows the program, and what it starts, to use the key until the run ends. At that site they can do what the key allows, which can include spending money.
+- A yes is for one site. A key with three sites asks for each of them.
 - "This project" remembers the program you started, the folder, the key, and the site. The next run may start other programs in between.
+- If you replace or forget a key during a run, its open question and its WebSockets end. The run asks again for the new key, or gets nothing if its rule is another.
+- A proxy in `HTTPS_PROXY` sees the name of the site and encrypted bytes. A company that installed its own root certificate on this PC can read what goes to a site, also the key. Hushkey trusts what an administrator installed for the whole PC, because nothing would work in such a network otherwise. It does not trust a certificate that only your account has, since your agent could add one.
 - Within a run you allowed, `hushkey:NAME` works like the stand-in. Before you share a file, look for secrets that `scan` did not know.
-- A site can return a secret in a form that Hushkey does not look for. It knows the key as it is and in base64, hex, URL, and JSON form. That cannot make an untrusted site safe.
+- A site can return a secret in a form that Hushkey does not look for. It knows the key as it is and in base64, hex, URL, and JSON form, in replies and in each WebSocket message. A key that a site cuts over two messages gets through. That cannot make an untrusted site safe.
 - A key set to `--as-it-is` goes to the program as the real value, and the program can keep it. Hushkey asks every time. `export` puts a key on the clipboard, and `undo` puts keys back into files, where other programs and backups can copy them.
 - Moving a key does not reach the copies made before. Replace it at the site it belongs to.
 - The helper has the real key in its memory while it works, and the window has the key you type and the recovery code it shows. Windows keeps other programs of yours out of both. It does not keep out an administrator, or a program that is part of Windows itself.

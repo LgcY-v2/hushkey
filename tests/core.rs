@@ -1660,7 +1660,7 @@ fn orders_for_scan_and_undo() {
             provider: Some("OpenAI".into()),
         };
         match bench.order(order).unwrap() {
-            Reply::Name(name) => name,
+            Reply::Stored { name, .. } => name,
             _ => panic!("no name"),
         }
     };

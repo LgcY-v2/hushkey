@@ -22,7 +22,7 @@ pub use judge::{Kind, is_open_key};
 pub use moving::{Moved, move_keys};
 use replace::write;
 pub(crate) use safe::exclusive;
-pub use safe::{InVault, NewKey, Safe};
+pub use safe::{InVault, NewKey, Safe, Stored};
 use slots::{Reading, Slot};
 pub use undo::{Change, ChangedFile, Undone, undo};
 

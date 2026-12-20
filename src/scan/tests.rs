@@ -69,13 +69,16 @@ struct Memory {
 }
 
 impl Safe for Memory {
-    fn put(&mut self, key: NewKey) -> Result<String, Fail> {
+    fn put(&mut self, key: NewKey) -> Result<Stored, Fail> {
+        // Here the value is its own generation.
+        let generation = fingerprint(&*key.value);
         if let Some((name, ..)) = self
             .keys
             .iter()
             .find(|(_, value, rule)| *value == key.value && *rule == key.rule)
         {
-            return Ok(name.clone());
+            let name = name.clone();
+            return Ok(Stored { name, generation });
         }
         let mut name = key.name.clone();
         let mut next = 2;
@@ -84,7 +87,7 @@ impl Safe for Memory {
             next += 1;
         }
         self.keys.push((name.clone(), key.value, key.rule));
-        Ok(name)
+        Ok(Stored { name, generation })
     }
     fn remember(&mut self, change: &Change) -> Result<(), Fail> {
         self.change = Some(serde_json::to_string(change)?);
@@ -107,9 +110,9 @@ impl Safe for Memory {
         if self.lose_key {
             self.keys.clear();
         }
-        for (name, digest) in keys {
+        for (name, generation) in keys {
             let mut keys = self.keys.iter();
-            if !keys.any(|(n, value, _)| *n == name && digest == fingerprint(&**value)) {
+            if !keys.any(|(n, value, _)| *n == name && generation == fingerprint(&**value)) {
                 return Err("A key is missing.".into());
             }
         }

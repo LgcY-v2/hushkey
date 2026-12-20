@@ -127,8 +127,14 @@ impl Entry {
         known_start(&self.hint)
     }
 
+    /// Whether a program may learn that it knows this value. For a password, a yes
+    /// would confirm a guess.
+    fn may_be_compared(&self) -> bool {
+        self.rule.standing == Standing::StandIn && self.own_lock.is_none()
+    }
+
     /// Random, and new each time a key is added.
-    fn generation(&self) -> &str {
+    pub fn generation(&self) -> &str {
         &self.value.nonce
     }
 }
@@ -428,11 +434,10 @@ impl Vault {
     ) -> Result<String, Fail> {
         let file = self.file()?;
         for (known, entry) in &file.keys {
-            // Any program may ask this, so it must not tell a password's name.
-            let compare = entry.rule == rule
-                && rule.standing == Standing::StandIn
-                && entry.own_lock.is_none();
-            if compare && *self.value(&file, known)? == secret.as_bytes() {
+            if entry.rule == rule
+                && entry.may_be_compared()
+                && *self.value(&file, known)? == secret.as_bytes()
+            {
                 return Ok(known.clone());
             }
         }
@@ -666,7 +671,7 @@ impl Vault {
             let raw = unprotect(&B64.decode(&entry.blob_b64)?, V1_ENTROPY)?;
             let file = self.file()?;
             if let Some(entry) = file.keys.get(&name) {
-                if entry.own_lock.is_some() || *self.value(&file, &name)? != *raw {
+                if !entry.may_be_compared() || *self.value(&file, &name)? != *raw {
                     imported.conflicts.push(name);
                 }
                 continue;
@@ -1289,7 +1294,8 @@ mod tests {
         assert_eq!(*vault.open("openai", "", &person).unwrap(), KEY);
         assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
         let again = vault.import(&old, known, &person).unwrap();
-        assert!(again.moved.is_empty() && again.conflicts.is_empty());
+        assert!(again.moved.is_empty());
+        assert_eq!(again.conflicts, ["mystery"]);
     }
 
     #[test]
@@ -1320,6 +1326,26 @@ mod tests {
             assert!(error.contains(word), "{error}");
             assert_eq!(home.text(), text);
         }
+    }
+
+    #[test]
+    fn an_old_vault_confirms_no_guess_at_a_password() {
+        let (home, mut vault) = Home::with_vault();
+        let person = NoHello(true);
+        let handed_over = Rule {
+            standing: Standing::HandedOver,
+            ..Rule::default()
+        };
+        let secret = "correct horse battery";
+        vault.add(NAME, secret, handed_over, None, &person).unwrap();
+        let mut said = |guess: &str| {
+            let blob = B64.encode(protect(guess.as_bytes(), V1_ENTROPY).unwrap());
+            let old = serde_json::json!({"schema":1,"secrets":{(NAME):{"blob_b64":blob}}});
+            let file = home.0.join("old.json");
+            std::fs::write(&file, old.to_string()).unwrap();
+            vault.import(&file, |_, _| None, &person).unwrap().conflicts
+        };
+        assert_eq!(said(secret), said("wrong"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
-        System::{Console::*, Diagnostics::Debug::*, ErrorReporting::*, Pipes::*, Threading::*},
+        System::{Console::*, Pipes::*, Threading::*},
     },
     core::{Error, PWSTR, Result},
 };
@@ -203,34 +203,10 @@ fn image(process: HANDLE) -> Result<Vec<u16>> {
 }
 
 fn startup() -> Result<(HANDLE, HANDLE)> {
-    if !crate::harden::is_closed() {
+    if !harden::may_hold_keys() {
         return Err(invalid());
     }
     unsafe {
-        for name in [ProcessExtensionPointDisablePolicy, ProcessSignaturePolicy] {
-            let mut policy = 0u32;
-            GetProcessMitigationPolicy(
-                GetCurrentProcess(),
-                name,
-                (&raw mut policy).cast(),
-                size_of::<u32>(),
-            )?;
-            if policy & 1 == 0 {
-                return Err(invalid());
-            }
-        }
-        let mode = THREAD_ERROR_MODE(GetErrorMode()) | SEM_NOGPFAULTERRORBOX;
-        SetErrorMode(mode);
-        let flags = WER_FAULT_REPORTING_FLAG_NOHEAP.0
-            | WER_FAULT_REPORTING_NO_UI
-            | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH
-            | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_HANG;
-        WerSetFlags(WER_FAULT_REPORTING(flags))?;
-        if WerGetFlags(GetCurrentProcess())?.0 & flags != flags
-            || !THREAD_ERROR_MODE(GetErrorMode()).contains(SEM_NOGPFAULTERRORBOX)
-        {
-            return Err(invalid());
-        }
         let input = GetStdHandle(STD_INPUT_HANDLE)?;
         let output = GetStdHandle(STD_OUTPUT_HANDLE)?;
         let pid = creator(input)?;

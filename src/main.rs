@@ -222,7 +222,7 @@ fn import_old_vault() -> Result<(), Fail> {
             let names = conflicts.join(", ");
             println!(
                 "  {} {names}",
-                careful("Only in the old file, because the name was taken:")
+                careful("Not brought over, because the name was taken:")
             );
         }
     }

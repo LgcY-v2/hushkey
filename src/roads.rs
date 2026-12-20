@@ -275,6 +275,19 @@ impl hyper::rt::Write for Far {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn asks_windows_where_a_name_is() {
+        let near = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = near.local_addr().unwrap().port();
+        let roads = Roads::real().unwrap();
+        // Nobody can look this one up, and the proxy would be asked to.
+        let roads = roads.through("http://127.0.0.1:9", "").unwrap();
+        let far = roads.connect(&format!("localhost:{port}")).await.unwrap();
+        assert_eq!(far.peer_addr().unwrap().port(), port);
+        let error = roads.connect("nowhere.invalid:443").await.unwrap_err();
+        assert!(error.to_string().contains("127.0.0.1:9"), "{error}");
+    }
+
     #[test]
     fn trusts_mozilla_and_the_administrator() {
         let roads = Roads::real().unwrap();

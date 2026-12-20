@@ -91,8 +91,8 @@ It ends with code 1 if anything gets through or could not be tried. It runs on e
 - **A fake Hushkey.** An agent can write to your user folder, so it could put another program in the place of `hushkey.exe` and wait for you to start it. Let your agent ask before it writes outside the project.
 - **A PIN prompt you did not start.** Windows shows the same prompt for every program, with a sentence the program chooses. One that runs as you can ask for Hushkey's key that way. Enter your PIN only right after you allowed something in Hushkey.
 - **Administrators,** and malware that was on your PC first. Start your agent from a normal terminal: one that runs as administrator can read every key.
-- **A company proxy** between your PC and the internet. Hushkey does not work through one yet.
 - **Keys outside the request headers.** A key that a program sends in the body of a request, or in a WebSocket message, stays a stand-in, and the site refuses it.
+- **Some company networks.** Hushkey uses the proxy in `HTTPS_PROXY`, but not one that wants a Windows sign-in.
 - **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.
 
 ## Works with

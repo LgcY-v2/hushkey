@@ -74,7 +74,7 @@ pub enum Order {
         id: String,
         remaining: Option<Change>,
     },
-    /// Read the stored values back without giving any keys to the caller.
+    /// Fails unless each key still has this generation and opens.
     Verify {
         keys: std::collections::BTreeMap<String, String>,
     },
@@ -96,7 +96,10 @@ pub const UNKNOWN_ANSWER: &str = "The helper answered in a way this version does
 #[derive(Deserialize, Serialize)]
 pub enum Reply {
     Run(Opened),
-    Name(String),
+    Stored {
+        name: String,
+        generation: String,
+    },
     Secret(Zeroizing<String>),
     Secrets(Vec<(String, Zeroizing<String>)>),
     Change(Option<Change>),
@@ -309,12 +312,15 @@ impl Office {
                 read.read_u8().await.ok();
             }
             Some(session) => {
-                let (_slots, _folder) = (session.slots, session.folder);
+                let _folder = session.folder;
+                let slots = session.slots;
                 tokio::select! {
                     () = serve(session.listener, session.socket, session.gate) => {}
                     _ = read.read_u8() => {}
                 }
-                // `serve` was dropped above, so the port is closed before this.
+                // The port is closed and no yes counts before the command hears
+                // that its run is over.
+                drop(slots);
                 write.write_all(b"\n").await?;
             }
         }
@@ -342,7 +348,9 @@ impl Office {
                 provider,
             } => {
                 vault.create(person)?;
-                Reply::Name(vault.put(&name, &value, rule, provider, person)?)
+                let name = vault.put(&name, &value, rule.clone(), provider, person)?;
+                let generation = vault.file()?.generation(&name, &rule)?;
+                Reply::Stored { name, generation }
             }
             Order::Add {
                 name,
@@ -418,11 +426,13 @@ impl Office {
             }
             Order::Verify { keys } => {
                 vault.unlock(person)?;
-                for (name, digest) in keys {
-                    let value = vault.open(&name, "Check the move", person)?;
-                    if crate::scan::fingerprint(&*value) != digest {
+                for (name, generation) in keys {
+                    let file = vault.file()?;
+                    let entry = file.keys.get(&name);
+                    if entry.is_none_or(|entry| entry.generation() != generation) {
                         return Err(format!("{name} changed during the move.").into());
                     }
+                    vault.open(&name, "Check the move", person)?;
                 }
                 Reply::Done
             }
