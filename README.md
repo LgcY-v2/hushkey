@@ -55,11 +55,13 @@ Nothing in the agent or your code changes. Tools read the same variable they alw
 
 ## You decide, once
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/window-light.png">
-  <img alt="The approval window: Claude Code wants python to use OPENAI_API_KEY at api.openai.com, with No, Once, and This project" src="docs/assets/window-dark.png" width="100%">
+  <img alt="The approval window: Claude Code wants python to use OPENAI_API_KEY at api.openai.com, with No, Once, and This project" src="docs/assets/window-dark.png" width="580">
 </picture>
+</p>
 
 The first time a key is used, a window shows who asks, which key, and the one site it goes to. Hold a button to allow this run, or this agent in this project from now on. Windows supplies every name in that window, so a program cannot call itself something else. Clicks that a program makes up do not count.
 

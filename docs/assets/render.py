@@ -2,11 +2,13 @@
 the approval window, and what the program printed.
 
     pip install playwright
-    python docs/assets/render.py
+    cargo run --example window-states -- target/window-states
+    python docs/assets/render.py target/window-states
 """
 
 import html
 import re
+import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -94,8 +96,17 @@ def terminal(theme, lines, command):
 {body}</pre></div>"""
 
 
-def draw():
-    pictures = {"hero": lambda t: crossing(t, 440, 48, 84, 1216)}
+def window(theme, states):
+    """The approval window as the program draws it, with its round corners."""
+    picture = (states / f"question-{theme}-200.png").resolve().as_uri()
+    return f"""
+<div id=picture style="width:580px;height:365px;border-radius:10px">
+  <img src="{picture}" width=580 height=365></div>"""
+
+
+def draw(states):
+    pictures = {"hero": lambda t: crossing(t, 440, 48, 84, 1216),
+                "window": lambda t: window(t, states)}
     for record in sorted((HERE / "printed").glob("*.txt")):
         command, _, lines = record.read_text(encoding="utf-8").partition("\n")
         pictures[record.stem] = lambda t, l=lines.rstrip("\n"), c=command: terminal(t, l, c)
@@ -132,4 +143,4 @@ def shoot(page, body, path, square=False):
 
 
 if __name__ == "__main__":
-    draw()
+    draw(Path(sys.argv[1]))
