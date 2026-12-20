@@ -79,7 +79,8 @@ pub(super) fn scan_at(
     let mut left = after.keys();
     let copies = moved.copies.values().flat_map(BTreeMap::values);
     left.extend(copies.map(|secret| secret.as_str()));
-    print_moved(&moved, &after.unread, before, left.len());
+    let is_rest = !moved.skipped.is_empty() && !after.keys().is_empty();
+    print_moved(&moved, &after.unread, before, left.len(), is_rest);
     Ok(i32::from(
         incomplete
             || after.is_incomplete()
@@ -221,6 +222,7 @@ pub(super) fn print_moved(
     unread: &[(PathBuf, String)],
     before: usize,
     after: usize,
+    is_rest: bool,
 ) {
     println!();
     for place in &moved.skipped {
@@ -309,7 +311,7 @@ pub(super) fn print_moved(
         }
         println!();
     }
-    if !moved.skipped.is_empty() {
+    if is_rest {
         println!(
             "  To move the rest, run {} again.\n",
             strong("hushkey scan")

@@ -223,7 +223,7 @@ impl ChangedFile {
             };
             stay.push(format!("{REFERENCE}{name}, {why}"));
         }
-        let text = self.unwrapped(text, &mut stay)?;
+        let text = self.unwrapped(now, text, &mut stay)?;
         Ok((text, stay))
     }
 
@@ -263,8 +263,10 @@ impl ChangedFile {
     }
 
     /// Takes `hushkey run` away from the servers that need nothing from it now.
+    /// `found` is the text before the keys went back.
     fn unwrapped(
         &self,
+        found: &str,
         mut text: Zeroizing<String>,
         stay: &mut Vec<String>,
     ) -> Result<Zeroizing<String>, Fail> {
@@ -281,11 +283,16 @@ impl ChangedFile {
                 }
             }
         }
+        let before = servers(found)?;
         let servers = servers(&text)?;
         let is_there = |path: &Vec<String>| servers.iter().any(|server| server.path == *path);
         let has_new_name = !self.wrapped.iter().all(is_there);
         for server in servers.iter().filter(|s| s.is_wrapped_for_nothing()) {
-            if has_new_name || self.wrapped.contains(&server.path) {
+            // A copy under another name lost its last reference just now.
+            let named_a_key =
+                |old: &slots::Server| old.path == server.path && !old.is_wrapped_for_nothing();
+            let is_copy = before.iter().any(named_a_key);
+            if is_copy || has_new_name || self.wrapped.contains(&server.path) {
                 let name = server.name();
                 stay.push(format!(
                     "hushkey run in front of {name}. Take it away there if {name} needs no key"

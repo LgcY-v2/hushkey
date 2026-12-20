@@ -134,7 +134,7 @@ Read on their own pages on 20 December 2026. Want a password manager that also d
 | `hushkey log` | Who used which key, and when |
 | `hushkey lock` | Closes the vault now. Start your agents again afterwards |
 | `hushkey forget NAME` | Deletes a key |
-| `hushkey export NAME` | Copies the real key to the clipboard. Windows Hello asks each time |
+| `hushkey export NAME` | Copies the real key to the clipboard. You approve it each time |
 | `hushkey recover` | Opens the vault with your recovery code, and lists the keys you have to add again |
 
 `hushkey help COMMAND` shows the options. In scripts, the exit code is the one of the command that ran, 77 if you said no, and 75 if nobody answered.

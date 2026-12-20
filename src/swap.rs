@@ -42,9 +42,10 @@ pub fn replace_names(
         out.push_str(&text[done..at]);
         let has = |letter: fn(&u8) -> bool| text.as_bytes()[start..end].iter().any(letter);
         // In `postgres://hushkey:s3cret@`, it is a user. A key there has a name such as
-        // `GITHUB_TOKEN`, and nothing else.
+        // `TOKEN` or `GITHUB_TOKEN-2`, and nothing else.
         let is_all = text[end..].starts_with(['@', ':']);
-        let is_name = is_all && has(|b| *b == b'_') && !has(u8::is_ascii_lowercase);
+        let is_word = has(|b| b"_-".contains(b)) || !has(u8::is_ascii_digit);
+        let is_name = is_all && is_word && !has(u8::is_ascii_lowercase);
         if text[..at].ends_with("://") && !is_name {
             out.push_str(REFERENCE);
             done = start;
@@ -729,7 +730,9 @@ mod tests {
         assert_eq!(names_in("postgres://hushkey:ABC1234@db"), [""; 0]);
         assert_eq!(names_in("postgres://hushkey:AB_CD123!@db"), [""; 0]);
         assert_eq!(names_in("postgres://hushkey:hushkey:DB@db"), ["DB"]);
-        assert_eq!(names_in("https://hushkey:GITHUB_TOKEN@x"), ["GITHUB_TOKEN"]);
+        for name in ["GITHUB_TOKEN", "TOKEN", "TOKEN-2"] {
+            assert_eq!(names_in(&format!("https://hushkey:{name}@x")), [name]);
+        }
         let filled = replace_names(url, |name| {
             (&url[name] == "DB_PASSWORD").then(|| "real".into())
         });

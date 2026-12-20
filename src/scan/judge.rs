@@ -69,7 +69,8 @@ pub fn judge<'a>(
         None
     });
     let is_plain = |at: &Range<usize>| moved.iter().all(|n| n.end <= at.start || at.end <= n.start);
-    if let Some(at) = password_in_address(value).filter(is_plain) {
+    let in_address = token_in_address(value).or_else(|| password_in_address(value));
+    if let Some(at) = in_address.filter(is_plain) {
         return Verdict::Key(at, Kind::HandedOver(Reason::InsideAddress));
     }
     if !moved.is_empty() {
@@ -189,6 +190,13 @@ pub fn name(slot: &Slot, kind: &Kind) -> String {
         Some(provider) if !usable || slot.name.eq_ignore_ascii_case("authorization") => {
             provider.vars[0].clone()
         }
+        // Behind `://`, only a name in large letters is a reference.
+        _ if usable && *kind == Kind::HandedOver(Reason::InsideAddress) => slot
+            .name
+            .chars()
+            .take(90)
+            .collect::<String>()
+            .to_ascii_uppercase(),
         _ if usable => slot.name.chars().take(90).collect(),
         _ => "KEY".to_owned(),
     }
@@ -286,16 +294,28 @@ fn key_start(value: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// `scheme://user:password@host`: where the password stands.
-fn password_in_address(value: &str) -> Option<Range<usize>> {
+/// `scheme://user:password@host`: where the user and the password stand.
+fn sign_in(value: &str) -> Option<Range<usize>> {
     let start = value.find("://")? + 3;
     let end = value[start..]
         .find(['/', '?', '#'])
         .map_or(value.len(), |n| start + n);
-    let at = value[start..end].rfind('@')? + start;
-    let colon = value[start..at].find(':')? + start + 1;
-    let password = &value[colon..at];
-    (!password.is_empty() && !is_placeholder(password)).then_some(colon..at)
+    Some(start..value[start..end].rfind('@')? + start)
+}
+
+fn password_in_address(value: &str) -> Option<Range<usize>> {
+    let at = sign_in(value)?;
+    let colon = value[at.clone()].find(':')? + at.start + 1;
+    let password = &value[colon..at.end];
+    (!password.is_empty() && !is_placeholder(password)).then_some(colon..at.end)
+}
+
+/// `https://ghp_...@github.com`: a key of a known service in the place of the user.
+fn token_in_address(value: &str) -> Option<Range<usize>> {
+    let at = sign_in(value)?;
+    let user = value[at.clone()].split(':').next()?;
+    let is_key = looks_random(user) && providers::find("", user).is_some();
+    is_key.then_some(at.start..at.start + user.len())
 }
 
 fn host_of(address: &str) -> Option<String> {

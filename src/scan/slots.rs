@@ -329,6 +329,7 @@ fn assignment(line: &str, is_note: bool) -> Option<(&str, usize)> {
         _ => left.trim(),
     };
     let quoted = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\''));
+    let quoted = quoted.filter(|_| line[mark..].starts_with('='));
     let name = quoted.unwrap_or(name);
     let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
     let space = right.len() - right.trim_start_matches([' ', '\t']).len();

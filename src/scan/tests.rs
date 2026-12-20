@@ -387,7 +387,7 @@ fn show() {
         1,
     )
     .unwrap();
-    report::print_moved(&moved, &[], found.keys().len(), 0);
+    report::print_moved(&moved, &[], found.keys().len(), 0, false);
 }
 
 fn one_key(fake: &Fake) -> (PathBuf, String) {
@@ -1440,6 +1440,11 @@ fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
         ),
         (
             ENV,
+            "repo_url=https://ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789@github.com/a\n".into(),
+        ),
+        (ENV, "URL=postgres://Abcd1234xy:Abcd1234xy@db/app\n".into()),
+        (
+            ENV,
             "DB_PASSWORD=Abcd1234\n123=postgres://u:Abcd1234@db/app\n".into(),
         ),
         (
@@ -1625,6 +1630,52 @@ fn a_password_does_not_go_behind_a_backslash() {
     assert_eq!(read(&path), changed);
 }
 
+/// After the move, no settings hold the key, so the next scan would miss it.
+#[test]
+fn a_backup_that_cannot_change_is_counted() {
+    let fake = Fake::new();
+    fake.write(ENV, "DB_PASSWORD=Abcdef123\n");
+    let path = fake.write(".claude.json.backup.1", "[\"Abcdef123\"]");
+    let read_only = |yes| {
+        let mut rights = std::fs::metadata(&path).unwrap().permissions();
+        rights.set_readonly(yes);
+        std::fs::set_permissions(&path, rights).unwrap();
+    };
+    read_only(true);
+    let moved = move_all(&fake, &mut Memory::default());
+    read_only(false);
+    assert_eq!((moved.files, moved.skipped.len()), (1, 1));
+    let copies = moved.copies.values().flat_map(|names| names.keys());
+    assert_eq!(copies.collect::<Vec<_>>(), ["DB_PASSWORD"]);
+}
+
+#[test]
+fn undo_tells_the_references_of_a_changed_backup_apart() {
+    let fake = Fake::new();
+    fake.write(ENV, "DB_PASSWORD=Abcdef123\n");
+    let old = "[\"hushkey:DB_PASSWORD\",\"Abcdef123\"]";
+    let path = fake.write(".claude.json.backup.1", old);
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).files, 2);
+    std::fs::write(&path, read(&path) + "\n").unwrap();
+    undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert_eq!(read(&path), format!("{old}\n"));
+}
+
+#[test]
+fn undo_names_the_wrapper_of_a_copied_server() {
+    let server = r#"{"command":"npx","args":["x"],"env":{"DB_PASSWORD":"Abcdef123"}}"#;
+    let old = format!(r#"{{"servers":{{"a":{server}}}}}"#);
+    let (_fake, mut safe, path, now) = moved(JSON, &old);
+    let wrapped = &now[r#"{"servers":{"a":"#.len()..now.len() - 2];
+    let both = format!(r#"{{"servers":{{"a":{wrapped},"b":{wrapped}}}}}"#);
+    std::fs::write(&path, both).unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert!(read(&path).starts_with(&old[..old.len() - 2]));
+    assert_eq!(undone.stay.len(), 1);
+    assert!(undone.stay[0].contains("in front of b"));
+}
+
 /// Of two references in one field, the older one is gone.
 #[test]
 fn undo_names_a_reference_that_it_cannot_tell_apart() {
@@ -1766,6 +1817,7 @@ fn tells_passwords_from_paths_sizes_and_examples() {
         "DOT_PASSWORD=/9jQ2.xR7k",
         "OPEN_PASSWORD=$(k92yTm!",
         "A_PASSWORD=äb:c12345",
+        "REPO=https://ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789@github.com/a/b.git",
         "VAULT_SECRET_ID=84896a0c-1347-aa90-a4f6-aca8b7558780",
     ];
     let others = [
@@ -1784,6 +1836,8 @@ fn tells_passwords_from_paths_sizes_and_examples() {
         "G_PASSWORD=put-your-password-here",
         "H_PASSWORD=~/key",
         "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "DSN=https://0123456789abcdef0123456789abcdef@o1.ingest.sentry.io/1",
+        "'COLON_PASSWORD': Abcdef123",
         "LOG_MESSAGE=no -----BEGIN PRIVATE KEY----- in it",
     ];
     let fake = Fake::new();

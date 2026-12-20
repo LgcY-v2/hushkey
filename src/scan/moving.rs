@@ -25,6 +25,7 @@ struct Draft<'a> {
     file: ChangedFile,
     text: Zeroizing<String>,
     names: BTreeMap<String, Kind>,
+    keys: undo::Keys,
 }
 
 /// Stores the chosen keys, seals the list of places, and then rewrites them.
@@ -56,7 +57,7 @@ pub fn move_keys(
         let (file, label) = (draft.file, &draft.place.label);
         let check = || safe.verify(file.names.clone());
         let old = &draft.place.text;
-        match write(&file.source, &file.stage, old, &draft.text, check) {
+        let why = match write(&file.source, &file.stage, old, &draft.text, check) {
             Ok(true) => {
                 moved.files += 1;
                 moved.servers += file.wrapped.len();
@@ -65,13 +66,21 @@ pub fn move_keys(
                 }
                 moved.names.extend(draft.names);
                 kept.files.push(file);
+                continue;
             }
-            Ok(false) => moved.skipped.push(format!("{label}  it changed just now")),
             Err(error) if file.needs_undo() => {
                 moved.unfinished.push(format!("{label}  {}", why(&error)));
                 kept.files.push(file);
+                continue;
             }
-            Err(error) => moved.skipped.push(format!("{label}  {}", why(&error))),
+            Ok(false) => "it changed just now".to_owned(),
+            Err(error) => why(&error),
+        };
+        moved.skipped.push(format!("{label}  {why}"));
+        // The next scan finds nothing in it, because the key is in no settings any more.
+        if file.source.is_backup() {
+            let keys = draft.keys.into_iter().map(|(name, (_, key))| (name, key));
+            moved.copies.insert(label.clone(), keys.collect());
         }
     }
     if kept.files.len() < change.files.len() {
@@ -146,8 +155,14 @@ fn drafts<'a>(
                 file,
                 text,
                 names,
+                keys,
             }),
-            Err(error) => moved.skipped.push(format!("{}  {error}", place.label)),
+            Err(error) => {
+                moved.skipped.push(format!("{}  {error}", place.label));
+                if is_backup {
+                    untouched.push((&place.label, &place.text));
+                }
+            }
         }
     }
     let mut seen = BTreeSet::new();
