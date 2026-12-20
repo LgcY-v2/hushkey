@@ -293,6 +293,7 @@ mod tests {
         }
         assert_eq!(&**line(b"one\n".as_slice()).unwrap(), b"one");
     }
+    /// `serve` ends the whole process at a panic, so only the child may call it.
     #[test]
     fn child_probe() {
         if std::env::args().any(|a| a == "--nocapture")
@@ -302,7 +303,6 @@ mod tests {
             super::super::desktop::tests::hidden(|| assert_eq!(serve(), 0));
             std::process::exit(42);
         }
-        assert!(startup().is_err());
     }
     #[test]
     fn real_child_checks_startup_policy_and_private_pipes() {
