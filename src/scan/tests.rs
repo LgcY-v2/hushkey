@@ -46,8 +46,8 @@ impl Fake {
         let mut all = BTreeMap::new();
         let mut folders = vec![self.pc.home.clone()];
         while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder).unwrap().flatten() {
-                let path = entry.path();
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
                 if path.is_dir() {
                     folders.push(path);
                 } else {
@@ -343,7 +343,8 @@ fn does_not_take_ordinary_values_for_keys() {
          OPENAI_API_KEY=\nGITHUB_TOKEN=${OTHER}\nDATABASE_URL=postgres://localhost/shop\n\
          DB_PASSWORD=\nMAIL_PASSWORD= # optional\nREDIS_PASSWORD=null\n# DB_PASSWORD=postgres\n\
          #SECRET_KEY_BASE=change-me-in-production\nPASSWORD_MIN_LENGTH=12\nJWT_PRIVATE_KEY_PATH=./key.pem\n\
-         DB_PASSWORD_FILE=/run/secrets/db\nAWS_ACCESS_KEY_ID=AKIAQ3EXMPL7TZ5WB2NK\nCACHE=redis://root:root@cache\n",
+         DB_PASSWORD_FILE=/run/secrets/db\nAWS_ACCESS_KEY_ID=AKIAQ3EXMPL7TZ5WB2NK\nCACHE=redis://root:root@cache\n\
+         REAL_PASSWORD=Abcdef123\n",
     );
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     let names: Vec<_> = found
@@ -352,7 +353,8 @@ fn does_not_take_ordinary_values_for_keys() {
         .flat_map(|p| &p.found)
         .map(|f| &f.name)
         .collect();
-    assert!(names.is_empty(), "{names:?}");
+    // The last line shows that the file was read to its end.
+    assert_eq!(names, ["REAL_PASSWORD"]);
 }
 
 /// Prints what a person sees: `cargo test show -- --ignored --nocapture`.
@@ -828,7 +830,7 @@ fn a_copy_outside_the_settings_is_named() {
 fn a_link_to_a_folder_is_named_and_not_followed() {
     let fake = Fake::new();
     let (path, _) = one_key(&fake);
-    let outside = fake.write("outside/.env", "A=1\n");
+    let outside = fake.write("outside/.env", "OUTSIDE_PASSWORD=Abcdef123\n");
     let link = path.with_file_name("link");
     let made = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
@@ -837,6 +839,7 @@ fn a_link_to_a_folder_is_named_and_not_followed() {
     assert!(made.unwrap().status.success());
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     assert!(found.unread.iter().any(|(path, _)| *path == link));
+    assert_eq!(found.keys().len(), 1);
     std::fs::remove_dir(&link).unwrap();
 }
 
@@ -1133,6 +1136,8 @@ fn two_keys_under_one_long_name_both_move() {
     }
     let mut safe = Memory::default();
     assert_eq!(move_all(&fake, &mut safe).files, 2);
+    assert_eq!(safe.keys.len(), 2);
+    assert_ne!(safe.keys[0].0, safe.keys[1].0);
     for (name, ..) in &safe.keys {
         vault::check_name(name).unwrap();
     }
@@ -1310,7 +1315,8 @@ fn an_undo_that_could_not_write_starts_afresh() {
         let busy = std::fs::File::options()
             .read(true)
             .share_mode(1)
-            .open(&path);
+            .open(&path)
+            .unwrap();
         assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().waiting.len(), 1);
         drop(busy);
         let is_moved = text.is_empty();

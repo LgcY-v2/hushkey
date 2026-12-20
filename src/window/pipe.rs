@@ -125,7 +125,7 @@ fn exchange(sheet: &Sheet, stop: &Stop) -> Option<Bytes> {
 fn answer(sheet: Sheet, stop: &Stop) -> Answer {
     let a = exchange(&sheet, stop)
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Answer::No);
+        .unwrap_or(Answer::NotShown);
     if a == Answer::Project && !matches!(&sheet, Sheet::Ask(q) if q.project()) {
         return Answer::No;
     }
@@ -268,7 +268,7 @@ pub fn serve() -> i32 {
         });
     if result.is_none() {
         reply.clear();
-        reply.extend_from_slice(br#""no""#);
+        reply.extend_from_slice(br#""not-shown""#);
     }
     reply.push(b'\n');
     i32::from(writer.write_all(&reply).is_err())

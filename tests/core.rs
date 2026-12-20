@@ -218,6 +218,10 @@ fn run_tests(filter: &[&str]) -> i32 {
         .iter()
         .filter(|(name, _)| filter.is_empty() || filter.iter().any(|f| name.contains(**f)))
         .collect();
+    if chosen.is_empty() {
+        println!("no test has such a name");
+        return 1;
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -246,6 +250,10 @@ fn bearer() -> Value {
 
 fn status(seen: &Value) -> u64 {
     seen["status"].as_u64().unwrap_or_default()
+}
+
+fn statuses(seen: &[Value]) -> Vec<u64> {
+    seen.iter().map(status).collect()
 }
 
 fn body(seen: &Value) -> &str {
@@ -544,7 +552,8 @@ fn a_websocket_carries_the_key_and_hides_it() {
         // The message ends like a key begins, and still arrives at once.
         assert_eq!(reply["messages"], json!([first, "hello s"]));
     }
-    assert!(bench.arrived().iter().all(|r| r["key"] == "real"));
+    let keys: Vec<_> = bench.arrived().iter().map(|r| r["key"].clone()).collect();
+    assert_eq!(keys, ["real"; 5]);
 }
 
 fn nothing_is_asked_before_the_key_is_needed_and_then_once() {
@@ -569,7 +578,7 @@ fn nothing_is_asked_before_the_key_is_needed_and_then_once() {
         assert!(bench.arrived().is_empty(), "nothing leaves before the yes");
         bench.person.says(Answer::Once);
         let seen = seen.join().unwrap();
-        assert!(seen.iter().all(|reply| status(reply) == 200), "{seen:?}");
+        assert_eq!(statuses(&seen), [200; 21], "{seen:?}");
     });
     assert_eq!(bench.person.times(), 1, "21 requests, one question");
     bench.simple(json!([get("/v1/json")]));
@@ -695,10 +704,11 @@ fn two_noes_are_enough_for_ten_minutes() {
     let bench = Bench::new();
     bench.person.says(Answer::No);
     let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
-    assert!(seen.iter().all(|reply| status(reply) == 403), "{seen:?}");
+    assert_eq!(statuses(&seen), [403; 3], "{seen:?}");
     assert!(body(&seen[0]).contains("said no to OPENAI_API_KEY at api.openai.com"));
     assert_eq!(bench.person.times(), 2, "the third try opens no window");
-    bench.simple(json!([get("/v1/json")]));
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!(statuses(&seen), [403], "{seen:?}");
     assert_eq!(bench.person.times(), 2, "and neither does another run");
     assert!(bench.arrived().is_empty());
 }
@@ -762,7 +772,7 @@ fn a_key_marked_every_time_asks_every_time() {
     bench.add("OPENAI_API_KEY", OPENAI, every);
     bench.person.says(Answer::Project);
     let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
-    assert!(seen.iter().all(|reply| status(reply) == 200), "{seen:?}");
+    assert_eq!(statuses(&seen), [200; 3], "{seen:?}");
     assert_eq!(bench.person.last().standing, Standing::EveryTime);
     assert_eq!(bench.person.times(), 3);
     assert_eq!(bench.person.touches.load(Ordering::SeqCst), 3);
@@ -951,7 +961,7 @@ fn each_site_of_a_key_asks_for_itself() {
     for (answer, times) in [(Answer::Once, 2), (Answer::Project, 4), (Answer::No, 4)] {
         bench.person.says(answer);
         let seen = bench.agent(&folder, json!([one(0), one(1), one(0)]));
-        assert!(seen.iter().all(|reply| status(reply) == 200), "{seen:?}");
+        assert_eq!(statuses(&seen), [200; 3], "{seen:?}");
         assert_eq!(bench.person.times(), times, "{answer:?}");
     }
     let asked = bench.person.asked.lock().unwrap();
@@ -969,7 +979,7 @@ fn a_touch_that_is_canceled_is_a_no() {
     bench.person.says(Answer::Once);
     bench.person.cancels.store(true, Ordering::SeqCst);
     let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
-    assert!(seen.iter().all(|reply| status(reply) == 403), "{seen:?}");
+    assert_eq!(statuses(&seen), [403; 3], "{seen:?}");
     assert_eq!(bench.person.times(), 2, "the third try opens no window");
 
     // So is the touch that opens a locked vault.
@@ -979,7 +989,7 @@ fn a_touch_that_is_canceled_is_a_no() {
     bench.person.cancels.store(true, Ordering::SeqCst);
     bench.person.touches.store(0, Ordering::SeqCst);
     let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
-    assert!(seen.iter().all(|reply| status(reply) == 403), "{seen:?}");
+    assert_eq!(statuses(&seen), [403; 3], "{seen:?}");
     assert_eq!(bench.person.touches.load(Ordering::SeqCst), 2);
 }
 
@@ -1598,7 +1608,8 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     let steps = json!([get("/v1/json")]).to_string();
     let mut run = ordinary(&bench.command(&folder, &[], &[me_text(), "agent", &steps]));
     assert_eq!(status(&bench::seen(&run.output().unwrap())[0]), 200);
-    assert!(bench.arrived().iter().all(|r| r["key"] == "real"));
+    let keys: Vec<_> = bench.arrived().iter().map(|r| r["key"].clone()).collect();
+    assert_eq!(keys, ["real"; 3]);
     // What the helper writes, other programs of this user can read.
     let settings = seen[2]["out"].as_str().unwrap();
     assert!(settings.contains("gh.sock"), "{seen:?}");
@@ -1865,12 +1876,12 @@ fn orders_for_scan_and_undo() {
         _ => panic!("no keys"),
     }
     // The change stays until every file has its keys back.
-    for still in [true, false] {
+    for names in [vec![name(), "GITHUB".into()], vec![name()]] {
         let Reply::Change(last) = bench.order(Order::LastChange).unwrap() else {
             panic!("no change");
         };
         let last = last.unwrap();
-        assert_eq!(last.names.len() == 2, still);
+        assert_eq!(last.names, names);
         bench
             .order(Order::PutBack {
                 id: last.id(),
@@ -2090,13 +2101,18 @@ fn with_and_discovery_request_one_key() {
     let mut run = bench.command(
         &folder,
         &["OPENAI_API_KEY"],
-        &[me_text(), "show", "$OPENAI_API_KEY"],
+        &[me_text(), "agent", r#"[{"print":"$OPENAI_API_KEY"}]"#],
     );
     let output = run.output().unwrap();
     assert!(
         output.status.success() && output.stderr.is_empty(),
         "{}",
         text(&output.stderr)
+    );
+    let key = seen_first(&output);
+    assert!(
+        key.as_str().unwrap().starts_with("sk-proj-hushkey"),
+        "{key}"
     );
 }
 
@@ -2159,8 +2175,12 @@ fn scan_then_run_then_undo() {
         let moved = scan::move_keys(&found, &mut safe, |_| true, 1).unwrap();
         assert_eq!(moved.files, 1, "{name}: {:?}", moved.skipped);
         assert!(safe.last_change().unwrap().is_some());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("hushkey:OPENAI_API_KEY") && !text.contains(OPENAI));
         let reply = bench.agent(&folder, json!([get("/v1/json")]));
         assert_eq!(status(&reply[0]), 200, "{name}");
+        let arrived = bench.arrived();
+        assert_eq!((arrived.len(), &arrived[0]["key"]), (1, &json!("real")));
         bench.person.says(Answer::Once);
         assert_eq!(scan::undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
         assert!(safe.last_change().unwrap().is_none());
@@ -2184,7 +2204,9 @@ fn forgetting_a_key_during_a_move_is_refused() {
     let folder = bench.project("shop", &format!("OPENAI_API_KEY={OPENAI}\n"));
     let found = scan::scan(&pc, &folder);
     let mut safe = scan::InVault(bench.pipe.clone());
+    let tried = std::cell::Cell::new(false);
     let chosen = |_: &scan::Kind| {
+        tried.set(true);
         let result = bench.order(Order::Forget {
             name: "OPENAI_API_KEY".into(),
         });
@@ -2199,6 +2221,7 @@ fn forgetting_a_key_during_a_move_is_refused() {
         scan::move_keys(&found, &mut safe, chosen, 1).unwrap().files,
         1
     );
+    assert!(tried.get());
     assert_eq!(scan::undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     bench
         .order(Order::Forget {

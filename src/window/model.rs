@@ -35,6 +35,8 @@ pub enum Answer {
     No,
     /// The request had expired, so there was nothing left to refuse.
     Dismiss,
+    /// The window could not be shown, so nobody was asked.
+    NotShown,
     Once,
     Project,
 }

@@ -402,6 +402,11 @@ impl Desk {
             self.note("dismissed", question);
             return Err(closed());
         }
+        if answer == Answer::NotShown {
+            self.note("not shown", question);
+            let text = "Hushkey could not show its window, so nobody was asked. Try again.";
+            return Err(Refusal::Failed(text.into()));
+        }
         let mut vault = lock(&self.vault);
         let mut open = || -> Result<_, Fail> {
             if project {
