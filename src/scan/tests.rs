@@ -1938,6 +1938,13 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
         ),
     ];
     for (path, old, changed, wanted) in cases {
+        let (_fake, mut safe, file, _) = moved(path, old);
+        std::fs::write(&file, &changed).unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+        let mut stay = undone.stay.iter();
+        assert!(!stay.any(|why| why.contains("cannot tell")), "{changed}");
+        assert_eq!(read(&file), wanted);
+
         let (_fake, mut safe, path, _) = moved(path, old);
         std::fs::write(&path, &changed).unwrap();
         // The vault fails at the end, and the second undo finds its own work.
@@ -2024,6 +2031,12 @@ fn a_key_that_only_a_backup_has_is_found() {
     assert_eq!(read(&path), settings("hushkey:GITHUB_TOKEN"));
     assert!(undo(&mut safe, |_| ()).unwrap().unwrap().is_all());
     assert_eq!(read(&path), settings(&key));
+
+    // The first of two has a copy of what only the second one names.
+    let chat = fake.write(".claude.json.backup.1", &format!("[\"{key}\"]"));
+    move_all(&fake, &mut safe);
+    assert_eq!(read(&chat), "[\"hushkey:GITHUB_TOKEN\"]");
+    undo(&mut safe, |_| ()).unwrap();
 
     fake.write(".claude.json", &settings(&newer));
     let found = scan(&fake.pc, &fake.pc.home.join("code"));

@@ -233,9 +233,7 @@ impl ChangedFile {
             _ if has_earlier => Whose::Ours,
             _ => match count(this, Reference::is_in_field_of) {
                 (0, ..) if has_names => Whose::Ours,
-                (before @ 1.., 0, now) if now <= before && (has_names || has_ours) => {
-                    Whose::Earlier
-                }
+                (1.., 0, _) if has_names || has_ours => Whose::Earlier,
                 _ => Whose::Unclear,
             },
         }

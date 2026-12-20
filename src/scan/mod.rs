@@ -127,6 +127,46 @@ impl Place {
         }
     }
 
+    /// Where its text has one of these keys again, outside of what was found already.
+    fn copies(&self, known: &BTreeMap<&str, &Found>) -> Vec<Found> {
+        let text = &self.text;
+        let found = self.found.iter().map(|found| found.at.clone());
+        let references = references(text).into_iter().map(|(_, at)| at);
+        let taken: Vec<_> = found.chain(references).collect();
+        // A password can be the same word as the name of a field.
+        let is_name = |at: &Range<usize>| {
+            let rest = text[at.end..].strip_prefix('"').map(str::trim_start);
+            text[..at.start].ends_with('"') && rest.is_some_and(|rest| rest.starts_with(':'))
+        };
+        let mut copies = Vec::new();
+        for (secret, first) in known {
+            let secret = Spelling::WholeFile.spell(secret);
+            let all = whole(text, &secret).filter(|at| !is_name(at) && is_free(at, &taken));
+            copies.extend(all.map(|at| Found {
+                shown: first.name.clone(),
+                name: first.name.clone(),
+                secret: first.secret.clone(),
+                kind: first.kind.clone(),
+                row: 0,
+                at,
+                spelling: Spelling::WholeFile,
+                server: None,
+            }));
+        }
+        // A longer value can include a shorter one. Each byte belongs to
+        // at most one match, with the longest prefix taking precedence.
+        copies.sort_by_key(|f| (f.at.start, std::cmp::Reverse(f.at.end)));
+        let mut end = 0;
+        copies.retain(|f| {
+            let is_next = f.at.start >= end;
+            if is_next {
+                end = f.at.end;
+            }
+            is_next
+        });
+        copies
+    }
+
     /// One for each value that holds a key. An address can hold its password twice.
     fn rows(&self) -> Vec<&Found> {
         let mut seen = BTreeSet::new();
@@ -327,11 +367,12 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
                 .to_string_lossy()
                 .starts_with(".claude.json.")
             {
-                scan.copy(pc, entry.path());
+                scan.backup(pc, entry.path());
             }
         }
         scan.unread.extend(errors);
     }
+    scan.find_copies();
     scan
 }
 
@@ -576,9 +617,8 @@ impl Scan {
         self.places.push(place);
     }
 
-    /// Looks in a backup for the keys in its settings, and then anywhere in it for those
-    /// and for the keys of the real files.
-    fn copy(&mut self, pc: &Pc, path: PathBuf) {
+    /// Keeps a backup with the keys in its settings.
+    fn backup(&mut self, pc: &Pc, path: PathBuf) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
@@ -606,55 +646,30 @@ impl Scan {
             // Nothing starts from a backup, so nothing goes in front of its servers.
             (found.row, found.server) = (0, None);
         }
+        self.places.push(place);
+    }
+
+    /// Looks for every key that was found, also in another backup, anywhere in the text
+    /// of each backup.
+    fn find_copies(&mut self) {
         let mut known = BTreeMap::new();
-        let all = self.places.iter().flat_map(|place| &place.found);
-        for found in all.chain(&place.found) {
+        for found in self.places.iter().flat_map(|place| &place.found) {
             known.entry(found.secret.as_str()).or_insert(found);
         }
         // `12345678` can stand there as a number, and a reference cannot.
         known.retain(|secret, _| secret.parse::<f64>().is_err());
-        let found = place.found.iter().map(|found| found.at.clone());
-        let references = references(&text).into_iter().map(|(_, at)| at);
-        let taken: Vec<_> = found.chain(references).collect();
-        // A password can be the same word as the name of a field.
-        let is_name = |at: &Range<usize>| {
-            let rest = text[at.end..].strip_prefix('"').map(str::trim_start);
-            text[..at.start].ends_with('"') && rest.is_some_and(|rest| rest.starts_with(':'))
+        let copies = |place: &Place| match place.source.is_backup() {
+            true => place.copies(&known),
+            false => Vec::new(),
         };
-        let mut copies: Vec<Found> = known
-            .iter()
-            .flat_map(|(secret, first)| {
-                let all: Vec<_> = whole(&text, &Spelling::WholeFile.spell(secret)).collect();
-                all.into_iter().map(|at| Found {
-                    shown: first.name.clone(),
-                    name: first.name.clone(),
-                    secret: first.secret.clone(),
-                    kind: first.kind.clone(),
-                    row: 0,
-                    at,
-                    spelling: Spelling::WholeFile,
-                    server: None,
-                })
-            })
-            .filter(|copy| !is_name(&copy.at) && is_free(&copy.at, &taken))
-            .collect();
-        // A longer value can include a shorter one. Each byte belongs to
-        // at most one match, with the longest prefix taking precedence.
-        copies.sort_by_key(|f| (f.at.start, std::cmp::Reverse(f.at.end)));
-        let mut end = 0;
-        copies.retain(|f| {
-            if f.at.start < end {
-                return false;
+        let copies: Vec<_> = self.places.iter().map(copies).collect();
+        for (mut place, copies) in std::mem::take(&mut self.places).into_iter().zip(copies) {
+            place.found.extend(copies);
+            match place.found.is_empty() {
+                true => self.others.push((place.label, place.text)),
+                false => self.places.push(place),
             }
-            end = f.at.end;
-            true
-        });
-        place.found.extend(copies);
-        if place.found.is_empty() {
-            self.others.push((place.label, place.text));
-            return;
         }
-        self.places.push(place);
     }
 
     pub fn keys(&self) -> BTreeSet<&str> {

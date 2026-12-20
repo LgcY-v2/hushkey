@@ -331,17 +331,15 @@ fn secrets_in_sign_in(value: &str, moved: &[Range<usize>]) -> Vec<Range<usize>> 
     let (user, password) = (start..colon, end.min(colon + 1)..end);
 
     // What services on the web want as the password when the user is the key.
-    let is_fixed = ["x", "X", "x-oauth-basic"].contains(&&value[password.clone()]);
+    let is_dummy = ["x", "X", "x-oauth-basic"].contains(&&value[password.clone()]);
     let mut words = value[..start - 3].rsplit(|c: char| !c.is_ascii_alphanumeric());
     let scheme = words.next().unwrap_or_default().to_ascii_lowercase();
-    let is_fixed_for_web = is_fixed && ["http", "https"].contains(&&*scheme);
-    let is_known = |user: &str| is_fixed_for_web || providers::find("", user).is_some();
+    let is_key_alone = is_dummy && ["http", "https"].contains(&&*scheme);
+    let is_known = |user: &str| is_key_alone || providers::find("", user).is_some();
     let is_key = |user: &str| looks_random(user) && is_known(user);
     let user = is_key(&value[user.clone()]).then_some(user);
-    let is_for_user = is_fixed && (name.is_some() || user.is_some());
-    let is_secret = |password: &str| {
-        !password.is_empty() && !is_fixed_for_web && !is_for_user && !is_placeholder(password)
-    };
+    let is_secret =
+        |password: &str| !password.is_empty() && !is_key_alone && !is_placeholder(password);
     let password = is_secret(&value[password.clone()]).then_some(password);
     user.into_iter().chain(password).collect()
 }
