@@ -19,9 +19,17 @@ pub fn decode(encoding: &str, body: Incoming) -> Option<BoxBody<Bytes, Fail>> {
         chunk: Bytes::new(),
     };
     Some(match encoding.trim().to_ascii_lowercase().as_str() {
-        "gzip" | "x-gzip" => Read(GzipDecoder::new(body)).boxed(),
+        "gzip" | "x-gzip" => {
+            let mut body = GzipDecoder::new(body);
+            body.multiple_members(true);
+            Read(body).boxed()
+        }
         "br" => Read(BrotliDecoder::new(body)).boxed(),
-        "zstd" => Read(ZstdDecoder::new(body)).boxed(),
+        "zstd" => {
+            let mut body = ZstdDecoder::new(body);
+            body.multiple_members(true);
+            Read(body).boxed()
+        }
         _ => return None,
     })
 }

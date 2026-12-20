@@ -109,6 +109,7 @@ tests! {
     a_key_for_reading_only_reads
     a_redirect_to_another_host_gets_no_key
     replies_that_repeat_the_key_are_cleaned
+    replies_packed_twice_are_refused_and_parts_are_all_read
     events_arrive_one_by_one
     uploads_are_passed_on_while_they_arrive
     a_canceled_request_ends_at_the_site
@@ -265,12 +266,16 @@ fn requests_that_must_not_carry_a_key() {
             { "host": "api.openai.com", "says_host": "api.anthropic.com", "headers": bearer() },
             far("api.openai.com", "/v1/json", json!({ "x-api-key": "$OPENAI_API_KEY" })),
             { "path": "/v1/json", "name": "NOBODY", "headers": bearer() },
+            // The header that names the key is one of those that go no further.
+            { "path": "/v1/json", "headers": {
+                "authorization": "Bearer $OPENAI_API_KEY", "connection": "authorization",
+            } },
         ]),
     );
     let all: Vec<u64> = seen.iter().map(status).collect();
     assert_eq!(
         all,
-        [403, 403, 401, 401, 401, 421, 421, 403, 404],
+        [403, 403, 401, 401, 401, 421, 421, 403, 404, 401],
         "{seen:?}"
     );
     assert!(body(&seen[0]).contains("ANTHROPIC_API_KEY does not belong to api.openai.com"));
@@ -313,14 +318,16 @@ fn a_redirect_to_another_host_gets_no_key() {
         get("/v1/to-other"),
         far("evil.example", "/steal", bearer()),
         get("/v1/to-same"),
+        get("/v1/to-path"),
+        get("/v1/to-this-host"),
         { "print": "$OPENAI_BASE_URL" },
     ]));
     assert_eq!(seen[0]["headers"]["location"], "https://evil.example/steal");
-    let own = format!("{}/json", seen[3].as_str().unwrap());
-    assert_eq!(
-        seen[2]["headers"]["location"], own,
-        "stays on the local address"
-    );
+    let own = format!("{}/json", seen[5].as_str().unwrap());
+    for (reply, end) in seen[2..5].iter().zip(["", "?a=1#b", ""]) {
+        let to = reply["headers"]["location"].as_str().unwrap();
+        assert_eq!(to, format!("{own}{end}"), "stays on the local address");
+    }
     let arrived = bench.arrived();
     let evil: Vec<_> = arrived
         .iter()
@@ -367,6 +374,33 @@ fn replies_that_repeat_the_key_are_cleaned() {
         let inside = ..stand_in.len() - 1;
         assert_eq!(encoded[inside], stand_in.as_bytes()[inside]);
     }
+}
+
+fn replies_packed_twice_are_refused_and_parts_are_all_read() {
+    let bench = Bench::new();
+    let paths = [
+        "twice",
+        "twice-in-one-line",
+        "twice-on-the-way",
+        "parts-gzip",
+        "parts-zstd",
+        "parts-gzip-cut",
+    ];
+    let seen = bench.simple(paths.map(|path| get(&format!("/v1/{path}"))).into());
+    for reply in &seen[..3] {
+        assert_eq!(status(reply), 502, "{reply}");
+        assert!(body(reply).contains("cannot be checked"));
+    }
+    for reply in &seen[3..5] {
+        let text = body(reply);
+        assert!(
+            text.starts_with("one you sent Bearer sk-proj-hushkey"),
+            "{reply}"
+        );
+        assert_eq!(reply["cut"], false);
+    }
+    let whole = seen[5]["cut"] == false;
+    assert!(!whole, "a part that ends early is no whole reply");
 }
 
 fn events_arrive_one_by_one() {
@@ -429,12 +463,19 @@ fn errors_pass_unchanged() {
 
 fn a_websocket_carries_the_key_and_hides_it() {
     let bench = Bench::new();
-    let open = |host: Value| json!({ "host": host, "path": "/v1/socket", "headers": bearer(), "message": "hello s" });
+    let open = |host: Value, path: &str| json!({ "host": host, "path": path, "headers": bearer(), "message": "hello s" });
     let seen = bench.simple(json!([
-        open(Value::Null),
-        open("api.openai.com".into()),
+        open(Value::Null, "/v1/socket"),
+        open("api.openai.com".into(), "/v1/socket-in-pieces"),
         { "print": "$OPENAI_API_KEY" },
+        open(Value::Null, "/v1/socket-masked"),
+        open(Value::Null, "/v1/socket-reserved"),
+        open(Value::Null, "/v1/socket-extension"),
     ]));
+    for reply in &seen[3..5] {
+        assert!(reply["failed"].is_string(), "{reply}");
+    }
+    assert_eq!(status(&seen[5]), 502, "nobody asked for an extension");
     for reply in &seen[..2] {
         assert_eq!(status(reply), 101, "{reply}");
         let stand_in = seen[2].as_str().unwrap();

@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ use crate::who::{Process, behind_port, behind_socket};
 
 type Reply = Response<BoxBody<Bytes, Fail>>;
 type Refuse = (StatusCode, String);
+/// What goes on after the reply: a WebSocket.
+type Relay = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 pub struct Gate {
     pub run: Run,
@@ -39,8 +42,6 @@ pub struct Gate {
     pub roads: Roads,
     pub upstream: Upstream,
     pub port: u16,
-    /// Open WebSockets. They end with the gate.
-    pub relays: Mutex<JoinSet<()>>,
 }
 
 /// Serves until the returned future is dropped. Dropping it closes the port
@@ -151,19 +152,21 @@ impl Gate {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let from = Arc::new((way, asking));
-        let service = service_fn(move |request| {
-            let (gate, from) = (self.clone(), from.clone());
-            async move {
-                let reply = gate.forward(&from.0, &from.1, request).await;
-                Ok::<_, Infallible>(reply.unwrap_or_else(|(status, text)| say(status, &text)))
-            }
+        let (asking, next) = (&asking, &Mutex::new(None));
+        let service = service_fn(|request| async {
+            let reply = self.forward(&way, asking, request, next).await;
+            Ok::<_, Infallible>(reply.unwrap_or_else(|(status, text)| say(status, &text)))
         });
         hyper::server::conn::http1::Builder::new()
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades()
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        let next: Option<Relay> = lock(next).take();
+        match next {
+            Some(relay) => relay.await,
+            None => Ok(()),
+        }
     }
 
     async fn forward(
@@ -171,11 +174,13 @@ impl Gate {
         way: &Way,
         asking: &Process,
         mut request: Request<Incoming>,
+        next: &Mutex<Option<Relay>>,
     ) -> Result<Reply, Refuse> {
         let to = self.destination(way, &request)?;
         let host = &to.host;
         let near = is_websocket(request.headers()).then(|| hyper::upgrade::on(&mut request));
         let (mut parts, body) = request.into_parts();
+        remove_hop_headers(&mut parts.headers);
 
         let found = find(&self.run.grants, host, &parts.method, &parts.headers);
         let found = found.map_err(|refused| self.refused(refused, host, asking))?;
@@ -183,14 +188,11 @@ impl Gate {
             let text = "The request has no stand-in from this run.";
             return Err((StatusCode::UNAUTHORIZED, text.into()));
         }
-        // Keep-alive headers name others to remove, so nothing may be put in
-        // before they are gone, and nothing found may move.
         let mut pairs = Pairs::new();
         for found in found {
             self.put(found, host, asking, &mut parts.headers, &mut pairs)
                 .await?;
         }
-        remove_hop_headers(&mut parts.headers);
         parts.headers.remove(header::EXPECT);
         // Plain replies can be read for the key as they are.
         let plain = HeaderValue::from_static("identity");
@@ -223,10 +225,7 @@ impl Gate {
                 StatusCode::BAD_GATEWAY,
                 format!("{host} changed the protocol without being asked."),
             ))?;
-            let messages = HiddenMessages::new(&pairs);
-            lock(&self.relays).spawn(async move {
-                relay(near, far, messages).await.ok();
-            });
+            *lock(next) = Some(Box::pin(relay(near, far, HiddenMessages::new(&pairs))));
         }
         hide(reply, pairs, host, to.prefix, is_head)
     }
@@ -339,8 +338,17 @@ fn hide(
 ) -> Result<Reply, Refuse> {
     let (mut parts, body) = reply.into_parts();
     let switched = parts.status == StatusCode::SWITCHING_PROTOCOLS;
+    let packed = encodings(&parts.headers);
     remove_hop_headers(&mut parts.headers);
+    let unreadable = |how: &str| {
+        let text = format!("{host} sent a reply in '{how}' that cannot be checked.");
+        (StatusCode::BAD_GATEWAY, text)
+    };
     if switched {
+        // Compressed messages could not be read, and nobody asked for them.
+        if let Some(how) = parts.headers.get(header::SEC_WEBSOCKET_EXTENSIONS) {
+            return Err(unreadable(&String::from_utf8_lossy(how.as_bytes())));
+        }
         ask_for_websocket(&mut parts.headers);
         hide_in_headers(&pairs, &mut parts.headers);
         let empty = Empty::new().map_err(|never| match never {}).boxed();
@@ -350,38 +358,48 @@ fn hide(
     if pairs.is_empty() {
         return Ok(Response::from_parts(parts, body.boxed()));
     }
-    let encoding = parts.headers.get(header::CONTENT_ENCODING).cloned();
-    let encoding = encoding.filter(|e| e != "identity" && !is_head && !body.is_end_stream());
-    let body = match encoding {
-        None => body.boxed(),
-        Some(encoding) => {
-            let name = encoding.to_str().unwrap_or("?");
-            let plain = decode(name, body.into_inner()).ok_or_else(|| {
-                let text = format!("{host} sent a reply in '{name}' that cannot be checked.");
-                (StatusCode::BAD_GATEWAY, text)
-            })?;
-            parts.headers.remove(header::CONTENT_ENCODING);
-            parts.headers.remove(header::CONTENT_LENGTH);
-            plain
-        }
+    let body = if packed.is_empty() || is_head || body.is_end_stream() {
+        body.boxed()
+    } else {
+        let how = packed.join(", ");
+        // Two layers are refused, because a site could stack them without end.
+        let plain = decode(&how, body.into_inner()).ok_or_else(|| unreadable(&how))?;
+        parts.headers.remove(header::CONTENT_ENCODING);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        plain
     };
     hide_in_headers(&pairs, &mut parts.headers);
-    if let (Some(prefix), Some(to)) = (prefix, parts.headers.get_mut(header::LOCATION)) {
-        let own = format!("https://{host}/");
-        let local = to
-            .to_str()
-            .ok()
-            .and_then(|t| t.strip_prefix(&own))
-            .and_then(|rest| format!("{prefix}/{rest}").parse().ok());
-        if let Some(local) = local {
-            *to = local;
-        }
+    if let (Some(prefix), Some(to)) = (prefix, parts.headers.get_mut(header::LOCATION))
+        && let Some(path) = to.to_str().ok().and_then(|to| path_at(host, to))
+        && let Ok(local) = format!("{prefix}{path}").parse()
+    {
+        *to = local;
     }
     if pairs.iter().any(|(real, new)| real.len() != new.len()) {
         parts.headers.remove(header::CONTENT_LENGTH);
     }
     let body = Hidden::new(body, pairs).boxed();
     Ok(Response::from_parts(parts, body))
+}
+
+/// How a reply is packed, on the whole or only on the way here.
+fn encodings(headers: &HeaderMap) -> Vec<String> {
+    let names = [header::CONTENT_ENCODING, header::TRANSFER_ENCODING];
+    let values = names.iter().flat_map(|name| headers.get_all(name));
+    let words = values.flat_map(|value| value.as_bytes().split(|b| *b == b','));
+    words
+        .map(|word| String::from_utf8_lossy(word).trim().to_ascii_lowercase())
+        .filter(|word| !["", "identity", "chunked"].contains(&word.as_str()))
+        .collect()
+}
+
+/// The path of a redirect that stays at `host`.
+fn path_at<'a>(host: &str, to: &'a str) -> Option<&'a str> {
+    let Some(address) = to.strip_prefix("https://").or(to.strip_prefix("//")) else {
+        return to.starts_with('/').then_some(to);
+    };
+    let (at, path) = address.split_at(address.find('/')?);
+    (canonical(at) == host).then_some(path)
 }
 
 /// Carries a WebSocket. What the host says is read for the key, frame by frame.
@@ -399,7 +417,7 @@ async fn relay(near: OnUpgrade, far: OnUpgrade, mut messages: HiddenMessages) ->
         loop {
             match far_in.read(&mut chunk).await? {
                 0 => return near_out.shutdown().await,
-                n => near_out.write_all(&messages.pass(&chunk[..n])).await?,
+                n => near_out.write_all(&messages.pass(&chunk[..n])?).await?,
             }
         }
     };

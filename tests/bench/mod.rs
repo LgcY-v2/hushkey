@@ -426,11 +426,31 @@ async fn site(mut request: Request<Incoming>, log: Arc<Mutex<Vec<Value>>>) -> Sa
         }
         "/v1/echo-gzip" | "/v1/echo-br" | "/v1/echo-zstd" | "/v1/echo-odd" => {
             let name = path.rsplit('-').next().unwrap();
-            let mut reply = say(200, packed(name, &format!("you sent {sent}")).await);
-            reply
-                .headers_mut()
-                .insert("content-encoding", name.parse().unwrap());
-            reply
+            let body = packed(name, format!("you sent {sent}").as_bytes()).await;
+            with(say(200, body), &[("content-encoding", name)])
+        }
+        "/v1/twice" | "/v1/twice-in-one-line" | "/v1/twice-on-the-way" => {
+            let once = packed("gzip", format!("you sent {sent}").as_bytes()).await;
+            let (twice, gzip) = (packed("gzip", &once).await, ("content-encoding", "gzip"));
+            match path.as_str() {
+                "/v1/twice" => with(say(200, twice), &[gzip, gzip]),
+                "/v1/twice-in-one-line" => {
+                    with(say(200, twice), &[("content-encoding", "gzip, gzip")])
+                }
+                _ => with(
+                    say(200, twice),
+                    &[gzip, ("transfer-encoding", "gzip, chunked")],
+                ),
+            }
+        }
+        "/v1/parts-gzip" | "/v1/parts-zstd" | "/v1/parts-gzip-cut" => {
+            let name = path[10..].split('-').next().unwrap();
+            let one = packed(name, b"one ").await;
+            let mut two = packed(name, format!("you sent {sent}").as_bytes()).await;
+            if path.ends_with("cut") {
+                two.truncate(two.len() / 2);
+            }
+            with(say(200, [one, two].concat()), &[("content-encoding", name)])
         }
         "/v1/error" => {
             let mut reply = say(429, r#"{"error":"slow down"}"#);
@@ -441,9 +461,15 @@ async fn site(mut request: Request<Incoming>, log: Arc<Mutex<Vec<Value>>>) -> Sa
         }
         "/v1/to-other" => go("https://evil.example/steal"),
         "/v1/to-same" => go("https://api.openai.com/v1/json"),
+        "/v1/to-path" => go("/v1/json?a=1#b"),
+        "/v1/to-this-host" => go("//API.openai.com:443/v1/json"),
         "/v1/events" => events(log, 10, 60),
         "/v1/endless" => events(log, usize::MAX, 10),
-        "/v1/socket" => socket(&mut request, sent),
+        "/v1/socket-extension" => with(
+            socket(&mut request, sent),
+            &[("sec-websocket-extensions", "permessage-deflate")],
+        ),
+        _ if path.starts_with("/v1/socket") => socket(&mut request, sent),
         _ => say(200, r#"{"ok":true}"#),
     };
     if path == "/v1/json" {
@@ -453,12 +479,19 @@ async fn site(mut request: Request<Incoming>, log: Arc<Mutex<Vec<Value>>>) -> Sa
     reply
 }
 
-async fn packed(how: &str, text: &str) -> Vec<u8> {
+fn with(mut reply: Said, headers: &[(&'static str, &str)]) -> Said {
+    for (name, value) in headers {
+        reply.headers_mut().append(*name, value.parse().unwrap());
+    }
+    reply
+}
+
+async fn packed(how: &str, text: &[u8]) -> Vec<u8> {
     use async_compression::tokio::write::{BrotliEncoder, GzipEncoder, ZstdEncoder};
     macro_rules! pack {
         ($encoder:ident) => {{
             let mut encoder = $encoder::new(Vec::new());
-            encoder.write_all(text.as_bytes()).await.unwrap();
+            encoder.write_all(text).await.unwrap();
             encoder.shutdown().await.unwrap();
             encoder.into_inner()
         }};
@@ -472,9 +505,7 @@ async fn packed(how: &str, text: &str) -> Vec<u8> {
 }
 
 fn go(to: &str) -> Said {
-    let mut reply = say(302, "");
-    reply.headers_mut().insert("location", to.parse().unwrap());
-    reply
+    with(say(302, ""), &[("location", to)])
 }
 
 fn events(log: Arc<Mutex<Vec<Value>>>, count: usize, ms: u64) -> Said {
@@ -504,26 +535,35 @@ fn events(log: Arc<Mutex<Vec<Value>>>, count: usize, ms: u64) -> Said {
 }
 
 /// A WebSocket that repeats each message, after saying which key it was given.
+/// The path says how it does that: in pieces, or in a way no host may.
 fn socket(request: &mut Request<Incoming>, sent: String) -> Said {
     let compressed = request.headers().contains_key("sec-websocket-extensions");
+    let how = request.uri().path().to_owned();
     let upgrade = hyper::upgrade::on(request);
     tokio::spawn(async move {
         let mut stream = TokioIo::new(upgrade.await.unwrap());
         let hello = format!("you sent {sent}, compressed {compressed}");
-        stream.write_all(&frame(&hello, false)).await.unwrap();
-        while let Ok(message) = read_frame(&mut stream).await {
-            stream.write_all(&frame(&message, false)).await.ok();
+        let hello = match how.as_str() {
+            "/v1/socket-in-pieces" => {
+                let (one, two) = hello.split_at(30);
+                let ping = vec![0x89, 0];
+                [frame(0x01, one, false), ping, frame(0x80, two, false)].concat()
+            }
+            "/v1/socket-masked" => frame(0x81, &hello, true),
+            "/v1/socket-reserved" => frame(0xC1, &hello, false),
+            _ => frame(0x81, &hello, false),
+        };
+        stream.write_all(&hello).await.ok();
+        while let Ok(message) = read_message(&mut stream).await {
+            stream.write_all(&frame(0x81, &message, false)).await.ok();
         }
     });
-    let mut reply = say(101, "");
-    let headers = reply.headers_mut();
-    headers.insert("connection", "Upgrade".parse().unwrap());
-    headers.insert("upgrade", "websocket".parse().unwrap());
-    reply
+    let upgrade = [("connection", "Upgrade"), ("upgrade", "websocket")];
+    with(say(101, ""), &upgrade)
 }
 
-fn frame(text: &str, masked: bool) -> Vec<u8> {
-    let mut frame = vec![0x81, 126 | if masked { 0x80 } else { 0 }];
+fn frame(first: u8, text: &str, masked: bool) -> Vec<u8> {
+    let mut frame = vec![first, 126 | if masked { 0x80 } else { 0 }];
     frame.extend((text.len() as u16).to_be_bytes());
     if masked {
         frame.extend([0; 4]);
@@ -532,15 +572,27 @@ fn frame(text: &str, masked: bool) -> Vec<u8> {
     frame
 }
 
-async fn read_frame(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<String> {
-    let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await?;
-    if head[1] & 0x80 != 0 {
-        stream.read_exact(&mut [0u8; 4]).await?;
+/// The next message, put together from its pieces. Pings do not count.
+async fn read_message(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<String> {
+    let mut message = Vec::new();
+    loop {
+        let (first, second) = (stream.read_u8().await?, stream.read_u8().await?);
+        let length = match second & 0x7f {
+            126 => stream.read_u16().await?,
+            short => short.into(),
+        };
+        if second & 0x80 != 0 {
+            stream.read_exact(&mut [0u8; 4]).await?;
+        }
+        let mut data = vec![0; length.into()];
+        stream.read_exact(&mut data).await?;
+        if first & 0x08 == 0 {
+            message.extend(data);
+            if first & 0x80 != 0 {
+                return Ok(text(&message));
+            }
+        }
     }
-    let mut data = vec![0; u16::from_be_bytes([head[2], head[3]]).into()];
-    stream.read_exact(&mut data).await?;
-    Ok(text(&data))
 }
 
 /// The smallest answer `git ls-remote` accepts: one branch.
@@ -678,9 +730,11 @@ async fn one(step: Value) -> Value {
         let output = child.output().unwrap();
         return json!({ "out": text(&output.stdout), "err": text(&output.stderr) });
     }
-    match request(&step).await {
-        Ok(reply) => reply,
-        Err(error) => json!({ "failed": error.to_string() }),
+    let limit = Duration::from_secs(if step["message"].is_string() { 10 } else { 600 });
+    match tokio::time::timeout(limit, request(&step)).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => json!({ "failed": error.to_string() }),
+        Err(_) => json!({ "waited": limit.as_secs() }),
     }
 }
 
@@ -721,10 +775,15 @@ async fn request(step: &Value) -> Result<Value, Fail> {
             .header("sec-websocket-extensions", "permessage-deflate");
         let mut reply = send.send_request(builder.body(body(Vec::new()))?).await?;
         let status = reply.status().as_u16();
+        if status != 101 {
+            return Ok(json!({ "status": status }));
+        }
         let mut stream = TokioIo::new(hyper::upgrade::on(&mut reply).await?);
-        let first = read_frame(&mut stream).await?;
-        stream.write_all(&frame(&filled(message), true)).await?;
-        let second = read_frame(&mut stream).await?;
+        let first = read_message(&mut stream).await?;
+        stream
+            .write_all(&frame(0x81, &filled(message), true))
+            .await?;
+        let second = read_message(&mut stream).await?;
         return Ok(json!({ "status": status, "messages": [first, second] }));
     }
 

@@ -1,6 +1,8 @@
 //! The one place where a stand-in becomes a real key, and where a real key
 //! coming back is turned into the stand-in again.
 
+use std::collections::VecDeque;
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -239,7 +241,11 @@ impl Found {
         *headers.iter_mut().nth(self.header).expect("found above").1 = value;
         let bytes = |text: &str| text.as_bytes().to_vec();
         pairs.push((Zeroizing::new(bytes(real)), bytes(stand_in)));
-        pairs.extend(encoded.map(|(new, old)| (Zeroizing::new(bytes(&new)), bytes(&old))));
+        // The whole login comes before the key inside it.
+        if let Some((new, old)) = encoded {
+            pairs.push((Zeroizing::new(bytes(&new)), bytes(&old)));
+            pairs.extend(disguises(new.as_bytes(), old.as_bytes()));
+        }
         pairs.extend(disguises(real.as_bytes(), stand_in.as_bytes()));
     }
 }
@@ -247,18 +253,13 @@ impl Found {
 /// The key as common encodings write it, each with the stand-in written the same way.
 fn disguises(real: &[u8], stand_in: &[u8]) -> Pairs {
     type Encode = fn(&[u8]) -> String;
-    let escaped: [Encode; 4] = [
+    let escaped: [Encode; 6] = [
         |key| key.iter().map(|b| format!("{b:02x}")).collect(),
         |key| key.iter().map(|b| format!("{b:02X}")).collect(),
-        |key| {
-            let one = |b: &u8| match b {
-                b'-' | b'.' | b'_' | b'~' => char::from(*b).to_string(),
-                _ if b.is_ascii_alphanumeric() => char::from(*b).to_string(),
-                _ => format!("%{b:02X}"),
-            };
-            key.iter().map(one).collect()
-        },
-        |key| String::from_utf8_lossy(key).replace('/', r"\/"),
+        |key| in_address(key, |b| format!("%{b:02x}")),
+        |key| in_address(key, |b| format!("%{b:02X}")),
+        in_json,
+        |key| in_json(key).replace('/', r"\/"),
     ];
     // What base64 makes of a key depends on how many bytes stand before it.
     let base64: [Encode; 6] = [
@@ -277,6 +278,20 @@ fn disguises(real: &[u8], stand_in: &[u8]) -> Pairs {
         }
     }
     pairs
+}
+
+fn in_address(key: &[u8], escape: fn(u8) -> String) -> String {
+    let one = |b: &u8| match b {
+        b'-' | b'.' | b'_' | b'~' => char::from(*b).to_string(),
+        _ if b.is_ascii_alphanumeric() => char::from(*b).to_string(),
+        _ => escape(*b),
+    };
+    key.iter().map(one).collect()
+}
+
+fn in_json(key: &[u8]) -> String {
+    let key = String::from_utf8_lossy(key);
+    key.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
 /// The letters that stand for `key` alone when `before` other bytes precede it.
@@ -434,13 +449,20 @@ where
     }
 }
 
-/// The real key in the messages a host sends over a WebSocket. Their length is
-/// already announced, so the stand-in is cut or filled to the same length.
+/// The real key in the messages a host sends over a WebSocket. The length of a
+/// frame is announced before its bytes, so the stand-in is cut or filled to the
+/// same length. A message may come in several frames, with the key across them.
 pub struct HiddenMessages {
     hiders: Vec<Hider>,
+    /// What has arrived of the next head.
     head: Vec<u8>,
     /// Bytes of the current frame that have not arrived yet.
     left: u64,
+    /// The current frame ends its message.
+    is_last: bool,
+    written: u64,
+    /// Heads that follow bytes still held back, and how many are written by then.
+    waiting: VecDeque<(u64, Vec<u8>)>,
 }
 
 impl HiddenMessages {
@@ -454,45 +476,93 @@ impl HiddenMessages {
             hiders: hiders.collect(),
             head: Vec::new(),
             left: 0,
+            is_last: true,
+            written: 0,
+            waiting: VecDeque::new(),
         }
     }
 
-    pub fn pass(&mut self, mut chunk: &[u8]) -> Vec<u8> {
+    /// Fails at a frame that cannot be read for the key.
+    pub fn pass(&mut self, mut chunk: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(chunk.len());
         while !chunk.is_empty() {
             if self.left == 0 {
                 self.head.push(chunk[0]);
                 chunk = &chunk[1..];
-                if let Some(length) = frame_length(&self.head) {
-                    out.append(&mut self.head);
+                let Some(length) = frame_length(&self.head)? else {
+                    continue;
+                };
+                // A ping or a close may stand between two pieces of a message.
+                let is_alone = self.head[0] & 0x08 != 0;
+                if is_alone {
+                    if (self.head.len() as u64) < 2 + length {
+                        continue;
+                    }
+                    let mut data = self.head.split_off(2);
+                    for hider in &mut self.hiders {
+                        let held = std::mem::take(&mut hider.held);
+                        data = hider.push(&data, true);
+                        hider.held = held;
+                    }
+                    self.head.extend(data);
+                } else {
                     self.left = length;
+                    self.is_last = self.head[0] & 0x80 != 0;
                 }
-                continue;
+                let held: usize = self.hiders.iter().map(|hider| hider.held.len()).sum();
+                let head = std::mem::take(&mut self.head);
+                self.waiting.push_back((self.written + held as u64, head));
+                if is_alone {
+                    self.write(&[], &mut out);
+                    continue;
+                }
             }
-            let here = chunk
-                .len()
-                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-            self.left -= here as u64;
-            let mut data = chunk[..here].to_vec();
+            let here = usize::try_from(self.left).unwrap_or(usize::MAX);
+            let (data, rest) = chunk.split_at(here.min(chunk.len()));
+            chunk = rest;
+            self.left -= data.len() as u64;
+            let mut data = data.to_vec();
             for hider in &mut self.hiders {
-                data = hider.push(&data, self.left == 0);
+                data = hider.push(&data, self.is_last && self.left == 0);
             }
-            out.extend(data);
-            chunk = &chunk[here..];
+            self.write(&data, &mut out);
         }
-        out
+        Ok(out)
+    }
+
+    /// Writes cleaned bytes, and each head where its frame begins.
+    fn write(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+        while let Some((at, head)) = self.waiting.front()
+            && let Some((before, after)) = data.split_at_checked((at - self.written) as usize)
+        {
+            out.extend_from_slice(before);
+            out.extend_from_slice(head);
+            self.written = *at;
+            self.waiting.pop_front();
+            data = after;
+        }
+        out.extend_from_slice(data);
+        self.written += data.len() as u64;
     }
 }
 
-/// The payload length once a frame's head is complete. Hosts never mask.
-fn frame_length(head: &[u8]) -> Option<u64> {
-    let wide = match head.get(1)? & 0x7f {
+/// The payload length once a frame's head is complete. A host never masks, and
+/// nobody gave the reserved bits a meaning, so such a frame ends the connection.
+fn frame_length(head: &[u8]) -> io::Result<Option<u64>> {
+    let &[first, second, ref rest @ ..] = head else {
+        return Ok(None);
+    };
+    let is_long_ping = first & 0x08 != 0 && second > 125;
+    if first & 0x70 != 0 || second & 0x80 != 0 || is_long_ping {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let wide = match second {
         126 => 2,
         127 => 8,
-        short => return Some(short.into()),
+        short => return Ok(Some(short.into())),
     };
-    let bytes = head.get(2..2 + wide)?;
-    Some(bytes.iter().fold(0, |sum, b| sum << 8 | u64::from(*b)))
+    let sum = |bytes: &[u8]| bytes.iter().fold(0, |sum, b| sum << 8 | u64::from(*b));
+    Ok(rest.get(..wide).map(sum))
 }
 
 /// A worthless token with the length and the public start of the real key and at
@@ -702,7 +772,34 @@ mod tests {
             hide(format!("?key={url}&n=1")),
             format!("?key={stand_in}&n=1")
         );
+        assert_eq!(hide(url.to_lowercase().replace("realreal", "REALREAL")), {
+            stand_in.clone()
+        });
         assert_eq!(hide(real.replace('/', r"\/")), stand_in);
+
+        // A key with the two characters that JSON always escapes.
+        let odd = r#"ab/c"d\REALREALREALREAL"#;
+        let pairs = disguises(odd.as_bytes(), b"stand-in");
+        let json = serde_json::to_string(odd).unwrap();
+        for text in [json.replace('/', r"\/"), json] {
+            let clean = |data: Vec<u8>, (real, stand_in): &(Zeroizing<Vec<u8>>, Vec<u8>)| {
+                Hider::new(real.clone(), stand_in.clone()).push(&data, true)
+            };
+            let shown = pairs.iter().fold(text.into_bytes(), clean);
+            assert_eq!(String::from_utf8(shown).unwrap(), r#""stand-in""#);
+        }
+    }
+
+    #[test]
+    fn hides_a_login_in_common_encodings() {
+        let g = grant();
+        let login = format!("Basic {}", B64.encode(format!("x:{}", g.stand_in)));
+        let (sent, pairs) = swap(&g, "authorization", &login);
+        let sent = sent.strip_prefix("Basic ").unwrap();
+        let hidden = |text: String| pairs.iter().any(|(real, _)| **real == text.as_bytes());
+        assert!(hidden(sent.bytes().map(|b| format!("{b:02x}")).collect()));
+        assert!(hidden(sent.replace('=', "%3D")) || !sent.contains('='));
+        assert!(hidden(inside_base64(&B64, 0, sent.as_bytes())));
     }
 
     #[test]
@@ -733,9 +830,50 @@ mod tests {
         ]
         .concat();
         for size in 1..sent.len() {
-            let mut messages = HiddenMessages::new(&pairs);
-            let out: Vec<u8> = sent.chunks(size).flat_map(|c| messages.pass(c)).collect();
-            assert_eq!(out, want, "chunk size {size}");
+            assert_eq!(passed(&pairs, &sent, size), want, "chunk size {size}");
         }
+    }
+
+    fn passed(pairs: &Pairs, sent: &[u8], size: usize) -> Vec<u8> {
+        let mut messages = HiddenMessages::new(pairs);
+        let pass = |chunk| messages.pass(chunk).unwrap();
+        sent.chunks(size).flat_map(pass).collect()
+    }
+
+    #[test]
+    fn hides_the_key_across_the_pieces_of_a_message() {
+        let frame = |first: u8, text: &str| [&[first, text.len() as u8], text.as_bytes()].concat();
+        let same = format!("{:*<width$}", "stand-in", width = REAL.len());
+        let pairs = vec![(Zeroizing::new(REAL.into()), same.clone().into_bytes())];
+        let close = |key: &str| frame(0x88, &format!("x {key}"));
+        // Two pieces, with a ping between them, for every place to cut the key.
+        for cut in 0..=REAL.len() {
+            let message = |key: &str| {
+                let (one, two) = key.split_at(cut);
+                let mut sent = frame(0x01, &format!("a {one}"));
+                sent.extend(frame(0x89, "sk-proj-"));
+                sent.extend(frame(0x00, two));
+                sent.extend(frame(0x80, ""));
+                [sent, close(key), frame(0x81, "after")].concat()
+            };
+            for size in [1, 7, 1000] {
+                let shown = passed(&pairs, &message(REAL), size);
+                assert_eq!(shown, message(&same), "cut at {cut}, chunk size {size}");
+            }
+        }
+        // What a piece ends with waits only until the message ends.
+        let held = [frame(0x01, "sk-"), frame(0x80, "")].concat();
+        assert_eq!(passed(&pairs, &held, 1000), held);
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_read_ends_the_connection() {
+        let refused = |sent: &[u8]| HiddenMessages::new(&Pairs::new()).pass(sent).is_err();
+        assert!(refused(&[0x81, 0x81, 0, 0, 0, 0, b'a']), "masked");
+        for reserved in [0x40, 0x20, 0x10] {
+            assert!(refused(&[0x81 | reserved, 1, b'a']), "reserved");
+        }
+        assert!(refused(&[0x89, 126, 0, 200]), "a long ping");
+        assert!(!refused(&[0x81, 1, b'a']));
     }
 }

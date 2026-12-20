@@ -1,7 +1,7 @@
 //! One `hushkey run`: its keys, its gate, and what its program is told.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
@@ -169,7 +169,6 @@ impl Session {
             upstream: office.roads.upstream(),
             roads: office.roads.clone(),
             port,
-            relays: Mutex::default(),
         });
         Ok(Self {
             gate,
