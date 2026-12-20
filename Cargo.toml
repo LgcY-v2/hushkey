@@ -1,0 +1,58 @@
+[package]
+name = "hushkey"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+description = "Your agent uses the key and never sees it. Windows only."
+repository = "https://github.com/LgcY-v2/hushkey"
+
+[dependencies]
+aws-lc-rs = "1"
+base64 = "0.23"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower-service = "0.3"
+webpki-root-certs = "1"
+zeroize = "1"
+
+# Plain calls.
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+]
+
+# COM, for drawing the approval window.
+[dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1
+incremental = true
