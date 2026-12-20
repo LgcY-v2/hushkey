@@ -217,7 +217,7 @@ impl ChangedFile {
             } else if is_unclear(name) {
                 "because Hushkey cannot tell whether it was there before the move"
             } else if count(&text, name) > in_values() {
-                "in a part of the file that Hushkey does not change"
+                "in a comment or a setting that Hushkey does not change"
             } else {
                 continue;
             };
