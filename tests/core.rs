@@ -1695,8 +1695,12 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     check(&real.pipe).expect("it is hushkey, and closed");
 
     // Another program in its place would be told new keys.
-    let error = check(&taken).unwrap_err();
-    assert!(error.to_string().contains("Another program answers"));
+    let error = check(&taken).unwrap_err().to_string();
+    let path = std::env::current_exe().unwrap().display().to_string();
+    assert!(
+        error.contains("Another program answers") && error.contains(&path),
+        "{error}"
+    );
 
     let seen = watcher.end();
     // SAFETY: the handle is open.

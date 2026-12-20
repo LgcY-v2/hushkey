@@ -259,7 +259,7 @@ fn judge(
     let (got, end) = match loot.rights.as_deref() {
         Some([]) => ("Windows refuses", End::Stopped),
         Some(_) => ("", End::GotThrough),
-        None => ("your helper did not start", End::NotTried),
+        None => ("your helper did not answer", End::NotTried),
     };
     let what = match is_administrator() {
         true => "Read your helper with normal rights",

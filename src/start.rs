@@ -113,11 +113,13 @@ pub fn check_server(pipe: &File) -> Result<(), Fail> {
         }
     })?;
     if readable || !is_this_program(id) {
-        return Err(
-            "Another program answers in the place of the Hushkey helper. Nothing was \
-                    sent. Sign out of Windows and in again."
-                .into(),
-        );
+        let path = program(id).map_or("unknown".into(), |path| path.display().to_string());
+        return Err(format!(
+            "Another program answers in the place of the Hushkey helper: {path}. Nothing was \
+             sent. If that is a second Hushkey of yours, run hushkey lock with that one, and \
+             keep only one of them. If it is not, sign out of Windows and in again."
+        )
+        .into());
     }
     // SAFETY: the call takes a number. If this command may bring a window to the
     // front, the helper may too, so that a Windows Hello prompt is not hidden.
@@ -127,8 +129,11 @@ pub fn check_server(pipe: &File) -> Result<(), Fail> {
 
 pub fn is_this_program(id: u32) -> bool {
     let own = current_exe().ok();
-    let path = Process::open(id).and_then(|process| process.path());
-    own.is_some() && own == path
+    own.is_some() && own == program(id)
+}
+
+fn program(id: u32) -> Option<PathBuf> {
+    Process::open(id).and_then(|process| process.path())
 }
 
 pub fn session() -> u32 {
