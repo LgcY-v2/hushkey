@@ -27,7 +27,6 @@
     # be renamed but not overwritten.
     if (Test-Path $exe) {
         & $exe lock | Out-Null
-        Get-ChildItem $bin 'hushkey.old*.exe' | Remove-Item -ErrorAction SilentlyContinue
         Rename-Item $exe "hushkey.old$(Get-Random).exe"
     }
     Rename-Item $new 'hushkey.exe'
@@ -43,6 +42,9 @@
     }
     $key.Close()
     if ($env:Path.Split(';') -notcontains $bin) { $env:Path += ";$bin" }
+
+    # One that still runs stays until the next install.
+    Get-ChildItem $bin 'hushkey.old*.exe' | Remove-Item -ErrorAction SilentlyContinue
 
     $size = '{0:N1} MB' -f ((Get-Item $exe).Length / 1MB)
     Write-Host ''
