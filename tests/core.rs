@@ -175,6 +175,7 @@ tests! {
     each_site_of_a_key_asks_for_itself
     a_touch_that_is_canceled_is_a_no
     a_run_that_has_ended_uses_no_key
+    a_prompt_that_outlives_its_run_is_no_answer
     a_vault_file_changed_during_a_question_stays_as_it_is
     a_key_is_deleted_or_replaced_only_after_a_yes
     names_that_are_missing_are_reported
@@ -1009,6 +1010,37 @@ fn a_run_that_has_ended_uses_no_key() {
     bench.order(Order::LastChange).unwrap();
     let log = std::fs::read_to_string(bench.home.join("log.jsonl")).unwrap();
     assert!(!log.contains("used, this project"), "{log}");
+}
+
+/// Windows does not take its prompt back, so the person has to cancel it.
+fn a_prompt_that_outlives_its_run_is_no_answer() {
+    let mut bench = Bench::with(true);
+    bench.add("OPENAI_API_KEY", OPENAI, openai());
+    bench.person.says(Answer::Once);
+    bench.simple(json!([get("/v1/json")]));
+    bench.start();
+    bench.person.cancels.store(true, Ordering::SeqCst);
+    let touches = || bench.person.touches.load(Ordering::SeqCst);
+    let steps = json!([get("/v1/json")]).to_string();
+    let folder = bench.temp.0.join("shop");
+    for _ in 0..2 {
+        bench.person.is_slow.store(true, Ordering::SeqCst);
+        let before = touches();
+        let mut run = bench.command(&folder, &[], &[me_text(), "agent", &steps]);
+        let mut run = run.stdout(Stdio::null()).spawn().unwrap();
+        assert!(until(20 * SECOND, || touches() > before));
+        run.kill().unwrap();
+        run.wait().unwrap();
+        let runs = bench.home.join("runs");
+        let ended = || std::fs::read_dir(&runs).unwrap().count() == 0;
+        assert!(until(10 * SECOND, ended));
+        bench.person.is_slow.store(false, Ordering::SeqCst);
+        // It waits for the vault, so it comes after the canceled prompt.
+        assert!(bench.order(Order::LastChange).is_err());
+    }
+    bench.person.cancels.store(false, Ordering::SeqCst);
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!(status(&seen[0]), 200, "two canceled leftovers are no No");
 }
 
 fn a_vault_file_changed_during_a_question_stays_as_it_is() {

@@ -411,7 +411,9 @@ impl Desk {
             slot.check_run()?;
             let why = format!("Let {} use {}", file_name(&question.program), slot.key);
             let real = vault.open_for(&scope, &why, &*self.person);
-            // Canceling Windows Hello is a No, so a program cannot ask forever.
+            // Canceling Windows Hello is a No, so a program cannot ask forever. After
+            // the end of the run it only clears the screen.
+            slot.check_run()?;
             let real = real.inspect_err(|_| self.add_no(&scope))?;
             if !project {
                 self.note("yes, once", question);
@@ -434,9 +436,9 @@ impl Desk {
             let mut vault = lock(&desk.vault);
             slot.check_run()?;
             let unlocked = vault.unlock(&*desk.person);
-            unlocked.inspect_err(|_| desk.add_no(&scope))?;
             // The touch may have come after the end of the run.
             slot.check_run()?;
+            unlocked.inspect_err(|_| desk.add_no(&scope))?;
             if slot.standing != Standing::StandIn || !vault.is_allowed(&scope)? {
                 return Ok(None);
             }

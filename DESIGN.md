@@ -47,6 +47,8 @@ You allow by holding a button. Only input that Windows marks as coming from a re
 
 The prompt of Windows Hello belongs to the window in front. Windows does not allow that for a window with more rights, such as an administrator's terminal, and would open the prompt behind it. There, Hushkey puts an invisible window of its own on top. When the prompt follows one of Hushkey's windows, that window passes on the right to come to the front as it closes, so the PIN goes into the prompt and not into the terminal. It closes only after the key or button is up, because Windows would give the repeats of a held key to the terminal.
 
+Windows gives no way to take its prompt back. When the command behind it ends, the prompt stays until you answer or cancel it, and the next command waits for that. A PIN that comes late can open the vault, but it gives no key away, and a late cancel is not a no.
+
 ## Choices and what they cost
 
 | Choice | Instead of | Cost |
