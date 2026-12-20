@@ -18,10 +18,11 @@ pub struct ChangedFile {
     pub source: Source,
     /// The keys that went from here into the vault, and which version of each.
     pub(super) names: BTreeMap<String, String>,
-    /// References to these keys that stood here before the move: the key, the field,
-    /// and which of the references to that key in that field. They belong to an
+    /// References to these keys that stood here before the move. They belong to an
     /// earlier move or to the person.
-    earlier: BTreeSet<(String, String, usize)>,
+    earlier: BTreeSet<Reference>,
+    /// The ones that this move wrote.
+    ours: BTreeSet<Reference>,
     /// Fingerprints of the whole text before and after the move.
     pub(super) before: String,
     pub(super) after: String,
@@ -36,6 +37,9 @@ pub struct ChangedFile {
     /// Folders of earlier writes in which someone else saved something.
     strange: BTreeSet<PathBuf>,
 }
+
+/// The key, the field, and which of the references to that key in that field.
+type Reference = (String, String, usize);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Begun {
@@ -101,6 +105,7 @@ impl ChangedFile {
                 .map(|(name, (version, _))| (name.clone(), version.clone()))
                 .collect(),
             earlier: BTreeSet::new(),
+            ours: BTreeSet::new(),
             before: fingerprint(&*place.text),
             after: fingerprint(&*text),
             inverse,
@@ -116,7 +121,7 @@ impl ChangedFile {
             command.and_then(slots::Command::unwrap).is_some()
         };
         let is_wrapped = file.wrapped.iter().all(starts_through_us);
-        let (mut seen, mut count) = (Seen::default(), 0);
+        let mut seen = Seen::default();
         for (field, slot) in reading.values() {
             for (name, at) in references(&slot.value) {
                 let at = slot.place(&text, &at);
@@ -126,14 +131,14 @@ impl ChangedFile {
                     .any(|patch| Some(&patch.at) == at.as_ref());
                 let reference = seen.next(name, &field);
                 if is_ours {
-                    count += 1;
+                    file.ours.insert(reference);
                 } else if file.names.contains_key(name) {
                     file.earlier.insert(reference);
                 }
             }
         }
         let written = file.inverse.iter().filter_map(Patch::key).count();
-        if !is_wrapped || count != written || file.old_bytes(&text, keys)?.is_none() {
+        if !is_wrapped || file.ours.len() != written || file.old_bytes(&text, keys)?.is_none() {
             return Err("it has a spelling that Hushkey could not put back".into());
         }
         Ok((file, text))
@@ -193,6 +198,15 @@ impl ChangedFile {
                 _ => unfit.extend(names),
             }
         }
+        // With one of them gone, nothing says which one is left.
+        let is_unclear = |name: &String| {
+            let mut ours = self.ours.iter().filter(|(ours, ..)| ours == name);
+            ours.any(|(name, field, n)| {
+                let left = seen.count(name, field);
+                let is_earlier = |n| self.earlier.contains(&(name.clone(), field.clone(), n));
+                left < *n && (1..=left).any(is_earlier)
+            })
+        };
         let mut stay = Vec::new();
         for name in self.names.keys() {
             let in_values = || -> usize { all.iter().map(|(_, s)| count(&s.value, name)).sum() };
@@ -200,6 +214,8 @@ impl ChangedFile {
                 "because you deleted the key"
             } else if unfit.contains(name) {
                 "because Hushkey cannot write this key there safely. Put it there yourself"
+            } else if is_unclear(name) {
+                "because Hushkey cannot tell whether it was there before the move"
             } else if count(&text, name) > in_values() {
                 "in a part of the file that Hushkey does not change"
             } else {
@@ -295,11 +311,16 @@ impl ChangedFile {
 struct Seen(BTreeMap<(String, String), usize>);
 
 impl Seen {
-    fn next(&mut self, name: &str, field: &str) -> (String, String, usize) {
+    fn next(&mut self, name: &str, field: &str) -> Reference {
         let place = (name.to_owned(), field.to_owned());
         let count = self.0.entry(place.clone()).or_default();
         *count += 1;
         (place.0, place.1, *count)
+    }
+
+    fn count(&self, name: &str, field: &str) -> usize {
+        let place = (name.to_owned(), field.to_owned());
+        self.0.get(&place).copied().unwrap_or_default()
     }
 }
 

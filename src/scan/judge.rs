@@ -75,9 +75,15 @@ pub fn judge<'a>(
     if !moved.is_empty() {
         return Verdict::Moved;
     }
-    let is_pem = value.contains("PRIVATE KEY-----") && value.contains("-----END ");
-    if is_pem && !is_placeholder(value) {
-        return Verdict::Key(0..value.len(), Kind::HandedOver(Reason::UsedByTheProgram));
+    if value.contains("PRIVATE KEY-----") && !is_placeholder(value) {
+        let all = 0..value.len();
+        if value.contains("-----END ") {
+            return Verdict::Key(all, Kind::HandedOver(Reason::UsedByTheProgram));
+        }
+        if value.trim_start().starts_with("-----BEGIN ") {
+            let why = "a key over several lines without quotes";
+            return Verdict::Key(all, Kind::Stuck(why));
+        }
     }
     let start = key_start(value);
     let key = &value[start..];

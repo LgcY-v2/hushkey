@@ -1625,6 +1625,30 @@ fn a_password_does_not_go_behind_a_backslash() {
     assert_eq!(read(&path), changed);
 }
 
+/// Of two references in one field, the older one is gone.
+#[test]
+fn undo_names_a_reference_that_it_cannot_tell_apart() {
+    let old = "DB_PASSWORD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n";
+    let (_fake, mut safe, path, _) = moved(ENV, old);
+    let left = "DB_PASSWORD=hushkey:DB_PASSWORD\n";
+    std::fs::write(&path, left).unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert!(undone.stay[0].contains("cannot tell"));
+    assert_eq!(read(&path), left);
+}
+
+/// Only its first line would move, and the key would stay.
+#[test]
+fn a_private_key_without_quotes_is_listed_and_stays() {
+    let fake = Fake::new();
+    let text = "A_KEY=-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----\n";
+    let path = fake.write(ENV, text);
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert!(matches!(found.places[0].found[0].kind, Kind::Stuck(_)));
+    let moved = move_all(&fake, &mut Memory::default());
+    assert_eq!((moved.files, read(&path)), (0, text.to_owned()));
+}
+
 /// The person can end both, and undo says how.
 #[test]
 fn undo_waits_for_a_broken_file_and_for_a_second_name() {
