@@ -1,6 +1,6 @@
 //! Finds keys in plain text, moves them into the vault, and puts them back.
 
-mod account;
+pub(crate) mod account;
 mod judge;
 mod replace;
 pub mod report;

@@ -711,3 +711,27 @@ fn failed_verification_rolls_back_a_windows_variable() {
     assert_eq!(account::read(key).unwrap(), before);
     assert!(safe.change.is_none());
 }
+
+/// Agents write their settings file at every start, and people add lines on top.
+#[test]
+fn undo_finds_a_key_whose_place_in_the_file_moved() {
+    let fake = Fake::new();
+    let (github, linear) = (random(&["gh", "p_"], 36), random(&["lin", "_api_"], 40));
+    let settings = |starts: &str| {
+        format!(
+            r#"{{"starts":{starts},"mcpServers":{{"github":{{"url":"https://x.test","headers":{{"Authorization":"Bearer {github}"}}}},"linear":{{"command":"npx","args":["l"],"env":{{"LINEAR_API_KEY":"{linear}"}}}}}}}}"#
+        )
+    };
+    let agent = fake.write(".claude.json", &settings("9"));
+    let (env, old) = one_key(&fake);
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).files, 2);
+
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    std::fs::write(&agent, read(&agent).replacen("9", "1000", 1)).unwrap();
+    std::fs::write(&env, format!("PORT=3000\n{}", read(&env))).unwrap();
+    let undone = undo(&mut safe).unwrap().unwrap();
+    assert_eq!(undone.missing, Vec::<PathBuf>::new());
+    assert_eq!(read(&agent), settings("1000"));
+    assert_eq!(read(&env), format!("PORT=3000\n{old}"));
+}

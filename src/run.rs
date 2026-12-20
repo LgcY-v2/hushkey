@@ -10,7 +10,7 @@ use memchr::memmem;
 
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
-use crate::scan::{Format, Pc};
+use crate::scan::{Format, Pc, account};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{REFERENCE, names_in, replace_names};
 use crate::vault::Fail;
@@ -221,7 +221,11 @@ impl Plan {
         for arg in args {
             add(arg);
         }
-        for (name, value) in env.filter(|(_, value)| value.contains("hushkey:")) {
+        // A terminal that was open when `scan` moved a Windows variable still has
+        // the real key under that name. What Windows says now comes first.
+        let account = account::read(&pc.variables)?;
+        let account = account.into_iter().map(|(v, value)| (v.name, value));
+        for (name, value) in account.chain(env).filter(|(_, v)| v.contains(REFERENCE)) {
             add(&value);
             found.insert(name, BTreeSet::from([value]));
         }
@@ -445,6 +449,27 @@ mod tests {
             .insert("ANTHROPIC_API_KEY".into(), "their own".into());
         own.leave_sign_in("claude", &[]);
         assert!(own.remove.is_empty(), "a value without a name is theirs");
+    }
+
+    #[test]
+    fn a_terminal_from_before_the_move_passes_on_no_real_key() {
+        use crate::scan::account::tests::{create, remove};
+        let key = format!("Software\\HushkeyTest-{}", random_text(16).unwrap());
+        let reference = "hushkey:TAVILY_API_KEY";
+        create(&key, &[("TAVILY_API_KEY", reference), ("PLAIN", "x")]);
+        let project = Project::new(&[(".env", "PORT=1")]);
+        let pc = Pc {
+            variables: key.clone(),
+            ..project.pc()
+        };
+        let old = [("TAVILY_API_KEY", "tvly-the-real-one"), ("PLAIN", "y")];
+        let env = old.map(|(n, v)| (n.to_owned(), v.to_owned())).into_iter();
+        let plan = Plan::new(&pc, "test", &project.0, &[], env);
+        remove(&key);
+        let plan = plan.unwrap();
+        assert_eq!(plan.variables["TAVILY_API_KEY"], reference);
+        assert_eq!(plan.names, BTreeSet::from(["TAVILY_API_KEY".into()]));
+        assert!(!plan.variables.contains_key("PLAIN"));
     }
 
     #[test]
