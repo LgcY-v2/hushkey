@@ -35,7 +35,9 @@ The vault's own key is protected by your Windows account. With Windows Hello it 
 
 `hushkey scan` finds keys by position and changes only those bytes. First the key goes into the vault, with a list of the files that will change. Then each file is replaced in one step, and the old version stays beside it until the vault has shown that it can open the key. If the PC stops halfway, the key is in the file, in the vault, or in both, and `hushkey undo` finishes from the list.
 
-`hushkey undo` follows one rule. A file that is as the move left it gets its old bytes back. In any other file, each `hushkey:NAME` that the move wrote becomes the key again, wherever that value stands by now. So it does not matter that an agent wrote its settings anew or that you added a line on top. The same words in an old chat stay words. `hushkey run` goes away from an MCP server once nothing in it names a key. Something that cannot be put back, such as a key you deleted, is named and holds nothing else up.
+`hushkey undo` follows one rule. A file that is as the move left it gets its old bytes back. In any other file, each `hushkey:NAME` that the move wrote becomes the key again, wherever that value stands by now. So it does not matter that an agent wrote its settings anew or that you added a line on top. The same words in an old chat stay words, and a reference that was in its place before the move stays one. `hushkey run` goes away from an MCP server once nothing in it names a key.
+
+Undo writes a key only where the file still means the same afterwards. A password with a `#` or a quote in it goes back into an `.env` file between the quotes it had, because programs do not agree on how to read it between others. What cannot go back, such as a key you deleted, is named and holds nothing else up. A file that another program has open, or that has a mistake in it, waits for the next `hushkey undo`, and the report says what to do. The vault forgets the move only after the report is on your screen.
 
 ## The window
 

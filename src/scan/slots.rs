@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use jsonc_parser::ast::{Object, Value as Json};
+use serde::{Deserialize, Serialize};
 use toml_edit::{Document, TableLike, Value as Toml};
 
 use crate::swap::names_in;
@@ -22,54 +23,53 @@ pub struct Slot {
 }
 
 /// How a file writes a value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub enum Spelling {
     Plain,
-    /// In double quotes of an `.env` file. Readers of these files take `\n` there
-    /// for the end of a line.
-    DoubleQuotes,
+    /// Between these quotes in an `.env` file.
+    Quotes(char),
     /// With the escapes of JSON. TOML has the same ones.
     Escapes,
-    /// The value is itself such a file, with escapes inside.
+    /// The value is itself JSON, with escapes inside.
     WholeFile,
 }
 
-impl Slot {
-    /// All of a file that is a backup or that nobody can read any more.
-    pub fn whole_file(text: &str) -> Self {
-        Self {
-            server: None,
-            name: String::new(),
-            value: text.to_owned(),
-            at: 0..text.len(),
-            spelling: Spelling::WholeFile,
-        }
-    }
-
-    /// How a key is written in this place.
-    pub fn spell(&self, key: &str) -> String {
-        match self.spelling {
-            Spelling::Plain | Spelling::DoubleQuotes => key.to_owned(),
-            Spelling::Escapes | Spelling::WholeFile => escaped(key),
-        }
-    }
-
-    /// Where `file` has a part of the value.
-    pub fn place(&self, file: &str, part: &Range<usize>) -> Range<usize> {
-        let place = |end: usize| {
-            if self.spelling != Spelling::Escapes {
-                return self.at.start + end;
+impl Spelling {
+    /// How a key is written there.
+    pub fn spell(self, key: &str) -> String {
+        match self {
+            Self::Plain | Self::Quotes(_) => key.to_owned(),
+            Self::Escapes | Self::WholeFile => {
+                let quoted = quote(key);
+                quoted[1..quoted.len() - 1].to_owned()
             }
+        }
+    }
+}
+
+impl Slot {
+    /// Where `file` has a part of the value. Nothing if the part is written in a way
+    /// that `spell` would not write it.
+    pub fn place(&self, file: &str, part: &Range<usize>) -> Option<Range<usize>> {
+        let has_escapes = self.spelling == Spelling::Escapes;
+        let place = |end: usize| {
             let letters = self.value[..end].chars();
             letters.fold(self.at.start, |at, letter| {
                 at + match file.as_bytes().get(at..).unwrap_or_default() {
-                    [b'\\', b'u', ..] => 6 * letter.len_utf16(),
-                    [b'\\', ..] => 2,
+                    [b'\\', b'u', ..] if has_escapes => 6 * letter.len_utf16(),
+                    [b'\\', b'U', ..] if has_escapes => 10,
+                    [b'\\', ..] if has_escapes => 2,
                     _ => letter.len_utf8(),
                 }
             })
         };
-        place(part.start)..place(part.end)
+        let place = place(part.start)..place(part.end);
+        let part = &self.value[part.clone()];
+        let is_it = match has_escapes {
+            true => file.get(place.clone())? == self.spelling.spell(part),
+            false => file.get(place.clone())? == part,
+        };
+        is_it.then_some(place)
     }
 }
 
@@ -82,6 +82,8 @@ pub struct Server {
     pub reads_the_vault: bool,
     /// Nothing for a server that is reached over the network.
     pub command: Option<Command>,
+    /// It has a command and `args` that are no list, so nothing can stand in front.
+    pub has_odd_args: bool,
 }
 
 #[derive(Debug)]
@@ -116,6 +118,22 @@ pub struct Reading {
     /// Assignments that are commented out. No program reads them, an agent can.
     pub notes: Vec<Slot>,
     pub servers: Vec<Server>,
+}
+
+impl Reading {
+    /// Every value that can be or name a key, each with a name for its field. That
+    /// name stays the same when an agent writes the file in another order.
+    pub fn values(self) -> Vec<(String, Slot)> {
+        let servers = self.servers;
+        let live = self.slots.into_iter().map(|slot| {
+            let server = slot.server.map(|n| servers[n].path.join("/"));
+            let field = format!("{}/{}", server.unwrap_or_default(), slot.name);
+            (field, slot)
+        });
+        let notes = self.notes.into_iter();
+        live.chain(notes.map(|slot| (format!("#{}", slot.name), slot)))
+            .collect()
+    }
 }
 
 impl Server {
@@ -180,34 +198,29 @@ fn quote(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-pub fn escaped(text: &str) -> String {
-    let quoted = quote(text);
-    quoted[1..quoted.len() - 1].to_owned()
-}
-
 /// The first argument can itself be a key. An insertion at its start
 /// precedes the replacement. Every range refers to the same input.
 pub fn apply(text: &str, edits: Vec<Edit>) -> Result<String, Fail> {
     edit(text, edits, |_, _, _| {})
 }
 
+/// `record` gets the old place of each edit, the new one, and the new text.
 pub(super) fn edit(
     text: &str,
     mut edits: Vec<Edit>,
-    mut record: impl FnMut(Range<usize>, &str, String),
+    mut record: impl FnMut(Range<usize>, Range<usize>, String),
 ) -> Result<String, Fail> {
     edits.sort_by_key(|(at, _)| (at.start, at.end));
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     for (at, new) in edits {
         out.push_str(text.get(done..at.start).ok_or("Overlapping edits.")?);
-        let original = text.get(at.clone()).ok_or("Invalid edit range.")?;
         let start = out.len();
         out.push_str(&new);
-        record(start..out.len(), original, new);
         done = at.end;
+        record(at, start..out.len(), new);
     }
-    out.push_str(&text[done..]);
+    out.push_str(text.get(done..).ok_or("Invalid edit range.")?);
     Ok(out)
 }
 
@@ -225,14 +238,12 @@ pub fn env(text: &str) -> Reading {
         if let Some((name, start)) = assignment(line, note.is_some()) {
             let start = end - line.len() + start;
             let is_one_note = |value: &Range<usize>| {
-                let mut more = text[value.clone()].lines().skip(1);
-                note.is_none() || more.all(|line| line.trim_start().starts_with('#'))
+                let mut more = text[value.clone()].split(LINE_ENDS).skip(1);
+                more.all(|line| line.is_empty() || line.trim_start().starts_with('#'))
             };
-            let quoted = quoted(text, start).filter(is_one_note);
-            let spelling = match text[start..].starts_with('"') && quoted.is_some() {
-                true => Spelling::DoubleQuotes,
-                false => Spelling::Plain,
-            };
+            let quoted = quoted(text, start).filter(|value| note.is_none() || is_one_note(value));
+            let mark = text[start..].chars().next().filter(|_| quoted.is_some());
+            let spelling = mark.map_or(Spelling::Plain, Spelling::Quotes);
             let at = quoted.unwrap_or_else(|| {
                 // A quote that is never closed does not belong to the value.
                 let start = start + usize::from(text[start..end].starts_with(QUOTES));
@@ -240,11 +251,10 @@ pub fn env(text: &str) -> Reading {
             });
             next = line_end(text, at.end) + 1;
             let mut value = text[at.clone()].to_owned();
-            if note.is_some() && value.contains('\n') {
+            if note.is_some() && value.contains(LINE_ENDS) {
                 // What it was before someone put a mark in front of each line.
-                let lines = value
-                    .lines()
-                    .map(|line| line.trim_start_matches([' ', '\t', '#']));
+                let lines = value.split(LINE_ENDS).filter(|line| !line.is_empty());
+                let lines = lines.map(|line| line.trim_start_matches([' ', '\t', '#']));
                 value = lines.collect::<Vec<_>>().join("\n");
             }
             let slot = Slot {
@@ -267,8 +277,10 @@ pub fn env(text: &str) -> Reading {
 const QUOTES: [char; 3] = ['"', '\'', '`'];
 
 /// Readers of these files also accept the line ending of old Macs.
+const LINE_ENDS: [char; 2] = ['\n', '\r'];
+
 fn line_end(text: &str, at: usize) -> usize {
-    text[at..].find(['\n', '\r']).map_or(text.len(), |n| at + n)
+    text[at..].find(LINE_ENDS).map_or(text.len(), |n| at + n)
 }
 
 /// A value without quotes. The letter in front of it comes along, because only a
@@ -310,6 +322,8 @@ fn assignment(line: &str, is_note: bool) -> Option<(&str, usize)> {
         Some(("export", name)) => name.trim_start(),
         _ => left.trim(),
     };
+    let quoted = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\''));
+    let name = quoted.unwrap_or(name);
     let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
     let space = right.len() - right.trim_start_matches([' ', '\t']).len();
     (!name.is_empty() && name.chars().all(valid)).then_some((name, mark + 1 + space))
@@ -330,17 +344,12 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
                 json_slot(name, &property.value, None, &mut reading.slots);
             }
         }
-        json_servers(text, root, &mut Vec::new(), &mut reading)?;
+        json_servers(text, root, &mut Vec::new(), &mut reading);
     }
     Ok(reading)
 }
 
-fn json_servers(
-    text: &str,
-    object: &Object,
-    path: &mut Vec<String>,
-    reading: &mut Reading,
-) -> Result<(), Fail> {
+fn json_servers(text: &str, object: &Object, path: &mut Vec<String>, reading: &mut Reading) {
     for property in &object.properties {
         let Json::Object(inner) = &property.value else {
             continue;
@@ -350,30 +359,20 @@ fn json_servers(
             for server in &inner.properties {
                 if let Json::Object(settings) = &server.value {
                     path.push(server.name.as_str().to_owned());
-                    json_server(text, settings, path, reading)?;
+                    json_server(text, settings, path, reading);
                     path.pop();
                 }
             }
         } else {
-            json_servers(text, inner, path, reading)?;
+            json_servers(text, inner, path, reading);
         }
         path.pop();
     }
-    Ok(())
 }
 
-fn json_server(
-    text: &str,
-    settings: &Object,
-    path: &[String],
-    reading: &mut Reading,
-) -> Result<(), Fail> {
+fn json_server(text: &str, settings: &Object, path: &[String], reading: &mut Reading) {
     let number = Some(reading.servers.len());
     let args = settings.get_array("args");
-    if args.is_none() && settings.get("args").is_some() {
-        let name = &path[path.len() - 1];
-        return Err(format!("The \"args\" of {name} are not a list.").into());
-    }
     let command = settings.get_string("command").map(|command| Command {
         text: command.value.to_string(),
         at: command.range.start..command.range.end,
@@ -400,9 +399,9 @@ fn json_server(
     reading.servers.push(Server {
         path: path.to_vec(),
         reads_the_vault,
+        has_odd_args: command.is_some() && args.is_none() && settings.get("args").is_some(),
         command,
     });
-    Ok(())
 }
 
 fn json_arg(text: &str, value: &Json) -> (String, Range<usize>) {
@@ -498,6 +497,7 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
         reading.servers.push(Server {
             path: vec![name.to_owned()],
             reads_the_vault,
+            has_odd_args: command.is_some() && args.is_none() && settings.get("args").is_some(),
             command,
         });
     }
@@ -520,12 +520,19 @@ fn toml_slot(
     let (Some(string), Some(at)) = (value.as_str(), value.span()) else {
         return false;
     };
+    let raw = &text[at.clone()];
+    let is_long = raw.starts_with("\"\"\"") || raw.starts_with("\'\'\'");
+    let quotes = if is_long { 3 } else { 1 };
+    // The end of the line behind three quotes does not belong to the value.
+    let first = raw[quotes..].strip_prefix('\r').unwrap_or(&raw[quotes..]);
+    let first = first.strip_prefix('\n').filter(|_| is_long);
+    let start = first.map_or(quotes, |first| raw.len() - first.len());
     slots.push(Slot {
         server,
         name: name.to_owned(),
         value: string.to_owned(),
-        at: at.start + 1..at.end - 1,
-        spelling: match text[at].starts_with('\'') {
+        at: at.start + start..at.end - quotes,
+        spelling: match raw.starts_with('\'') {
             true => Spelling::Plain,
             false => Spelling::Escapes,
         },
@@ -692,7 +699,7 @@ mod tests {
         assert_eq!(pairs(&reading), [("A", "1")]);
         assert_eq!(&text[reading.slots[0].at.clone()], "1");
         let odd = r#"{"mcpServers":{"a":{"command":"npx","args":"oops"}}}"#;
-        assert!(json(odd).unwrap_err().to_string().contains("not a list"));
+        assert!(json(odd).unwrap().servers[0].has_odd_args);
     }
 
     #[test]

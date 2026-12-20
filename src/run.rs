@@ -248,7 +248,7 @@ impl Plan {
                 last.insert(slot.name, (slot.value, slot.spelling));
             }
             for (name, (value, spelling)) in last {
-                if spelling == Spelling::DoubleQuotes {
+                if spelling == Spelling::Quotes('"') {
                     quoted.insert(name.clone());
                 }
                 found.entry(name).or_default().insert(value);

@@ -25,7 +25,6 @@ struct Draft<'a> {
     file: ChangedFile,
     text: Zeroizing<String>,
     names: BTreeMap<String, Kind>,
-    generations: BTreeMap<String, String>,
 }
 
 /// Stores the chosen keys, seals the list of places, and then rewrites them.
@@ -55,7 +54,7 @@ pub fn move_keys(
     };
     for draft in drafts {
         let (file, label) = (draft.file, &draft.place.label);
-        let check = || safe.verify(draft.generations);
+        let check = || safe.verify(file.names.clone());
         let old = &draft.place.text;
         match write(&file.source, &file.stage, old, &draft.text, check) {
             Ok(true) => {
@@ -101,7 +100,7 @@ fn drafts<'a>(
         // A backup does not say whose value it is, so a declined one stays in it.
         let stays = |secret: &str| is_backup && declined.iter().any(|d| secret.contains(d));
         let mut edits = Vec::new();
-        let (mut names, mut generations) = (BTreeMap::new(), BTreeMap::new());
+        let (mut names, mut keys) = (BTreeMap::new(), undo::Keys::new());
         let mut servers = BTreeSet::new();
         for found in &place.found {
             if !chosen(&found.kind) || stays(&found.secret) {
@@ -125,7 +124,7 @@ fn drafts<'a>(
                 }
             };
             edits.push((found.at.clone(), format!("{REFERENCE}{name}")));
-            generations.insert(name.clone(), generation);
+            keys.insert(name.clone(), (generation, found.secret.clone()));
             names.insert(name, found.kind.clone());
             servers.extend(found.server);
         }
@@ -140,14 +139,12 @@ fn drafts<'a>(
                 wrapped.push(server.path.clone());
             }
         }
-        let keys = names.keys().cloned().collect();
-        match ChangedFile::prepare(place, edits, keys, wrapped) {
+        match ChangedFile::prepare(place, edits, &keys, wrapped) {
             Ok((file, text)) => drafts.push(Draft {
                 place,
                 file,
                 text,
                 names,
-                generations,
             }),
             Err(error) => moved.skipped.push(format!("{}  {error}", place.label)),
         }
@@ -159,7 +156,7 @@ fn drafts<'a>(
     for (label, text) in others.chain(untouched).chain(changed) {
         let holds = |secret: &str| whole(text, secret).next().is_some();
         let left = all_stored.iter().filter(|(secret, ..)| {
-            let escaped = Zeroizing::new(slots::escaped(secret));
+            let escaped = Zeroizing::new(Spelling::Escapes.spell(secret));
             holds(secret) || holds(&escaped)
         });
         let left: BTreeMap<_, _> = left

@@ -67,6 +67,9 @@ pub fn judge<'a>(
     if let Some(at) = password_in_address(value) {
         return Verdict::Key(at, Kind::HandedOver(Reason::InsideAddress));
     }
+    if value.contains("PRIVATE KEY-----") && !is_placeholder(value) {
+        return Verdict::Key(0..value.len(), Kind::HandedOver(Reason::UsedByTheProgram));
+    }
     let start = key_start(value);
     let key = &value[start..];
     let at = start..value.len();
@@ -93,7 +96,7 @@ pub fn judge<'a>(
     }
 
     let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-    if !names_a_secret(&name) {
+    if !names_a_secret(&name) || is_path(value) {
         return Verdict::Nothing;
     }
     let public = [
@@ -203,7 +206,7 @@ fn names_a_secret(name: &str) -> bool {
         "CREDENTIALS",
         "AUTHORIZATION",
     ];
-    const ABOUT_IT: [&str; 19] = [
+    const ABOUT_IT: [&str; 21] = [
         "PATH",
         "FILE",
         "DIR",
@@ -212,6 +215,8 @@ fn names_a_secret(name: &str) -> bool {
         "NAME",
         "ID",
         "LENGTH",
+        "LEN",
+        "SIZE",
         "MIN",
         "MAX",
         "LIMIT",
@@ -279,6 +284,7 @@ fn host_of(address: &str) -> Option<String> {
     (host.contains('.') && host.chars().all(plain)).then(|| host.to_ascii_lowercase())
 }
 
+/// A word that stands for a key, such as `your-key-here`, `<key>`, or `${KEY}`.
 fn is_placeholder(value: &str) -> bool {
     const WORDS: [&str; 10] = [
         "null",
@@ -292,21 +298,44 @@ fn is_placeholder(value: &str) -> bool {
         "root",
         "test",
     ];
-    const MARKS: [&str; 9] = [
-        "your",
+    const MARKS: [&str; 6] = [
         "changeme",
-        "change_me",
         "change-me",
+        "change_me",
         "example",
         "placeholder",
         "xxxx",
-        "todo",
-        "dummy",
     ];
+    // Short enough to stand in a password by chance.
+    const STARTS: [&str; 3] = ["your", "todo", "dummy"];
     let low = value.to_ascii_lowercase();
+    let mut words = low.split(|c: char| !c.is_ascii_alphanumeric());
+    let in_marks = |(start, end)| value.starts_with(start) && value.ends_with(end);
+    let is_variable = |name: &str| {
+        let part = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+        name.starts_with(['{', '('])
+            || (!name.starts_with(char::is_numeric) && name.chars().all(part))
+    };
     WORDS.contains(&low.as_str())
         || MARKS.iter().any(|mark| low.contains(mark))
-        || low.starts_with(['<', '$', '%', '{'])
+        || words.any(|word| STARTS.iter().any(|start| word.starts_with(start)))
+        || [("<", ">"), ("%", "%"), ("{{", "}}")]
+            .into_iter()
+            .any(in_marks)
+        || value.strip_prefix('$').is_some_and(is_variable)
+}
+
+/// A file that holds the key. A random key can begin with `/` too, but then it has
+/// large letters or no second one.
+fn is_path(value: &str) -> bool {
+    let has_drive = matches!(value.get(1..3), Some(":\\" | ":/"));
+    let is_near = ["./", "../", "~/"]
+        .iter()
+        .any(|start| value.starts_with(start));
+    let is_rooted = value.strip_prefix('/').is_some_and(|rest| {
+        rest.contains('.') || rest.contains('/') && !rest.contains(char::is_uppercase)
+    });
+    has_drive || is_near || is_rooted
 }
 
 fn looks_random(key: &str) -> bool {

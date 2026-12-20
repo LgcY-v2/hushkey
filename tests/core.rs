@@ -1778,7 +1778,7 @@ fn orders_for_scan_and_undo() {
     match bench.order(Order::GiveBack).unwrap() {
         Reply::Secrets(keys) => {
             assert_eq!(keys.len(), 1);
-            assert_eq!((keys[0].0.as_str(), keys[0].1.as_str()), ("GITHUB", GITHUB));
+            assert_eq!(keys["GITHUB"].1.as_str(), GITHUB);
         }
         _ => panic!("no keys"),
     }
@@ -2073,7 +2073,7 @@ fn scan_then_run_then_undo() {
         let reply = bench.agent(&folder, json!([get("/v1/json")]));
         assert_eq!(status(&reply[0]), 200, "{name}");
         bench.person.says(Answer::Once);
-        assert_eq!(scan::undo(&mut safe).unwrap().unwrap().same, 1);
+        assert_eq!(scan::undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
         assert!(safe.last_change().unwrap().is_none());
         assert!(std::fs::read_to_string(&path).unwrap() == original);
         std::fs::remove_file(path).unwrap();
@@ -2110,7 +2110,7 @@ fn forgetting_a_key_during_a_move_is_refused() {
         scan::move_keys(&found, &mut safe, chosen, 1).unwrap().files,
         1
     );
-    assert_eq!(scan::undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(scan::undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     bench
         .order(Order::Forget {
             name: "OPENAI_API_KEY".into(),

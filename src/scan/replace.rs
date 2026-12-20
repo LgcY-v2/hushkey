@@ -274,6 +274,8 @@ pub(super) fn resume(file: &ChangedFile) -> Result<Option<PathBuf>, Fail> {
         }
     }
     let begun = file.begun.as_ref();
+    // What the write puts there.
+    let target = begun.map_or(&file.after, |begun| &begun.to);
     let is_ours = |text: &[u8]| {
         let text = fingerprint(text);
         text == file.before
@@ -294,7 +296,7 @@ pub(super) fn resume(file: &ChangedFile) -> Result<Option<PathBuf>, Fail> {
         let (now, displaced) = (fs::read(path)?, fs::read(&old)?);
         // The text from before the move, or what someone saved during the write.
         let is_undone = begun.is_some_and(|begun| begun.from == fingerprint(&displaced));
-        if is_ours(&now) && !is_undone {
+        if fingerprint(&now) == *target && !is_undone {
             restore(path, &old, &now)?;
         }
     }

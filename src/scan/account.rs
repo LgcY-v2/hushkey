@@ -7,12 +7,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND,
+    INVALID_HANDLE_VALUE, LPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-    RegEnumValueW, RegOpenKeyExW, RegOpenKeyTransactedW, RegSetValueExW,
+    RegEnumValueW, RegOpenKeyExW, RegOpenKeyTransactedW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetShellWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
@@ -56,15 +57,47 @@ impl Variable {
         Ok(now.map(|(_, value)| value))
     }
 
-    fn get(&self, key: &Key) -> Result<Option<(Self, String)>, Fail> {
-        // Windows takes `Path` and `PATH` for one name.
-        let is_this = |name: &str| name.to_lowercase() == self.name.to_lowercase();
-        let (all, broken) = variables(&self.key, key)?;
-        if broken.iter().any(|name| is_this(name)) {
-            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
-        }
-        let mut all = all.into_iter();
-        Ok(all.find(|(variable, _)| is_this(&variable.name)))
+    /// Windows itself compares the name, here and in `write`. It takes `Path` and
+    /// `PATH` for one, and its rules for other letters are its own.
+    fn get(&self, key: &Key) -> io::Result<Option<(Self, String)>> {
+        // A value is rarely longer than this.
+        let mut data = vec![0u16; 32768];
+        let mut kind = 0;
+        let size = loop {
+            let mut size = (data.len() * 2) as u32;
+            // SAFETY: the name is terminated, and the buffer is as large as the size
+            // given with it.
+            let result = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    wide(&self.name).as_ptr(),
+                    null(),
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            match result {
+                ERROR_MORE_DATA => data.resize(data.len() * 2, 0),
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                _ => {
+                    check(result)?;
+                    break size;
+                }
+            }
+        };
+        let data = &data[..size as usize / 2];
+        let end = data.iter().rposition(|unit| *unit != 0);
+        let end = end.map_or(0, |n| n + 1);
+        let is_text = matches!(kind, REG_SZ | REG_EXPAND_SZ) && size.is_multiple_of(2);
+        let value = String::from_utf16(&data[..end]).ok();
+        let value = value.filter(|value| is_text && !value.contains('\0'));
+        let now = Self {
+            kind,
+            zeros: data.len() - end,
+            ..self.clone()
+        };
+        Ok(Some((now, value.ok_or(io::ErrorKind::InvalidData)?)))
     }
 
     /// The comparison and update share a registry transaction. A competing write
@@ -174,54 +207,43 @@ fn tell_explorer() {
 
 fn variables(key: &str, open: &Key) -> Result<Variables, Fail> {
     let (mut found, mut broken) = (Vec::new(), Vec::new());
-    // Windows allows 16383 letters for a name. A value is rarely longer than this.
+    // Windows allows 16383 letters for a name.
     let mut name = [0u16; 16384];
-    let mut data = vec![0u16; 32768];
-    let mut index = 0;
-    loop {
-        let (mut name_size, mut size) = (name.len() as u32, (data.len() * 2) as u32);
-        let mut kind = 0;
-        // SAFETY: every buffer is as large as the size given with it.
+    for index in 0.. {
+        let (mut size, mut kind) = (name.len() as u32, 0);
+        // SAFETY: the buffer is as large as the size given with it, and Windows
+        // skips what is null.
         let result = unsafe {
             RegEnumValueW(
                 open.0,
                 index,
                 name.as_mut_ptr(),
-                &mut name_size,
+                &mut size,
                 null(),
                 &mut kind,
-                data.as_mut_ptr().cast(),
-                &mut size,
+                null_mut(),
+                null_mut(),
             )
         };
         if result == ERROR_NO_MORE_ITEMS {
             break;
         }
-        if result == ERROR_MORE_DATA {
-            data.resize(data.len() * 2, 0);
+        check(result)?;
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) {
             continue;
         }
-        check(result)?;
-        index += 1;
-        if kind == REG_SZ || kind == REG_EXPAND_SZ {
-            let name = String::from_utf16_lossy(&name[..name_size as usize]);
-            let data = &data[..size as usize / 2];
-            let end = data
-                .iter()
-                .rposition(|unit| *unit != 0)
-                .map_or(0, |n| n + 1);
-            match String::from_utf16(&data[..end]) {
-                Ok(value) if size.is_multiple_of(2) && !value.contains('\0') => {
-                    let variable = Variable {
-                        key: key.to_owned(),
-                        name,
-                        kind,
-                        zeros: data.len() - end,
-                    };
-                    found.push((variable, value));
-                }
-                _ => broken.push(name),
-            }
+        let name = &name[..size as usize];
+        let variable = Variable {
+            key: key.to_owned(),
+            name: String::from_utf16_lossy(name),
+            kind,
+            zeros: 0,
+        };
+        // Such a name would lead to another variable.
+        let is_name = !name.contains(&0) && String::from_utf16(name).is_ok();
+        match variable.get(open) {
+            Ok(now) if is_name => found.extend(now),
+            _ => broken.push(variable.name),
         }
     }
     Ok((found, broken))

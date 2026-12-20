@@ -40,12 +40,20 @@ pub fn replace_names(
         let length = text[start..].bytes().take_while(|b| is_name_byte(*b));
         let end = start + length.count();
         out.push_str(&text[done..at]);
-        // `hushkey:8080` is a port, and `postgres://hushkey:s3cret@` a user and
-        // a password.
         let has = |letter: fn(&u8) -> bool| text.as_bytes()[start..end].iter().any(letter);
-        let is_user = text[..at].ends_with("://") && has(u8::is_ascii_lowercase);
-        let is_name = has(u8::is_ascii_alphabetic) && !is_user;
-        match is_name.then(|| with(start..end)).flatten() {
+        // In `postgres://hushkey:s3cret@`, it is a user. A key there has a name such as
+        // `GITHUB_TOKEN`.
+        let is_name = has(|b| *b == b'_') && !has(u8::is_ascii_lowercase);
+        if text[..at].ends_with("://") && !is_name {
+            out.push_str(REFERENCE);
+            done = start;
+            continue;
+        }
+        // `hushkey:8080` is a port.
+        match has(u8::is_ascii_alphabetic)
+            .then(|| with(start..end))
+            .flatten()
+        {
             Some(new) => out.push_str(&new),
             None => out.push_str(&text[at..end]),
         }
@@ -717,6 +725,8 @@ mod tests {
         assert_eq!(names_in(url), ["DB_PASSWORD"]);
         assert_eq!(names_in("http://hushkey:8080/ hushkey: x"), [""; 0]);
         assert_eq!(names_in("postgres://hushkey:s3cret@db"), [""; 0]);
+        assert_eq!(names_in("postgres://hushkey:ABC1234@db"), [""; 0]);
+        assert_eq!(names_in("postgres://hushkey:hushkey:DB@db"), ["DB"]);
         assert_eq!(names_in("https://hushkey:GITHUB_TOKEN@x"), ["GITHUB_TOKEN"]);
         let filled = replace_names(url, |name| {
             (&url[name] == "DB_PASSWORD").then(|| "real".into())

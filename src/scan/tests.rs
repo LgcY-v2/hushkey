@@ -97,10 +97,10 @@ impl Safe for Memory {
         let change = self.change.as_deref().map(serde_json::from_str);
         Ok(change.transpose()?)
     }
-    fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail> {
+    fn give_back(&mut self) -> Result<undo::Keys, Fail> {
         let keys = self.keys.iter();
         Ok(keys
-            .map(|(name, value, _)| (name.clone(), value.clone()))
+            .map(|(name, value, _)| (name.clone(), (fingerprint(&**value), value.clone())))
             .collect())
     }
     fn verify(&mut self, keys: BTreeMap<String, String>) -> Result<(), Fail> {
@@ -296,7 +296,7 @@ fn moves_every_key_and_puts_back_every_byte() {
     let busy = after[&claude_file].replace("\"numStartups\":1", "\"numStartups\":1000");
     std::fs::write(&claude_file, busy).unwrap();
 
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     assert_eq!(
         (undone.same, undone.newer.len(), undone.waiting.len()),
         (7, 1, 0)
@@ -314,7 +314,7 @@ fn moves_every_key_and_puts_back_every_byte() {
         .map(|(_, v)| v)
         .collect();
     assert!(variables.contains(&account));
-    assert!(undo(&mut safe).unwrap().is_none());
+    assert!(undo(&mut safe, |_| ()).unwrap().is_none());
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn staging_leaves_a_neighbours_file_alone() {
     let sibling = fake.write("code/.env.hushkey-new", "other work");
     let mut safe = Memory::default();
     assert_eq!(move_all(&fake, &mut safe).files, 1);
-    undo(&mut safe).unwrap();
+    undo(&mut safe, |_| ()).unwrap();
     assert_eq!(std::fs::read_to_string(sibling).unwrap(), "other work");
 }
 
@@ -446,7 +446,7 @@ fn every_reference_in_a_changed_file_becomes_its_key() {
          \"--other\",\"{reference}\"],\"env\":{{\"NOTE\":\"one\\n{reference}\"}}}}}}}}"
     );
     std::fs::write(&agent, &json).unwrap();
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     // The first line of `.env` is a sentence and no value.
     assert_eq!((undone.newer.len(), undone.stay.len()), (2, 1));
     assert!(undone.stay[0].contains("does not change"));
@@ -458,7 +458,7 @@ fn every_reference_in_a_changed_file_becomes_its_key() {
         .replace(reference, key)
         .replace("\"hushkey\"", "\"node\"");
     assert_eq!(read(&agent), json.replace("\"run\",\"node\",\n", ""));
-    assert!(undo(&mut safe).unwrap().is_none());
+    assert!(undo(&mut safe, |_| ()).unwrap().is_none());
 }
 
 /// A key that was replaced since then goes back as it is now.
@@ -478,7 +478,7 @@ fn a_replaced_key_goes_back_new_and_a_deleted_one_is_named() {
             true => drop(safe.keys.remove(at)),
             false => safe.keys[at].1 = newer.clone().into(),
         }
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         let stands = if deleted {
             "hushkey:OPENAI_API_KEY"
         } else {
@@ -535,7 +535,7 @@ fn wrappers_round_trip_inline_tables_and_absent_args() {
             .unwrap()
             .is_wrapped()
     );
-    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 2);
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 2);
     assert_eq!(before, fake.files());
 }
 
@@ -574,7 +574,7 @@ fn overlapping_backup_matches_never_slice_backwards() {
         std::fs::read_to_string(copy).unwrap(),
         "hushkey:OTHER_API_KEY"
     );
-    undo(&mut safe).unwrap();
+    undo(&mut safe, |_| ()).unwrap();
     assert_eq!(before, fake.files());
 }
 
@@ -631,10 +631,10 @@ fn interrupted_move_resumes_from_the_displaced_file() {
             std::fs::rename(&path, dir.join(name)).unwrap();
             safe.change = Some(serde_json::to_string(&record).unwrap());
         }
-        let restored = undo(&mut safe).unwrap().unwrap();
+        let restored = undo(&mut safe, |_| ()).unwrap().unwrap();
         assert_eq!(restored.same, 2);
         assert_eq!(fake.files(), before);
-        assert!(undo(&mut safe).unwrap().is_none());
+        assert!(undo(&mut safe, |_| ()).unwrap().is_none());
     }
 }
 
@@ -645,11 +645,11 @@ fn interrupted_undo_can_finish_after_a_full_disk() {
     let mut safe = Memory::default();
     move_all(&fake, &mut safe);
     safe.full = true;
-    assert!(undo(&mut safe).is_err());
+    assert!(undo(&mut safe, |_| ()).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
     safe.full = false;
-    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
-    assert!(undo(&mut safe).unwrap().is_none());
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
+    assert!(undo(&mut safe, |_| ()).unwrap().is_none());
 }
 
 /// Each of these once made undo wait for ever, and everything moved before it.
@@ -661,7 +661,6 @@ fn undo_ends_whatever_someone_did_to_the_file() {
     let with = |text: &str, stays: &str| (text.as_bytes().to_vec(), stays.to_owned());
     let utf16 = "{}".encode_utf16().flat_map(u16::to_le_bytes);
     let cases = [
-        with("{ broken hushkey:OPENAI_API_KEY", ""),
         with(
             r#"{"mcpServers":{"a":{"command":"hushkey"}}}"#,
             "in front of a",
@@ -672,7 +671,7 @@ fn undo_ends_whatever_someone_did_to_the_file() {
         ),
         with(
             r#"{"mcpServers":{"a":{"command":"hushkey","args":"run"}}}"#,
-            "",
+            "in front of a",
         ),
         (
             [0xff, 0xfe].into_iter().chain(utf16).collect(),
@@ -685,7 +684,7 @@ fn undo_ends_whatever_someone_did_to_the_file() {
         let mut safe = Memory::default();
         assert_eq!(move_all(&fake, &mut safe).files, 1);
         std::fs::write(&path, &text).unwrap();
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         assert!(undone.waiting.is_empty() && safe.change.is_none());
         assert_eq!(undone.stay.len(), usize::from(!stays.is_empty()));
         assert!(
@@ -715,14 +714,14 @@ fn a_second_undo_after_a_failed_write_does_not_use_old_positions() {
         .read(true)
         .share_mode(1)
         .open(&path);
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     assert!(
         undone.waiting[0].1.contains("has it open"),
         "{:?}",
         undone.waiting
     );
     drop(busy);
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     assert_eq!((undone.same, undone.newer.len()), (0, 1));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -742,7 +741,7 @@ fn a_strangers_file_beside_a_write_is_kept_and_named() {
         let stage = &safe.last_change().unwrap().unwrap().files[0].stage;
         let theirs = fake.write(&format!("code/.hushkey-{stage}/{name}"), "PORT=77\n");
         std::fs::write(&path, "PORT=1\nOPENAI_API_KEY=hushkey:OPENAI_API_KEY\n").unwrap();
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         assert!(
             undone.waiting.is_empty() && undone.stay[0].contains(stage),
             "{name}"
@@ -768,7 +767,7 @@ fn undo_leaves_the_server_of_another_project_alone() {
     move_all(&fake, &mut safe);
     let moved = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{moved}\n")).unwrap();
-    undo(&mut safe).unwrap();
+    undo(&mut safe, |_| ()).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{text}\n"));
 }
 
@@ -786,7 +785,7 @@ fn keys_in_comments_and_second_copies_move_too() {
     assert_eq!(move_all(&fake, &mut safe).files, 1);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains(&key) && !text.contains(&password), "{text}");
-    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
 }
 
@@ -835,7 +834,7 @@ fn a_second_move_or_undo_is_refused_until_the_first_ends() {
     let guard = exclusive(&pipe).unwrap();
     let mut safe = InVault(pipe.clone());
     assert!(
-        undo(&mut safe)
+        undo(&mut safe, |_| ())
             .err()
             .unwrap()
             .to_string()
@@ -856,9 +855,9 @@ fn a_retry_recognizes_restored_bytes_with_a_later_comment() {
     let moved = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, moved + comment).unwrap();
     safe.full = true;
-    assert!(undo(&mut safe).is_err());
+    assert!(undo(&mut safe, |_| ()).is_err());
     safe.full = false;
-    assert!(undo(&mut safe).unwrap().unwrap().waiting.is_empty());
+    assert!(undo(&mut safe, |_| ()).unwrap().unwrap().waiting.is_empty());
     assert_eq!(std::fs::read_to_string(path).unwrap(), old + comment);
     assert!(safe.change.is_none());
 }
@@ -884,7 +883,7 @@ fn a_line_that_was_copied_gets_the_key_twice() {
     move_all(&fake, &mut safe);
     let text = std::fs::read_to_string(&path).unwrap().repeat(2);
     std::fs::write(&path, &text).unwrap();
-    assert_eq!(undo(&mut safe).unwrap().unwrap().newer.len(), 1);
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().newer.len(), 1);
     assert_eq!(std::fs::read_to_string(path).unwrap(), old.repeat(2));
 }
 
@@ -923,7 +922,7 @@ fn undo_finds_a_key_whose_place_in_the_file_moved() {
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
     std::fs::write(&agent, read(&agent).replacen("9", "1000", 1)).unwrap();
     std::fs::write(&env, format!("PORT=3000\n{}", read(&env))).unwrap();
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     assert!(undone.waiting.is_empty(), "{:?}", undone.waiting);
     assert_eq!(read(&agent), settings("1000"));
     assert_eq!(read(&env), format!("PORT=3000\n{old}"));
@@ -945,7 +944,7 @@ fn undo_unwraps_a_server_in_another_layout() {
     let moved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&agent).unwrap()).unwrap();
     std::fs::write(&agent, serde_json::to_string_pretty(&moved).unwrap()).unwrap();
-    assert_eq!(undo(&mut safe).unwrap().unwrap().newer.len(), 1);
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().newer.len(), 1);
     let now: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&agent).unwrap()).unwrap();
     let env = serde_json::json!({ "OPENAI_API_KEY": key });
@@ -971,7 +970,7 @@ fn a_server_that_reads_on_from_the_vault_keeps_hushkey_in_front() {
     let moved = std::fs::read_to_string(&agent).unwrap();
     let more = moved.replace(r#""env":{"#, r#""env":{"OTHER":"hushkey:OTHER","#);
     std::fs::write(&agent, &more).unwrap();
-    undo(&mut safe).unwrap();
+    undo(&mut safe, |_| ()).unwrap();
     let text = std::fs::read_to_string(&agent).unwrap();
     assert_eq!(text, more.replace("hushkey:OPENAI_API_KEY", &key));
 }
@@ -986,12 +985,12 @@ fn files_that_are_gone_do_not_stand_in_the_way() {
     assert_eq!(move_all(&fake, &mut safe).files, 3);
     std::fs::remove_file(&second).unwrap();
     std::fs::write(&third, "PORT=1\n").unwrap();
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     assert_eq!((undone.same, undone.waiting.len()), (1, 0));
     assert_eq!(undone.gone.len(), 1);
     assert_eq!(std::fs::read_to_string(path).unwrap(), old);
     assert_eq!(std::fs::read_to_string(third).unwrap(), "PORT=1\n");
-    assert!(undo(&mut safe).unwrap().is_none());
+    assert!(undo(&mut safe, |_| ()).unwrap().is_none());
 }
 
 #[test]
@@ -1147,36 +1146,41 @@ fn undo_leaves_sentences_and_earlier_moves_alone() {
     let mut safe = Memory::default();
     assert_eq!(move_all(&fake, &mut safe).files, 1);
     std::fs::write(&path, file(2, reference, reference)).unwrap();
-    let undone = undo(&mut safe).unwrap().unwrap();
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         file(2, reference, &key)
     );
     assert_eq!((undone.newer.len(), undone.stay.len()), (1, 1));
 
-    // With one more, nobody can say which one the move wrote.
+    // What someone wrote since then becomes the key, and the earlier one still stays.
     move_all(&fake, &mut safe);
     let more = file(3, reference, reference)
         .replace(r#""url":"u""#, r#""args":["hushkey:OPENAI_API_KEY"]"#);
     std::fs::write(&path, &more).unwrap();
-    undo(&mut safe).unwrap();
+    undo(&mut safe, |_| ()).unwrap();
     let said =
         |text: &str| text.replace(&format!("what is {key}"), &format!("what is {reference}"));
-    let now = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(now, said(&more.replace(reference, &key)));
+    let wanted = said(&more.replace(reference, &key));
+    let wanted = wanted.replacen(
+        &format!(r#""OPENAI_API_KEY":"{key}""#),
+        &format!(r#""OPENAI_API_KEY":"{reference}""#),
+        1,
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), wanted);
 }
 
 /// The vault takes any password, and a file has its own way to write one.
 #[test]
 fn a_password_with_marks_goes_back_so_that_the_file_still_reads() {
     let json = |value: &str| {
-        let value = slots::escaped(value);
+        let value = Spelling::Escapes.spell(value);
         format!(
             r#"{{"mcpServers":{{"a":{{"command":"x","args":[],"env":{{"DB_PASSWORD":"{value}"}}}}}}}}"#
         )
     };
     let toml = |value: &str| {
-        let value = slots::escaped(value);
+        let value = Spelling::Escapes.spell(value);
         format!(
             "[mcp_servers.a]\ncommand = \"x\"\nargs = []\n[mcp_servers.a.env]\nDB_PASSWORD = \"{value}\"\n"
         )
@@ -1198,7 +1202,7 @@ fn a_password_with_marks_goes_back_so_that_the_file_still_reads() {
         let mut safe = Memory::default();
         assert_eq!(move_all(&fake, &mut safe).files, 3);
         assert!(read().iter().all(|text| !text.contains("dor")));
-        assert_eq!(undo(&mut safe).unwrap().unwrap().same, 3);
+        assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 3);
         assert_eq!(read(), [json(old), toml(old), env(old)]);
 
         move_all(&fake, &mut safe);
@@ -1207,13 +1211,13 @@ fn a_password_with_marks_goes_back_so_that_the_file_still_reads() {
             std::fs::write(path, text).unwrap();
         }
         safe.keys[0].1 = Zeroizing::new(new.to_owned());
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         let [a, b, c] = read();
         assert_eq!((a, b), (json(new) + line, toml(new) + line));
         // Without quotes this line would end at the `#`.
         assert_eq!(c, env("hushkey:DB_PASSWORD") + line);
         assert_eq!((undone.newer.len(), undone.stay.len()), (2, 1));
-        assert!(undone.stay[0].contains("cannot stand there"));
+        assert!(undone.stay[0].contains("cannot write this key"));
     }
 }
 
@@ -1275,9 +1279,9 @@ fn the_undo_after_a_failure_still_names_what_stays() {
             }
         }
         safe.full = true;
-        assert!(undo(&mut safe).is_err());
+        assert!(undo(&mut safe, |_| ()).is_err());
         safe.full = false;
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         assert_eq!((undone.newer.len(), undone.stay.len()), (1, 1), "{why}");
         assert!(undone.stay[0].contains(why), "{:?}", undone.stay);
         assert!(safe.change.is_none());
@@ -1299,11 +1303,11 @@ fn an_undo_that_could_not_write_starts_afresh() {
             .read(true)
             .share_mode(1)
             .open(&path);
-        assert_eq!(undo(&mut safe).unwrap().unwrap().waiting.len(), 1);
+        assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().waiting.len(), 1);
         drop(busy);
         let is_moved = text.is_empty();
         std::fs::write(&path, if is_moved { &moved } else { text }).unwrap();
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         assert_eq!(
             (undone.same, undone.newer.len()),
             (usize::from(is_moved), 0)
@@ -1329,7 +1333,7 @@ fn a_server_that_keeps_hushkey_without_a_reason_is_named() {
         move_all(&fake, &mut safe);
         let moved = std::fs::read_to_string(&path).unwrap().replace(old, new);
         std::fs::write(&path, &moved).unwrap();
-        let undone = undo(&mut safe).unwrap().unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
         assert_eq!(undone.stay.len(), 1, "{:?}", undone.stay);
         assert!(undone.stay[0].contains(name), "{:?}", undone.stay);
         let now = std::fs::read_to_string(&path).unwrap();
@@ -1375,13 +1379,295 @@ fn a_broken_windows_variable_hides_no_other() {
     assert_eq!((found.keys().len(), found.unread.len()), (1, 1));
     let mut safe = Memory::default();
     assert_eq!(move_all(&fake, &mut safe).variables, ["TAVILY_API_KEY"]);
-    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     assert_eq!(account::read(name).unwrap(), before);
 
     // Windows takes a name in other letters for the same variable.
     move_all(&fake, &mut safe);
     account::tests::remove(name);
     account::tests::create(name, &[("Tavily_Api_Key", "hushkey:TAVILY_API_KEY")]);
-    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     assert_eq!(account::read(name).unwrap().0[0].1, value);
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Moves what stands in one file, and says how the file looks then.
+fn moved(path: &str, text: &str) -> (Fake, Memory, PathBuf, String) {
+    let fake = Fake::new();
+    account::tests::create(&fake.pc.variables, &[]);
+    let path = fake.write(path, text);
+    let mut safe = Memory::default();
+    move_all(&fake, &mut safe);
+    let now = read(&path);
+    (fake, safe, path, now)
+}
+
+const ENV: &str = "code/.env";
+const JSON: &str = "code/.mcp.json";
+const TOML: &str = "code/.codex/config.toml";
+
+#[test]
+fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
+    let toml = |value: &str| format!("[mcp_servers.a.env]\nDATABASE_URL={value}\n");
+    let cases = [
+        (
+            TOML,
+            toml(r#""postgres://u:Abcd1234@db/app?x=\U00000041&password=Abcd1234""#),
+        ),
+        (
+            TOML,
+            toml("\"\"\"\r\npostgres://u:Abcd1234@db/app?password=Abcd1234\"\"\""),
+        ),
+        (TOML, toml("'''postgres://u:Abcd1234@db/app'''")),
+        (
+            ENV,
+            "DATABASE_URL=postgres://user:abc123@db/app?password=abc123&password=abc123\n".into(),
+        ),
+        (
+            ENV,
+            "DATABASE_URL=postgres://hushkey:ABC1234@db/app\n".into(),
+        ),
+        (
+            ENV,
+            "# DB_PASSWORD=\"start\rOTHER_PASSWORD=Abcd1234\r# end\"\r".into(),
+        ),
+    ];
+    for (path, old) in cases {
+        let (_fake, mut safe, path, now) = moved(path, &old);
+        assert!(
+            !["Abcd1234", "abc123", "ABC1234"]
+                .iter()
+                .any(|key| now.contains(key)),
+            "{now}"
+        );
+        assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1, "{old}");
+        assert_eq!(read(&path), old);
+    }
+}
+
+/// Undo could not write these bytes again, or nothing can stand in front of the
+/// server.
+#[test]
+fn what_undo_could_not_put_back_is_named_and_not_moved() {
+    let url = r#"{"env":{"DATABASE_URL":"postgres://u:Abcd1234@db/app?password=\u0041bcd1234"}}"#;
+    let args = r#"{"servers":{"a":{"command":"x","args":"y","env":{"DB_PASSWORD":"Abcd1234"}}}}"#;
+    for (text, why) in [(url, "in a spelling"), (args, "args are not a list")] {
+        let fake = Fake::new();
+        let path = fake.write(JSON, text);
+        let found = scan(&fake.pc, &fake.pc.home.join("code"));
+        let mut unread = found.unread.iter();
+        assert!(
+            unread.any(|(_, line)| line.contains(why)),
+            "{:?}",
+            found.unread
+        );
+        move_all(&fake, &mut Memory::default());
+        assert_eq!(read(&path), text);
+    }
+}
+
+#[test]
+fn undo_of_a_changed_file_gives_each_field_its_own() {
+    let two = "OTHER=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n";
+    let json = r#"{"env":{"DB_PASSWORD":"Abcdef123"},"history":["hushkey:DB_PASSWORD"]}"#;
+    let toml = "[mcp_servers.a.env]\nDB_PASSWORD=\"Abcdef123\"\nOTHER_PASSWORD=\"Zyxw98765\"\n";
+    let url = "DATABASE_URL=postgres://hushkey:Abcdef123@db/app\n";
+    let cases = [
+        // Another order.
+        (
+            ENV,
+            two,
+            two.replace("Abcdef123", "hushkey:DB_PASSWORD")
+                .lines()
+                .rev()
+                .map(|line| format!("{line}\n"))
+                .collect(),
+            "DB_PASSWORD=Abcdef123\nOTHER=hushkey:DB_PASSWORD\n".to_owned(),
+        ),
+        // A server that is written wrong, in a file that is not.
+        (
+            JSON,
+            json,
+            json.replace("Abcdef123", "hushkey:DB_PASSWORD").replace(
+                "{\"env\"",
+                "{\"servers\":{\"a\":{\"args\":\"bad\"}},\"env\"",
+            ),
+            json.replace(
+                "{\"env\"",
+                "{\"servers\":{\"a\":{\"args\":\"bad\"}},\"env\"",
+            ),
+        ),
+        // Other quotes.
+        (
+            TOML,
+            toml,
+            toml.replace("\"Abcdef123\"", "\"\"\"猫hushkey:DB_PASSWORD\"\"\"")
+                .replace("Zyxw98765", "hushkey:OTHER_PASSWORD"),
+            toml.replace("\"Abcdef123\"", "\"\"\"猫Abcdef123\"\"\""),
+        ),
+        // A user with our name.
+        (
+            ENV,
+            url,
+            url.replace("Abcdef123", "hushkey:DATABASE_URL") + "PORT=1\n",
+            url.to_owned() + "PORT=1\n",
+        ),
+    ];
+    for (path, old, changed, wanted) in cases {
+        let (_fake, mut safe, path, _) = moved(path, old);
+        std::fs::write(&path, &changed).unwrap();
+        // The vault fails at the end, and the second undo finds its own work.
+        safe.full = true;
+        assert!(undo(&mut safe, |_| ()).is_err());
+        assert_eq!(read(&path), wanted);
+        safe.full = false;
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+        assert_eq!((undone.newer.len(), undone.waiting.len()), (1, 0));
+        assert_eq!(read(&path), wanted);
+    }
+}
+
+/// Programs that read `.env` files do not agree on these letters.
+#[test]
+fn a_password_with_marks_does_not_go_between_other_quotes() {
+    for (key, quotes) in [
+        (r"Abcd\new123", "\""),
+        ("Abcd\"ef123", "\""),
+        ("Abcd#ef123", ""),
+    ] {
+        let line =
+            |value: &str, quotes: &str| format!("DB_PASSWORD={quotes}{value}{quotes} # memo\n");
+        let (_fake, mut safe, path, now) = moved(ENV, &line(key, "'"));
+        assert_eq!(now, line("hushkey:DB_PASSWORD", "'"));
+        let changed = line("hushkey:DB_PASSWORD", quotes);
+        std::fs::write(&path, &changed).unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+        assert!(undone.stay[0].contains("cannot write this key"), "{key}");
+        assert_eq!(read(&path), changed);
+
+        // Between the same quotes it still means the same.
+        let (_fake, mut safe, path, now) = moved(ENV, &line(key, "'"));
+        std::fs::write(&path, now + "PORT=1\n").unwrap();
+        assert!(undo(&mut safe, |_| ()).unwrap().unwrap().is_all());
+        assert_eq!(read(&path), line(key, "'") + "PORT=1\n");
+    }
+}
+
+/// The person can end both, and undo says how.
+#[test]
+fn undo_waits_for_a_broken_file_and_for_a_second_name() {
+    let old = r#"{"env":{"DB_PASSWORD":"Abcdef123"}}"#;
+    let (fake, mut safe, path, now) = moved(JSON, old);
+    std::fs::write(&path, now.replace("}}", "}")).unwrap();
+    let waiting = |safe: &mut Memory| undo(safe, |_| ()).unwrap().unwrap().waiting;
+    assert!(waiting(&mut safe)[0].1.ends_with("Repair it first."));
+    assert_eq!(read(&path), now.replace("}}", "}"));
+    std::fs::write(&path, now).unwrap();
+    let second = fake.pc.home.join("other.txt");
+    std::fs::hard_link(&path, &second).unwrap();
+    assert!(waiting(&mut safe)[0].1.contains("Delete one of the two"));
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
+    assert_eq!(read(&path), old);
+}
+
+/// The terminal closed before anyone could read the result.
+#[test]
+fn the_next_undo_repeats_a_report_that_nobody_saw() {
+    let old = "DB_PASSWORD=Abcdef123\nOTHER_PASSWORD=Other12345\n";
+    let (_fake, mut safe, path, _) = moved(ENV, old);
+    safe.keys.retain(|(name, ..)| name != "OTHER_PASSWORD");
+    let closed = std::panic::AssertUnwindSafe(|| undo(&mut safe, |_| panic!("closed")));
+    assert!(std::panic::catch_unwind(closed).is_err());
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert_eq!(undone.newer.len(), 1);
+    assert!(undone.stay[0].contains("hushkey:OTHER_PASSWORD, because you deleted"));
+    assert_eq!(
+        read(&path),
+        old.replace("Other12345", "hushkey:OTHER_PASSWORD")
+    );
+    assert!(undo(&mut safe, |_| ()).unwrap().is_none());
+}
+
+/// A write was cut off after the swap, and someone had saved just before it.
+#[test]
+fn recovery_puts_a_save_back_only_over_our_own_text() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = |key: &str, port: u8| format!("DB_PASSWORD={key}\nPORT={port}\n");
+    let (key, reference) = ("Abcdef123", "hushkey:DB_PASSWORD");
+    // What stands there now, what it is afterwards, and whether the save is named.
+    for (now, wanted, named) in [
+        (file(key, 1), file(key, 2), false),
+        (file(reference, 0), file(key, 0), true),
+    ] {
+        let (_fake, mut safe, path, _) = moved(ENV, &file(key, 0));
+        std::fs::write(&path, file(reference, 1)).unwrap();
+        let busy = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path);
+        assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().waiting.len(), 1);
+        drop(busy);
+        let stage = &safe.last_change().unwrap().unwrap().files[0].stage;
+        let dir = path.with_file_name(format!(".hushkey-{stage}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("old"), file(reference, 2)).unwrap();
+        std::fs::write(&path, now).unwrap();
+        let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+        assert_eq!(read(&path), wanted);
+        assert_eq!(undone.stay.len(), usize::from(named), "{:?}", undone.stay);
+        assert_eq!(dir.join("old").exists(), named);
+    }
+}
+
+/// Windows does not take the Kelvin sign for a `K`.
+#[test]
+fn two_windows_variables_that_only_look_alike_stay_apart() {
+    let fake = Fake::new();
+    let key = &fake.pc.variables;
+    account::tests::create(key, &[("\u{212a}_PASSWORD", "Other12345")]);
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).variables, ["\u{212a}_PASSWORD"]);
+    account::tests::remove(key);
+    let now = [
+        ("K_PASSWORD", "hushkey:KEY"),
+        ("\u{212a}_PASSWORD", "owner-change"),
+    ];
+    account::tests::create(key, &now);
+    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+    assert_eq!((undone.same, undone.newer.len()), (0, 0));
+    let all = account::read(key).unwrap().0;
+    let all: Vec<_> = all.iter().map(|(v, value)| (&*v.name, &**value)).collect();
+    assert_eq!(all, now);
+}
+
+#[test]
+fn tells_passwords_from_paths_sizes_and_examples() {
+    let (keys, others) = (
+        "OTHER_PASSWORD=$7Bk!f2Yp8\nDATABASE_URL=postgres://u:%40abc12@localhost\n\
+         MY_PASSWORD=Abctodo77&55\n'QUOTED_PASSWORD'=Abcdef123\n\
+         KEY_PASSWORD=/9jQ2+xR7k\nA_PASSWORD=äb:c12345\n",
+        "DB_PASSWORD=/run/secrets/db\nPRIVATE_KEY=C:\\config\\my.pem\nPASSWORD_LEN=24\n\
+         B_PASSWORD=$OTHER\nC_PASSWORD=%OTHER%\nD_PASSWORD={{ secret }}\nE_PASSWORD=$(cat x)\n\
+         F_PASSWORD=<password>\nG_PASSWORD=put-your-password-here\nH_PASSWORD=~/key\n\
+         AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+    );
+    let fake = Fake::new();
+    fake.write(ENV, &format!("{keys}{others}"));
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    let names: Vec<_> = found.places[0].found.iter().map(|f| &*f.name).collect();
+    assert_eq!(
+        names,
+        [
+            "OTHER_PASSWORD",
+            "DATABASE_URL",
+            "MY_PASSWORD",
+            "QUOTED_PASSWORD",
+            "KEY_PASSWORD",
+            "A_PASSWORD"
+        ]
+    );
 }

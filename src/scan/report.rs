@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use super::judge::Reason;
-use super::{Group, Kind, Moved, Pc, Safe, Scan, move_keys, scan, undo};
+use super::{Group, Kind, Moved, Pc, Safe, Scan, Undone, move_keys, scan, undo};
 use crate::vault::Fail;
 use crate::words::{careful, count, good, key, mask, quiet, someone_is_there, strong};
 
@@ -322,10 +322,14 @@ pub(super) fn print_moved(
 }
 
 pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
-    let Some(undone) = undo(safe)? else {
+    let Some(undone) = undo(safe, print_undone)? else {
         println!("\n  Nothing to undo.\n");
         return Ok(1);
     };
+    Ok(i32::from(!undone.is_all()))
+}
+
+fn print_undone(undone: &Undone) {
     println!();
     if undone.same > 0 {
         let places = count(undone.same, "place is", "places are");
@@ -346,15 +350,13 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
     if !undone.waiting.is_empty() {
         println!("  Then run {} again.", strong("hushkey undo"));
     }
-    let is_all = undone.gone.is_empty() && undone.stay.is_empty() && undone.waiting.is_empty();
-    if is_all && undone.same == 0 && undone.newer.is_empty() {
+    if undone.is_all() && undone.same == 0 && undone.newer.is_empty() {
         println!("  Nothing of that move was left to put back.");
     }
     println!(
         "  {}\n",
         quiet("The keys also stay in the vault. hushkey forget NAME removes one.")
     );
-    Ok(i32::from(!is_all))
 }
 
 /// Who used which key, newest last.

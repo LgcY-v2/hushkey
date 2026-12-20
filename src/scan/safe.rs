@@ -20,7 +20,7 @@ pub trait Safe {
     fn remember(&mut self, change: &Change) -> Result<(), Fail>;
     fn last_change(&mut self) -> Result<Option<Change>, Fail>;
     /// Asks the person, then returns the real keys of the last change.
-    fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail>;
+    fn give_back(&mut self) -> Result<undo::Keys, Fail>;
     fn finish(&mut self, previous: &Change, remaining: &Change) -> Result<(), Fail>;
 }
 
@@ -104,7 +104,7 @@ impl Safe for InVault {
         }
     }
 
-    fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail> {
+    fn give_back(&mut self) -> Result<undo::Keys, Fail> {
         match self.ask(Order::GiveBack)? {
             Reply::Secrets(keys) => Ok(keys),
             _ => Err(unknown()),

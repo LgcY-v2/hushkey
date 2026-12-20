@@ -1,6 +1,7 @@
 //! The local process that holds keys. It opens one gate per run and closes it
 //! when the run ends or its connection breaks.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader as Lines, Write};
 use std::os::windows::io::AsRawHandle;
@@ -76,7 +77,7 @@ pub enum Order {
     },
     /// Fails unless each key still has this generation and opens.
     Verify {
-        keys: std::collections::BTreeMap<String, String>,
+        keys: BTreeMap<String, String>,
     },
     /// Copies a version 1 vault.
     Import {
@@ -101,7 +102,8 @@ pub enum Reply {
         generation: String,
     },
     Secret(Zeroizing<String>),
-    Secrets(Vec<(String, Zeroizing<String>)>),
+    /// Keys by their name, each with its generation.
+    Secrets(BTreeMap<String, (String, Zeroizing<String>)>),
     Change(Option<Change>),
     /// Keys that the recovery code did not bring back.
     Lost(Vec<String>),
@@ -416,14 +418,16 @@ impl Office {
                 if !person.may_put_back(&change) {
                     return Ok(Reply::No("Nothing was put back.".into()));
                 }
-                let open = |name: &String| {
-                    let real = vault.open(name, &format!("Put {name} back"), person)?;
-                    Ok::<_, Fail>((name.clone(), real))
-                };
                 // A key that was forgotten since then cannot go back. The others can.
                 let kept = vault.file()?.keys;
-                let names = change.names.iter().filter(|name| kept.contains_key(*name));
-                Reply::Secrets(names.map(open).collect::<Result<_, _>>()?)
+                let mut keys = BTreeMap::new();
+                for name in change.names {
+                    if let Some(entry) = kept.get(&name) {
+                        let real = vault.open(&name, &format!("Put {name} back"), person)?;
+                        keys.insert(name, (entry.generation().to_owned(), real));
+                    }
+                }
+                Reply::Secrets(keys)
             }
             Order::Verify { keys } => {
                 vault.unlock(person)?;
