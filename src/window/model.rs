@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Everything here was observed by the helper. The asking program supplies no text.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Question {
     /// Name of the agent at the top of the process tree, when its signer is known.
@@ -45,6 +45,8 @@ pub enum Sheet {
     Recovery { recovery: String },
     Add { add: String },
     Export { export: String },
+    Undo { undo: Vec<String> },
+    Account { account_only: bool },
 }
 
 impl Drop for Sheet {
@@ -76,6 +78,13 @@ impl Question {
             .any(|s| s.eq_ignore_ascii_case("temp") || s.eq_ignore_ascii_case("tmp"))
     }
 
+    pub fn executable(&self) -> &str {
+        self.program.rsplit(['\\', '/']).next().unwrap_or_default()
+    }
+
+    pub fn trusted_name(&self) -> &str {
+        self.asker.as_deref().unwrap_or_else(|| self.executable())
+    }
     pub fn project(&self) -> bool {
         self.standing == Standing::StandIn && !self.temporary() && !self.folder.is_empty()
     }
@@ -86,6 +95,7 @@ impl Sheet {
         match self {
             Self::Ask(q) => {
                 name(&q.program)
+                    && name(q.executable())
                     && name(&q.key)
                     && displayable(&q.args)
                     && (q.folder.is_empty() || name(&q.folder))
@@ -93,6 +103,7 @@ impl Sheet {
                     && q.asker.as_deref().is_none_or(name)
                     && (q.standing == Standing::HandedOver
                         || (!q.host.is_empty()
+                            && q.host.len() <= 260
                             && q.host
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))))
@@ -100,6 +111,8 @@ impl Sheet {
             Self::Recovery { recovery } => name(recovery),
             Self::Add { add } => name(add),
             Self::Export { export } => name(export),
+            Self::Undo { undo } => !undo.is_empty() && undo.iter().all(|s| name(s)),
+            Self::Account { account_only } => *account_only,
         }
     }
 
@@ -115,21 +128,23 @@ impl Sheet {
                     )
                 };
                 let project = if q.project() {
-                    " Hold This project for any program in this folder."
+                    format!(
+                        " Hold This project to remember {} in this folder.",
+                        q.trusted_name()
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 let once = if expired {
                     "Request expired."
                 } else if q.standing == Standing::EveryTime {
-                    "Hold Once, then use Windows Hello."
+                    "Hold Once for this request, then use Windows Hello."
                 } else {
-                    "Hold Once for this request."
+                    "Hold Once to allow this run."
                 };
                 format!(
-                    "{} {} {} {}. {}. {} {}. {}{}",
+                    "{} requested {}. {}. {} {}. {}. {}{}",
                     q.asker.as_deref().unwrap_or("A program"),
-                    "requested",
                     q.key,
                     q.args,
                     route,
@@ -143,6 +158,15 @@ impl Sheet {
                 "Save your recovery code. Copy, then choose I saved it.".into()
             }
             Self::Add { add } => format!("Add {add}. Type or paste a key, then choose Add key."),
+            Self::Account { .. } => concat!(
+                "Windows Hello is unavailable. Apps running as you could unlock the vault. ",
+                "Hold Use my account to continue."
+            )
+            .into(),
+            Self::Undo { undo } => format!(
+                "Restore real keys to {}? Hold Restore keys to continue.",
+                undo.join(", ")
+            ),
             Self::Export { export } => {
                 format!("Hold Copy to clipboard to export {export}, then use Windows Hello.")
             }
@@ -163,11 +187,16 @@ pub enum Action {
     Paste,
     Add,
     Export,
+    Restore,
+    Account,
 }
 
 impl Action {
     pub fn hold(self) -> bool {
-        matches!(self, Self::Once | Self::Project | Self::Export)
+        matches!(
+            self,
+            Self::Once | Self::Project | Self::Export | Self::Restore | Self::Account
+        )
     }
 }
 
@@ -186,44 +215,160 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn choices(&self, sheet: &Sheet) -> Vec<(Action, &'static str, &'static str)> {
+    pub fn choices(&self, sheet: &Sheet) -> Vec<(Action, &'static str, String)> {
         use Action::*;
-        let cancel = (No, "Cancel", "");
+        let cancel = (No, "Cancel", String::new());
         match sheet {
             Sheet::Ask(q) => {
+                let direct = q.standing == Standing::HandedOver;
                 let mut choices = vec![if self.expired {
-                    (No, "Dismiss", "leave access unchanged")
+                    (No, "Dismiss", "leave access unchanged".into())
                 } else {
-                    (No, "No", "nothing is sent")
+                    (
+                        No,
+                        "No",
+                        if direct {
+                            "it gets nothing"
+                        } else {
+                            "nothing is sent"
+                        }
+                        .into(),
+                    )
                 }];
                 if !self.expired {
                     choices.push((
                         Once,
                         "Once",
-                        if q.standing == Standing::EveryTime {
-                            "then Windows Hello"
-                        } else {
+                        if direct {
+                            "this run only"
+                        } else if q.standing == Standing::EveryTime {
                             "this request only"
-                        },
+                        } else {
+                            "until this run ends"
+                        }
+                        .into(),
                     ));
                 }
                 if q.project() {
-                    choices.push((Project, "This project", "from now on, in this folder"));
+                    choices.push((
+                        Project,
+                        "This project",
+                        format!("{}, in this folder", q.trusted_name()),
+                    ));
                 }
                 choices
             }
             Sheet::Recovery { .. } => vec![
-                (Copy, if self.copied { "Copied" } else { "Copy" }, ""),
-                (Saved, "I saved it", ""),
+                (
+                    Copy,
+                    if self.copied { "Copied" } else { "Copy" },
+                    String::new(),
+                ),
+                (Saved, "I saved it", String::new()),
             ],
-            Sheet::Add { .. } => vec![cancel, (Paste, "Paste", ""), (Add, "Add key", "")],
-            Sheet::Export { .. } => {
-                vec![cancel, (Export, "Copy to clipboard", "then Windows Hello")]
-            }
+            Sheet::Add { .. } => vec![
+                cancel,
+                (Paste, "Paste", String::new()),
+                (Add, "Add key", String::new()),
+            ],
+            Sheet::Export { .. } => vec![
+                cancel,
+                (Export, "Copy to clipboard", "then Windows Hello".into()),
+            ],
+            Sheet::Account { .. } => vec![
+                cancel,
+                (Account, "Use my account", "without Windows Hello".into()),
+            ],
+            Sheet::Undo { .. } => vec![cancel, (Restore, "Restore keys", "to these files".into())],
         }
     }
 
     pub fn enabled(&self, a: Action) -> bool {
         self.result.is_none() && (a != Action::Add || self.filled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn question() -> Question {
+        Question {
+            asker: Some("Claude Code".into()),
+            signer: None,
+            program: "python".into(),
+            key: "TEST".into(),
+            args: "test.py".into(),
+            folder: r"C:\Work\国际化".into(),
+            host: "api.example.com".into(),
+            waiting: 0,
+            standing: Standing::StandIn,
+        }
+    }
+
+    #[test]
+    fn explains_the_run_and_the_program_that_would_be_remembered() {
+        let f = Frame::default();
+        let mut q = question();
+        let sheet = Sheet::Ask(q.clone());
+        assert!(sheet.valid());
+        let choices = f.choices(&sheet);
+        assert_eq!(choices[1].2, "until this run ends");
+        assert_eq!(choices[2].2, "Claude Code, in this folder");
+        q.asker = None;
+        assert_eq!(
+            f.choices(&Sheet::Ask(q.clone()))[2].2,
+            "python, in this folder"
+        );
+        q.program = r"C:\Program Files\Python\python.exe".into();
+        assert_eq!(q.trusted_name(), "python.exe");
+        q.standing = Standing::EveryTime;
+        let hello = Sheet::Ask(q.clone());
+        assert_eq!(f.choices(&hello)[1].2, "this request only");
+        assert!(hello.announcement(false).contains("for this request"));
+        q.standing = Standing::HandedOver;
+        q.host.clear();
+        let direct = Sheet::Ask(q);
+        assert!(direct.valid());
+        let choices = f.choices(&direct);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].2, "it gets nothing");
+        assert_eq!(choices[1].2, "this run only");
+        assert!(
+            direct
+                .announcement(false)
+                .contains("will hold the real key")
+        );
+    }
+
+    #[test]
+    fn reject_ambiguous_routes_and_mixed_sheets() {
+        for host in [
+            "",
+            "test.example.org\n",
+            "a@b",
+            "api\u{202e}.example.org",
+            "x/y",
+        ] {
+            let q = Question {
+                host: host.into(),
+                ..question()
+            };
+            assert!(!Sheet::Ask(q).valid());
+        }
+        let q = Question {
+            args: "test.py\u{2067}store".into(),
+            ..question()
+        };
+        assert!(!Sheet::Ask(q).valid());
+        for packet in [
+            r#"{"add":"FAKE","recovery":"FAKE"}"#,
+            r#"{"account_only":true,"other":0}"#,
+        ] {
+            assert!(serde_json::from_str::<Sheet>(packet).is_err());
+        }
+        let sheet = Sheet::Recovery {
+            recovery: "FAKE-CODE".into(),
+        };
+        assert!(!sheet.announcement(false).contains("FAKE-CODE"));
     }
 }

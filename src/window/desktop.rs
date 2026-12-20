@@ -232,6 +232,14 @@ impl Window {
         }
     }
 
+    fn release_capture(&self) {
+        unsafe {
+            if GetCapture() == self.0 {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
     fn present(&self, s: &Surface) -> Result<()> {
         let (w, h) = (s.width as i32, s.height as i32);
         unsafe {
@@ -422,8 +430,12 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
         }
         let expired = matches!(sheet, Sheet::Ask(_)) && c.expire(clock.saturating_sub(started));
         let refresh = matches!(event, Event::Refresh);
+        if matches!(event, Event::Exit) {
+            return Ok(no());
+        }
         if expired || refresh {
             c.interrupt();
+            win.release_capture();
             dpi = unsafe { GetDpiForWindow(hwnd) };
             day = light();
             c.reduced = reduced();
@@ -444,12 +456,11 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
         };
         let mut action = None;
         match event {
-            Event::Exit => return Ok(no()),
             Event::Paint => {
                 win.present(&s)?;
                 continue;
             }
-            Event::Refresh => unreachable!(),
+            Event::Refresh | Event::Exit => unreachable!(),
             Event::Lost => c.interrupt(),
             Event::Cancel => {
                 if c.hold.is_none() {
@@ -458,7 +469,9 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
                 c.interrupt()
             }
             Event::Tick => {
-                if !c.animating() {
+                if c.clicked && !input_desktop().unwrap_or(false) {
+                    c.interrupt();
+                } else if !c.animating() {
                     continue;
                 }
                 let active = c.hold.is_none_or(|h| continuous(hwnd, &s, dpi, h));
@@ -480,6 +493,9 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
                     }
                     c.release(age);
                 } else if ready(stamp, false, &c) {
+                    if c.hold.is_some() {
+                        c.interrupt();
+                    }
                     c.clicked = true;
                     c.frame.focus = None;
                     if let Some(a) = target {
@@ -535,14 +551,13 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
                 }
             }
         }
-        if c.hold.is_none() && unsafe { GetCapture() } == hwnd {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+        if c.hold.is_none() {
+            win.release_capture();
         }
         if let Some(a) = action {
             match (sheet, a) {
                 (Sheet::Recovery { recovery }, Action::Copy) => {
+                    c.frame.notice = "";
                     c.frame.copied = clip::copy(hwnd, recovery).is_some();
                     if !c.frame.copied {
                         c.frame.notice = "Clipboard unavailable. Write down the code or try again.";
@@ -567,17 +582,19 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
                     {
                         return Ok(no());
                     }
+                    c.interrupt();
                     c.frame.result = Some(a);
                     c.frame.notice = "";
-                    c.frame.focus = None;
-                    c.frame.hover = None;
-                    if a == Action::No {
-                        c.frame.pressed = None;
-                        c.frame.progress = 0.;
+                    if a != Action::No {
+                        c.frame.pressed = Some(a);
+                        c.frame.progress = 1.;
                     }
+                    win.release_capture();
                     done = Some((a, clock + 360));
                 }
                 (Sheet::Recovery { .. }, Action::Saved)
+                | (Sheet::Undo { .. }, Action::Restore)
+                | (Sheet::Account { .. }, Action::Account)
                 | (Sheet::Export { .. }, Action::Export) => return Ok((a, value)),
                 (Sheet::Add { .. }, Action::Add) if !value.is_empty() => return Ok((a, value)),
                 _ => return Ok(no()),
@@ -589,12 +606,27 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{os::windows::io::AsRawHandle, thread};
 
     #[test]
     fn native_popup_rejects_posted_input_on_noninteractive_desktop() {
+        hidden(|| {
+            let (r, _w) = std::io::pipe().unwrap();
+            let reply = ask(
+                &Sheet::Export {
+                    export: "FAKE_KEY".into(),
+                },
+                HANDLE(r.as_raw_handle()),
+            )
+            .unwrap();
+            assert_eq!(reply.0, Action::No);
+            assert!(reply.1.is_empty());
+        });
+    }
+
+    pub(crate) fn hidden(test: impl FnOnce() + Send + 'static) {
         let name = HSTRING::from(format!("Hushkey-test-{}-{}", std::process::id(), now()));
         let desk = unsafe {
             CreateDesktopW(
@@ -614,16 +646,7 @@ mod tests {
         let result = thread::spawn(move || {
             unsafe { SetThreadDesktop(HDESK(raw as *mut _)) }.unwrap();
             assert!(!input_desktop().unwrap());
-            let (r, _w) = std::io::pipe().unwrap();
-            let reply = ask(
-                &Sheet::Export {
-                    export: "FAKE_KEY".into(),
-                },
-                HANDLE(r.as_raw_handle()),
-            )
-            .unwrap();
-            assert_eq!(reply.0, Action::No);
-            assert!(reply.1.is_empty());
+            test();
             assert!(!input_desktop().unwrap());
             DISCARDED.with(|d| assert_eq!(d.get(), 2));
         })

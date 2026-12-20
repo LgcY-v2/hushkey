@@ -7,6 +7,6 @@ pub mod ui;
 pub use model::{Answer, Question, Standing};
 pub mod control;
 mod pipe;
-pub use pipe::{add, export, recovery, serve, show};
+pub use pipe::{account_only, add, export, recovery, serve, show, show_until, undo};
 mod clip;
 mod desktop;

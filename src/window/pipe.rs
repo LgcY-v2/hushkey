@@ -195,8 +195,8 @@ fn line(reader: impl Read) -> Option<Bytes> {
     None
 }
 
-fn exchange(sheet: &Sheet) -> Option<Bytes> {
-    if !sheet.valid() {
+fn exchange(sheet: &Sheet, cancelled: &dyn Fn() -> bool) -> Option<Bytes> {
+    if !sheet.valid() || cancelled() {
         return None;
     }
     let mut data = Bytes::new(Vec::with_capacity(LIMIT));
@@ -208,15 +208,32 @@ fn exchange(sheet: &Sheet) -> Option<Bytes> {
     let mut child = Child::start().ok()?;
     child.send.write_all(&data).ok()?;
     drop(data);
+    // An approval is a single short enum. It fits in the pipe without a reader.
+    // Other sheets can return much more data, so drain those as they arrive.
+    if matches!(sheet, Sheet::Ask(_)) {
+        loop {
+            if cancelled() {
+                return None;
+            }
+            match unsafe { WaitForSingleObject(handle(&child.process), 100) } {
+                WAIT_OBJECT_0 => break,
+                WAIT_TIMEOUT => continue,
+                _ => return None,
+            }
+        }
+    }
     let response = line(&mut child.receive)?;
-    if child.finish().ok()? != 0 || child.receive.read(&mut [0]).ok()? != 0 {
+    if child.finish().ok()? != 0 || child.receive.read(&mut [0]).ok()? != 0 || cancelled() {
         return None;
     }
     Some(response)
 }
 
 fn answer(sheet: Sheet) -> Answer {
-    let a = exchange(&sheet)
+    decide(sheet, &|| false)
+}
+fn decide(sheet: Sheet, cancelled: &dyn Fn() -> bool) -> Answer {
+    let a = exchange(&sheet, cancelled)
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Answer::No);
     if a == Answer::Project && !matches!(&sheet, Sheet::Ask(q) if q.project()) {
@@ -227,9 +244,21 @@ fn answer(sheet: Sheet) -> Answer {
 pub fn show(question: Question) -> Answer {
     answer(Sheet::Ask(question))
 }
+/// Close the window if its run is gone, even if nobody is at the PC.
+pub fn show_until(question: Question, cancelled: impl Fn() -> bool) -> Answer {
+    decide(Sheet::Ask(question), &cancelled)
+}
 pub fn recovery(code: &str) -> bool {
     answer(Sheet::Recovery {
         recovery: code.into(),
+    }) == Answer::Once
+}
+pub fn account_only() -> bool {
+    answer(Sheet::Account { account_only: true }) == Answer::Once
+}
+pub fn undo(files: &[String]) -> bool {
+    answer(Sheet::Undo {
+        undo: files.to_vec(),
     }) == Answer::Once
 }
 pub fn export(name: &str) -> bool {
@@ -238,7 +267,7 @@ pub fn export(name: &str) -> bool {
     }) == Answer::Once
 }
 pub fn add(name: &str) -> Option<Zeroizing<String>> {
-    let reply = exchange(&Sheet::Add { add: name.into() })?;
+    let reply = exchange(&Sheet::Add { add: name.into() }, &|| false)?;
     let value = Zeroizing::new(serde_json::from_slice::<(String,)>(&reply).ok()?.0);
     (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
 }
@@ -338,7 +367,11 @@ pub fn serve() -> i32 {
                 serde_json::to_writer(&mut *reply, &(&*value,)).ok()?;
             } else {
                 let answer = match a {
-                    Action::Once | Action::Saved | Action::Export => Answer::Once,
+                    Action::Once
+                    | Action::Saved
+                    | Action::Export
+                    | Action::Restore
+                    | Action::Account => Answer::Once,
                     Action::Project => Answer::Project,
                     _ => Answer::No,
                 };
@@ -376,20 +409,45 @@ mod tests {
             && std::env::args().any(|a| a == "--exact")
             && std::env::args().any(|a| a == "--test-threads=1")
         {
-            let (input, _) = startup().unwrap();
-            let mut reader = unsafe { File::from_raw_handle(input.0) };
-            assert_eq!(&**line(&mut reader).unwrap(), b"check");
-            assert!(connected(input));
+            super::super::desktop::tests::hidden(|| assert_eq!(serve(), 0));
             std::process::exit(42);
         }
+        assert!(startup().is_err());
     }
     #[test]
     fn real_child_checks_startup_policy_and_private_pipes() {
         let mut child = Child::start().unwrap();
-        child.send.write_all(b"check\n").unwrap();
+        child
+            .send
+            .write_all(b"{\"export\":\"FAKE_KEY\"}\n")
+            .unwrap();
         let mut text = String::new();
+        let status = unsafe { WaitForSingleObject(handle(&child.process), 50_000) };
+        assert_eq!(status, WAIT_OBJECT_0);
         child.receive.read_to_string(&mut text).unwrap();
         assert_eq!(child.finish().unwrap(), 42, "{text}");
+        assert!(text.ends_with("\"no\"\n"), "{text}");
+    }
+    #[test]
+    fn run_ending_cancels_a_pending_question() {
+        let q = Question {
+            asker: None,
+            signer: None,
+            program: "python".into(),
+            key: "TEST".into(),
+            host: "api.example.com".into(),
+            args: "test.py".into(),
+            folder: "storefront".into(),
+            standing: Standing::StandIn,
+            waiting: 0,
+        };
+        let calls = std::cell::Cell::new(0);
+        let answer = show_until(q, || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        });
+        assert!(calls.get() >= 2);
+        assert_eq!(answer, Answer::No);
     }
     #[test]
     fn extra_data_or_disconnected_helper_cancels() {

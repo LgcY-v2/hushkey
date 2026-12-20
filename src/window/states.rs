@@ -32,6 +32,23 @@ fn fixture(name: &str) -> (Sheet, Frame) {
     };
     match name {
         "question" => (),
+        "account" => return (Sheet::Account { account_only: true }, f),
+        "undo" => {
+            return (
+                Sheet::Undo {
+                    undo: vec![
+                        r"C:\Work\storefront\.env".into(),
+                        r"C:\Work\storefront\.env.local".into(),
+                    ],
+                },
+                f,
+            );
+        }
+        "path" => {
+            q.program =
+                r"C:\Users\Jordan\AppData\Local\Programs\Python\Python313\python.exe".into();
+            q.folder = r"C:\Work\storefront".into();
+        }
         "long" => {
             q.asker = None;
             q.program = "storefront-deploy-production.exe".into();
@@ -138,7 +155,10 @@ fn run(folder: &Path) -> Result<usize> {
     let mut count = 0;
     for name in [
         "question",
+        "account",
+        "undo",
         "long",
+        "path",
         "handover",
         "expired",
         "unusual",

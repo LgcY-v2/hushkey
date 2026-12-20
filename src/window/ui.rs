@@ -61,29 +61,51 @@ pub fn render<'g>(
 ) -> Result<Surface<'g>> {
     let t = if light { LIGHT } else { DARK };
     let mut probe = g.surface(1., 1., dpi)?;
-    let height = paint(&mut probe, sheet, f, t, 1.)?;
-    let mut screen = g.surface(WIDTH, height, dpi)?;
-    paint(&mut screen, sheet, f, t, height)?;
+    let width = if let Sheet::Ask(q) = sheet
+        && q.standing != Standing::HandedOver
+    {
+        WIDTH.max(
+            probe
+                .text(&[(&q.host, 600, t.ink, true)], 12., 8192., RIGHT)?
+                .w
+                + 2. * PAD
+                + 2.,
+        )
+    } else {
+        WIDTH
+    };
+    let height = paint(&mut probe, sheet, f, t, 1., width)?;
+    let mut screen = g.surface(width, height, dpi)?;
+    paint(&mut screen, sheet, f, t, height, width)?;
     Ok(screen)
 }
 
-fn paint(s: &mut Surface, sheet: &Sheet, f: &Frame, t: Theme, height: f32) -> Result<f32> {
+fn paint(
+    s: &mut Surface,
+    sheet: &Sheet,
+    f: &Frame,
+    t: Theme,
+    height: f32,
+    width: f32,
+) -> Result<f32> {
     s.start(t.base);
     s.card(
-        rect(0., 0., WIDTH, height.max(24.)),
+        rect(0., 0., width, height.max(24.)),
         10.,
         t.paper,
         t.base,
         t.rim,
     )?;
     s.mark()?;
-    let inner = WIDTH - 2. * PAD;
+    let inner = width - 2. * PAD;
     let context = match sheet {
         Sheet::Ask(q) if q.waiting > 0 => format!("1 of {}", q.waiting.saturating_add(1)),
         Sheet::Ask(_) => String::new(),
         Sheet::Add { .. } => "Add a key".into(),
         Sheet::Recovery { .. } => "Recovery".into(),
         Sheet::Export { .. } => "Export".into(),
+        Sheet::Account { .. } => "Vault setup".into(),
+        Sheet::Undo { .. } => "Undo".into(),
     };
     if !context.is_empty() {
         s.place(
@@ -93,7 +115,7 @@ fn paint(s: &mut Surface, sheet: &Sheet, f: &Frame, t: Theme, height: f32) -> Re
         )?;
     }
     let (y, hint) = match sheet {
-        Sheet::Ask(q) => route(s, q, f, t)?,
+        Sheet::Ask(q) => route(s, q, f, t, width)?,
         Sheet::Recovery { recovery } => {
             let y = field(
                 s,
@@ -145,6 +167,31 @@ fn paint(s: &mut Surface, sheet: &Sheet, f: &Frame, t: Theme, height: f32) -> Re
             )?;
             (y + 22. + 50., "The value stays hidden while you enter it.")
         }
+        Sheet::Account { .. } => {
+            let y = field(
+                s,
+                t,
+                "Windows Hello is unavailable",
+                "You can lock this vault with your Windows account alone.",
+                "Apps running as you could unlock it, too.",
+                false,
+            )?;
+            (
+                y,
+                "Hold Use my account to continue, or cancel and set up Windows Hello.",
+            )
+        }
+        Sheet::Undo { undo } => {
+            let y = field(
+                s,
+                t,
+                "Put the real keys back?",
+                "Anyone who can read these files will be able to see the keys.",
+                &undo.join("\n"),
+                false,
+            )?;
+            (y, "Hold Restore keys to continue.")
+        }
         Sheet::Export { export } => {
             let y = field(
                 s,
@@ -159,17 +206,25 @@ fn paint(s: &mut Surface, sheet: &Sheet, f: &Frame, t: Theme, height: f32) -> Re
     };
     let choices = f.choices(sheet);
     let w = (inner + 8.) / choices.len() as f32 - 8.;
-    let h = if choices[0].2.is_empty() && choices.last().unwrap().2.is_empty() {
+    let mut h: f32 = if choices[0].2.is_empty() && choices.last().unwrap().2.is_empty() {
         44.
     } else {
         56.
     };
-    for (i, &(action, title, subtitle)) in choices.iter().enumerate() {
+    let mut hits = vec![];
+    let secondary =
+        |subtitle: &str, body| s.text(&[(subtitle, 400, body, false)], 11.75, w - 12., CENTER);
+    for (_, _, subtitle) in &choices {
+        if !subtitle.is_empty() {
+            h = h.max(40. + secondary(subtitle, t.body)?.h);
+        }
+    }
+    for (i, &(action, title, ref subtitle)) in choices.iter().enumerate() {
         let r = rect(PAD + i as f32 * (w + 8.), y, w, h);
         let selected = f.pressed == Some(action);
         let enabled = f.enabled(action);
         if enabled {
-            s.hits.push((action, r));
+            hits.push((action, r));
         }
         let focus = f.focus == Some(action);
         let hover = f.hover == Some(action);
@@ -189,18 +244,18 @@ fn paint(s: &mut Surface, sheet: &Sheet, f: &Frame, t: Theme, height: f32) -> Re
         )?;
         let label = |ink, body| -> Result<()> {
             let center = y + h / 2. + if selected { 1. } else { 0. };
-            let offset = if subtitle.is_empty() { 0. } else { 9. };
+            let offset = if subtitle.is_empty() {
+                0.
+            } else {
+                (h - 38.) / 2.
+            };
             s.place(
                 &s.text(&[(title, 600, ink, false)], 14., w, CENTER)?,
                 r.left,
                 center - offset,
             )?;
             if !subtitle.is_empty() {
-                s.place(
-                    &s.text(&[(subtitle, 400, body, false)], 11.75, w, CENTER)?,
-                    r.left,
-                    center + 10.,
-                )?;
+                s.place(&secondary(subtitle, body)?, r.left + 6., center + 10.)?;
             }
             Ok(())
         };
@@ -219,6 +274,7 @@ fn paint(s: &mut Surface, sheet: &Sheet, f: &Frame, t: Theme, height: f32) -> Re
             s.unclip();
         }
     }
+    s.hits = hits;
     let hint = if !f.notice.is_empty() { f.notice } else { hint };
     let text = s.text(
         &[(
@@ -267,8 +323,14 @@ fn field(
     Ok(130. + height + 24.)
 }
 
-fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'static str)> {
-    let inner = WIDTH - 2. * PAD;
+fn route(
+    s: &Surface,
+    q: &Question,
+    f: &Frame,
+    t: Theme,
+    width: f32,
+) -> Result<(f32, &'static str)> {
+    let inner = width - 2. * PAD;
     let handed = q.standing == Standing::HandedOver;
     let hello = q.standing == Standing::EveryTime;
     let mut title = vec![];
@@ -278,7 +340,7 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
             (" wants ", 400, t.body, false),
         ]);
     }
-    title.push((&q.program, 600, t.ink, true));
+    title.push((q.executable(), 600, t.ink, true));
     title.push((
         match (q.asker.is_some(), handed) {
             (true, true) => " to receive this key",
@@ -294,47 +356,63 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
     s.place(&headline, PAD, 52. + headline.h / 2.)?;
     let mut y = 52. + headline.h + 26.;
     let col = inner / 2. - 10.;
+    let progress = if f.expired { 0. } else { f.progress };
+    // Keep the entire destination on a single line, including multi-label suffixes.
+    let host = |size, width| {
+        s.text(
+            &[(
+                &q.host,
+                600,
+                if progress >= 1. { t.warm } else { t.ink },
+                true,
+            )],
+            size,
+            width,
+            RIGHT,
+        )
+    };
+    let measure = if handed { 0. } else { host(14., 8192.)?.w };
+    let stack = measure > col;
+    let size = if measure > inner { 12. } else { 14. };
     let cmd = s.text(
         &[
-            (&q.program, 600, t.ink, true),
+            (q.executable(), 600, t.ink, true),
             (" ", 400, t.body, true),
             (&q.args, 400, t.body, true),
         ],
         14.,
-        if handed { inner } else { col },
+        if handed || stack { inner } else { col },
         LEFT,
     )?;
-    let dest = if handed {
-        None
+    if stack {
+        s.place(&cmd, PAD, y + cmd.h / 2.)?;
+        y += cmd.h + 6.;
+        let d = host(size, inner)?;
+        s.place(&d, PAD, y + d.h / 2.)?;
+        y += d.h;
     } else {
-        Some(s.text(
-            &[(
-                &q.host,
-                600,
-                if f.progress >= 1. { t.warm } else { t.ink },
-                true,
-            )],
-            14.,
-            col,
-            RIGHT,
-        )?)
-    };
-    y += cmd.h.max(dest.as_ref().map_or(0., |d| d.h));
-    s.place(&cmd, PAD, y - cmd.h / 2.)?;
-    if let Some(d) = dest {
-        s.place(&d, WIDTH - PAD - col, y - d.h / 2.)?;
+        y += cmd.h;
+        s.place(&cmd, PAD, y - cmd.h / 2.)?;
+        if !handed {
+            let d = host(size, col)?;
+            s.place(&d, width - PAD - col, y - d.h / 2.)?;
+        }
     }
     let max = inner - 152.;
     let key = s.text(&[(&q.key, 600, t.ink, true)], 15., max, CENTER)?;
     let w = (key.w + 32.).max(102.);
-    let x = (WIDTH - w) / 2.;
+    let x = if handed {
+        width - PAD - w
+    } else {
+        (width - w) / 2.
+    };
     let h = key.h + 18.;
     y += 10.;
     let mid = y + h / 2.;
     let arrow = |from: f32, to: f32, dashed: bool| -> Result<()> {
         let dir = (to - from).signum();
         let end = to - dir * 2.;
-        let c = if !dashed && f.progress >= 1. {
+        let c = if !dashed && progress >= 1. {
             t.warm
         } else {
             t.track
@@ -346,10 +424,10 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
             if dashed { 1.25 } else { 1.75 },
             dashed,
         )?;
-        if !dashed && f.progress > 0. {
+        if !dashed && progress > 0. {
             s.line(
                 pt(from, mid),
-                pt(from + (end - from) * f.progress, mid),
+                pt(from + (end - from) * progress, mid),
                 t.warm,
                 2.,
                 false,
@@ -368,10 +446,10 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
     };
     arrow(x - 12., PAD, !handed)?;
     if !handed {
-        arrow(WIDTH - x + 12., WIDTH - PAD, false)?;
+        arrow(width - x + 12., width - PAD, false)?;
     }
     s.card(rect(x, y, w, h), 9., t.key, t.key, EDGE)?;
-    s.place(&key, (WIDTH - max) / 2., mid)?;
+    s.place(&key, x + (w - max) / 2., mid)?;
     y += h + 18.;
     let left = if handed {
         "gets the real key and can keep it"
@@ -401,7 +479,7 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
         )?;
     }
     y += 28.;
-    s.line(pt(PAD, y), pt(WIDTH - PAD, y), t.line, 1., false)?;
+    s.line(pt(PAD, y), pt(width - PAD, y), t.line, 1., false)?;
     y += 14.;
     let signer = match &q.signer {
         Some(signer) => s.text(
@@ -434,13 +512,21 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
         )?;
         y += folder.h;
     }
+    if q.executable() != q.program {
+        let path = s.text(&[(&q.program, 450, t.body, true)], 12.5, inner, LEFT)?;
+        y += 5.;
+        s.place(&path, PAD, y + path.h / 2.)?;
+        y += path.h;
+    }
     let late = format!("Asked at {}. This request expired.", f.time);
     let warning = if f.expired {
         &late
+    } else if hello && q.temporary() {
+        "Temporary location. After you hold Once, confirm with Windows Hello."
     } else if q.temporary() {
         "Temporary location. Access cannot be saved here."
     } else if hello {
-        "Windows Hello will ask you to confirm each use."
+        "Confirm each request with Windows Hello after you hold Once."
     } else {
         ""
     };
@@ -450,7 +536,7 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
             &[(
                 warning,
                 500,
-                if hello && !f.expired {
+                if hello && !f.expired && !q.temporary() {
                     t.body
                 } else {
                     t.warning
@@ -465,10 +551,11 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
         y += line.h;
     }
     let hint = match f.result {
+        Some(Action::No) if f.expired => "Dismissed. Access has not changed.",
         Some(Action::No) => "Refused. Nothing was sent.",
         Some(Action::Project) => "Approved for this folder.",
         Some(_) if hello => "Approved once. Windows Hello is next.",
-        Some(_) => "Approved once.",
+        Some(_) => "Approved until this run ends.",
         None if f.expired && q.project() => {
             "Hold This project to allow future requests in this folder."
         }
@@ -481,6 +568,13 @@ fn route(s: &Surface, q: &Question, f: &Frame, t: Theme) -> Result<(f32, &'stati
 
 pub fn redraw(s: &mut Surface, sheet: &Sheet, f: &Frame, light: bool, dpi: u32) -> Result<()> {
     let t = if light { LIGHT } else { DARK };
-    paint(s, sheet, f, t, s.height as f32 * 96. / dpi as f32)?;
+    paint(
+        s,
+        sheet,
+        f,
+        t,
+        s.height as f32 * 96. / dpi as f32,
+        s.width as f32 * 96. / dpi as f32,
+    )?;
     Ok(())
 }

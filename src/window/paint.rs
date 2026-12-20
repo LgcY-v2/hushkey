@@ -72,7 +72,7 @@ impl Graphics {
     pub fn new() -> Result<Self> {
         unsafe {
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)?;
+            let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let loader = dw.CreateInMemoryFontFileLoader()?;
             dw.RegisterFontFileLoader(&loader)?;
             let builder = dw.CreateFontSetBuilder()?;
