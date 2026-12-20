@@ -18,7 +18,7 @@ The helper loads only libraries that Microsoft signed, writes no crash dumps, an
 
 ## What happens to a request
 
-1. `hushkey run` reads the `hushkey:NAME` entries in the folder's `.env` files and agent settings, and asks the helper for a stand-in for each. A stand-in has the key's beginning and length, and random text for the rest.
+1. `hushkey run` reads the `hushkey:NAME` entries in the folder's `.env` files and agent settings, and asks the helper for a stand-in for each. A stand-in has the key's beginning and length. In between stands the word `hushkey`, so that nobody takes it for a real key, and then random letters.
 2. The helper opens a port on `127.0.0.1` for this run only. It serves two ways in: an address for each key, such as `OPENAI_BASE_URL`, and an HTTPS proxy with a certificate that only this command trusts. `gh` accepts neither and gets a local socket.
 3. For each connection, the helper asks Windows which process is at the other end, and whether it belongs to this run. Everything a run starts is held in one job object. Windows takes programs from the Microsoft Store out of it, so those count through the program that started them.
 4. The helper swaps the stand-in for the key only if the site, the place in the request (such as `Authorization: Bearer`), and the method are the ones the key is set to. Anything else is refused or passes unchanged, with the stand-in in it.
