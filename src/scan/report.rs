@@ -1,0 +1,276 @@
+//! What `hushkey scan` and `hushkey undo` print.
+
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::judge::Reason;
+use super::{Group, Kind, Moved, Pc, Safe, Scan, move_keys, scan, undo};
+use crate::vault::Fail;
+use crate::words::{careful, count, good, key, mask, quiet, strong};
+
+/// `--move` is for agents and scripts. A person at a terminal is asked.
+pub fn scan_command(
+    move_now: bool,
+    safe: impl FnOnce() -> Result<Box<dyn Safe>, Fail>,
+) -> Result<i32, Fail> {
+    let pc = Pc::this()?;
+    let start = Instant::now();
+    let found = scan(&pc, &std::env::current_dir()?);
+    print_found(&found, start.elapsed());
+
+    let movable = found.keys_where(|kind| matches!(kind, Kind::StandIn { .. } | Kind::NoSite));
+    let real = found.keys_where(|kind| matches!(kind, Kind::HandedOver(_)));
+    if movable + real == 0 {
+        return Ok(0);
+    }
+    let person = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if !move_now && !person {
+        println!(
+            "  Move them into the vault:  {}",
+            strong("hushkey scan --move")
+        );
+        println!("  {}\n", quiet("Nothing was changed."));
+        return Ok(0);
+    }
+    let keys = count(movable, "key", "keys");
+    let keys_too = movable > 0
+        && (move_now
+            || ask(
+                &format!("Move {keys} into the vault?"),
+                "hushkey undo puts them back",
+                true,
+            )?);
+    let real_too = real > 0
+        && person
+        && ask(
+            &format!(
+                "Also move {}?",
+                count(
+                    real,
+                    "secret your programs hold themselves",
+                    "secrets your programs hold themselves"
+                )
+            ),
+            "you approve each run",
+            false,
+        )?;
+    if !keys_too && !real_too {
+        println!("\n  {}\n", quiet("Nothing was changed."));
+        return Ok(0);
+    }
+    let chosen = |kind: &Kind| match kind {
+        Kind::StandIn { .. } | Kind::NoSite => keys_too,
+        Kind::HandedOver(_) => real_too,
+        Kind::SignsIn(_) => false,
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let before = found.keys().len();
+    let moved = move_keys(&found, &mut *safe()?, chosen, now)?;
+    print_moved(
+        &moved,
+        before,
+        scan(&pc, &std::env::current_dir()?).keys().len(),
+    );
+    Ok(i32::from(!moved.skipped.is_empty()))
+}
+
+fn ask(question: &str, note: &str, enter_means_yes: bool) -> Result<bool, Fail> {
+    let choice = if enter_means_yes {
+        "[Enter] yes  [n] no"
+    } else {
+        "[y] yes  [Enter] no"
+    };
+    print!("  {question} {}\n  {choice}  ", quiet(note));
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    println!();
+    Ok(match line.trim().to_ascii_lowercase().as_str() {
+        "" => enter_means_yes,
+        "y" | "yes" => true,
+        _ => false,
+    })
+}
+
+fn print_found(found: &Scan, took: Duration) {
+    let keys = found.keys().len();
+    let time = quiet(format!("{:.2} s", took.as_secs_f64())).to_string();
+    println!();
+    if keys == 0 {
+        println!("  {}  {time}", good("No keys in plain text."));
+        println!(
+            "  {}",
+            quiet("Looked in this folder, your agents' settings, and your Windows variables.")
+        );
+    } else {
+        let places: usize = found.places.iter().map(|p| p.found.len()).sum();
+        let many = count(places, "place", "places");
+        let what = if keys == 1 {
+            "key in plain text"
+        } else {
+            "keys in plain text"
+        };
+        println!(
+            "  {} {}, in {many}  {time}",
+            key(strong(keys)),
+            strong(what)
+        );
+        println!(
+            "  {}",
+            quiet("Any program you run, and any agent, can read them right now.")
+        );
+    }
+
+    let all = found.places.iter().flat_map(|p| &p.found);
+    let width = all.map(|f| f.shown.chars().count()).max().unwrap_or(0);
+    let groups = [
+        (Group::Folder, "This folder"),
+        (Group::Agents, "Agent settings"),
+        (Group::Windows, "Windows"),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for (group, title) in groups {
+        let mut places = found.places.iter().filter(|p| p.group == group).peekable();
+        if places.peek().is_some() {
+            println!("\n  {}", quiet(title));
+        }
+        for place in places {
+            println!("  {}", place.label);
+            for f in &place.found {
+                let start = f.kind.provider().and_then(|p| {
+                    let starts = p.starts.iter().filter(|s| f.secret.starts_with(s.as_str()));
+                    starts.max_by_key(|s| s.len())
+                });
+                let masked = mask(&f.secret, start.map(String::as_str));
+                let again = if seen.insert(f.secret.as_str()) {
+                    ""
+                } else {
+                    "  same key as above"
+                };
+                let shown = format!("{:<width$}", f.shown);
+                let masked = format!("{masked:<20}");
+                println!(
+                    "    {shown}  {}  {}{}",
+                    key(masked),
+                    describe(&f.kind),
+                    quiet(again)
+                );
+            }
+        }
+    }
+    println!();
+    let left = [
+        (found.public, "public value", "public values"),
+        (found.placeholders, "placeholder", "placeholders"),
+        (found.moved, "already in the vault", "already in the vault"),
+    ];
+    let left: Vec<String> = left
+        .iter()
+        .filter(|(number, ..)| *number > 0)
+        .map(|(number, one, many)| count(*number, one, many))
+        .collect();
+    if !left.is_empty() {
+        println!("  {}\n", quiet(format!("Left alone: {}.", left.join(", "))));
+    }
+    for (path, why) in &found.unread {
+        println!("  {} {}: {why}", careful("Not read:"), path.display());
+    }
+}
+
+fn describe(kind: &Kind) -> String {
+    match kind {
+        Kind::StandIn { provider, .. } => quiet(&provider.name).to_string(),
+        Kind::NoSite => careful("needs its site").to_string(),
+        Kind::HandedOver(Reason::InsideAddress) => careful("password in an address").to_string(),
+        Kind::HandedOver(Reason::UsedByTheProgram) => {
+            careful("used by the program itself").to_string()
+        }
+        Kind::SignsIn(agent) => quiet(format!("{agent} signs in with it, stays")).to_string(),
+    }
+}
+
+fn print_moved(moved: &Moved, before: usize, after: usize) {
+    println!();
+    for file in &moved.skipped {
+        println!(
+            "  {} {file} changed while you were reading. Run {} again.",
+            careful("Not moved:"),
+            strong("hushkey scan")
+        );
+    }
+    println!(
+        "  plain text keys  {} \u{2192} {}",
+        strong(before),
+        key(strong(after))
+    );
+    println!("  files cleaned    {}", strong(moved.files));
+    println!("  undo             hushkey undo\n");
+
+    let named = |test: fn(&Kind) -> bool| -> Vec<&str> {
+        moved
+            .names
+            .iter()
+            .filter(|(_, kind)| test(kind))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    let unknown = named(|kind| matches!(kind, Kind::NoSite));
+    if !unknown.is_empty() {
+        println!(
+            "  {} {}",
+            careful("Needs its site before it can be used:"),
+            unknown.join(", ")
+        );
+        println!("  hushkey add {} --site api.example.com\n", unknown[0]);
+    }
+    let real = named(|kind| matches!(kind, Kind::HandedOver(_)));
+    if !real.is_empty() {
+        println!(
+            "  {} {}\n",
+            careful("Programs get the real value, and you approve each run:"),
+            real.join(", ")
+        );
+    }
+    let mut pages: Vec<_> = moved.names.values().filter_map(Kind::provider).collect();
+    pages.dedup_by_key(|p| &p.name);
+    if !pages.is_empty() {
+        println!("  Anything could read these keys until now. To be sure, replace them here:");
+        for provider in pages {
+            println!("    {:<14} {}", provider.name, quiet(&provider.keys_page));
+        }
+        println!();
+    }
+    println!(
+        "  Now start your agent like this:  {}\n",
+        strong("hushkey run claude")
+    );
+}
+
+pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
+    let Some(undone) = undo(safe)? else {
+        println!("\n  Nothing to undo.\n");
+        return Ok(1);
+    };
+    println!();
+    if undone.same > 0 {
+        let files = count(undone.same, "file is", "files are");
+        println!("  {} {files} exactly as before.", good("Put back."));
+    }
+    for path in &undone.newer {
+        println!(
+            "  {} {}",
+            good("Keys put back, newer changes kept:"),
+            path.display()
+        );
+    }
+    for path in &undone.missing {
+        println!("  {} {}", careful("Could not be changed:"), path.display());
+    }
+    println!(
+        "  {}\n",
+        quiet("The keys also stay in the vault. hushkey forget NAME removes one.")
+    );
+    Ok(i32::from(!undone.missing.is_empty()))
+}

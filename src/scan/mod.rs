@@ -2,6 +2,7 @@
 
 mod account;
 mod judge;
+pub mod report;
 pub mod slots;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,6 +380,12 @@ impl Scan {
     pub fn keys(&self) -> BTreeSet<&str> {
         let found = self.places.iter().flat_map(|p| &p.found);
         found.map(|f| f.secret.as_str()).collect()
+    }
+
+    fn keys_where(&self, test: impl Fn(&Kind) -> bool) -> usize {
+        let found = self.places.iter().flat_map(|p| &p.found);
+        let chosen = found.filter(|f| test(&f.kind)).map(|f| f.secret.as_str());
+        chosen.collect::<BTreeSet<_>>().len()
     }
 }
 

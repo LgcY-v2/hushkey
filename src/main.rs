@@ -10,6 +10,7 @@ mod socket;
 mod swap;
 mod vault;
 mod window;
+mod words;
 
 use std::path::{Path, PathBuf};
 use std::process::exit;
