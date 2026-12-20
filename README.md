@@ -57,7 +57,7 @@ gh attestation verify hushkey.exe --repo LgcY-v2/hushkey
   <img alt="hushkey scan lists keys in .env files, agent settings, and Windows variables, each one masked" src="docs/assets/scan-dark.png" width="100%">
 </picture>
 
-`hushkey scan` reads the `.env` files in your folder, the settings of Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini, Copilot, and Windsurf, and the variables of your Windows account. It writes `hushkey:NAME` where each key stood. If an MCP server uses one, it also puts `hushkey run` in front of that server's command, so Cursor and Claude Desktop work however you start them. Nothing else in a file changes, and `hushkey undo` puts everything back.
+`hushkey scan` reads the `.env` files in your folder, the settings of Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini, Copilot, and Windsurf, and the variables of your Windows account. It writes `hushkey:NAME` where each key stood. If an MCP server uses one, it also puts `hushkey run` in front of that server's command, so Cursor and Claude Desktop work however you start them. Nothing else in a file changes. `hushkey undo` puts the keys back and keeps what you changed since.
 
 ## You allow each key
 
