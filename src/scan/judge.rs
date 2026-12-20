@@ -3,9 +3,9 @@
 use std::ops::Range;
 use std::path::Path;
 
-use super::REFERENCE;
-use super::slots::Slot;
+use super::slots::{Slot, Spelling};
 use crate::providers::{self, Provider};
+use crate::swap::names_in;
 use crate::vault::{Rule, Standing};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +58,10 @@ pub fn judge<'a>(
     agent: Option<&str>,
 ) -> Verdict {
     let value = slot.value.as_str();
-    if value.contains(REFERENCE) {
+    if value.trim().is_empty() {
+        return Verdict::Nothing;
+    }
+    if !names_in(value).is_empty() {
         return Verdict::Moved;
     }
     if let Some(at) = password_in_address(value) {
@@ -138,6 +141,7 @@ pub fn is_open_key(name: &str, value: &str) -> bool {
         name: name.to_owned(),
         value: value.to_owned(),
         at: 0..value.len(),
+        spelling: Spelling::Plain,
     };
     // An agent's own sign-in is for the agent.
     let verdict = judge(&slot, std::iter::empty(), Some(""));
@@ -184,9 +188,10 @@ pub fn rule(name: &str, kind: &Kind) -> Rule {
     }
 }
 
-/// Whole words only: `MONKEY` and `KEYBOARD` hold no key.
+/// Whole words only: `MONKEY` and `KEYBOARD` hold no key. Neither does a name that
+/// goes on, such as `DB_PASSWORD_FILE` or `PASSWORD_MIN_LENGTH`.
 fn names_a_secret(name: &str) -> bool {
-    const WORDS: [&str; 10] = [
+    const SECRETS: [&str; 10] = [
         "KEY",
         "APIKEY",
         "TOKEN",
@@ -198,8 +203,30 @@ fn names_a_secret(name: &str) -> bool {
         "CREDENTIALS",
         "AUTHORIZATION",
     ];
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| WORDS.contains(&word))
+    const ABOUT_IT: [&str; 19] = [
+        "PATH",
+        "FILE",
+        "DIR",
+        "URL",
+        "HOST",
+        "NAME",
+        "ID",
+        "LENGTH",
+        "MIN",
+        "MAX",
+        "LIMIT",
+        "TTL",
+        "AGE",
+        "TIMEOUT",
+        "EXPIRES",
+        "EXPIRY",
+        "EXPIRATION",
+        "ROUNDS",
+        "ENABLED",
+    ];
+    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let secret = words.iter().rposition(|word| SECRETS.contains(word));
+    secret.is_some_and(|at| !words[at..].iter().any(|word| ABOUT_IT.contains(word)))
 }
 
 /// Agents by their command and name, and the variables that make them bill an
@@ -242,8 +269,7 @@ fn password_in_address(value: &str) -> Option<Range<usize>> {
     let at = value[start..end].rfind('@')? + start;
     let colon = value[start..at].find(':')? + start + 1;
     let password = &value[colon..at];
-    (!password.is_empty() && !is_placeholder(password) && password != "postgres")
-        .then_some(colon..at)
+    (!password.is_empty() && !is_placeholder(password)).then_some(colon..at)
 }
 
 fn host_of(address: &str) -> Option<String> {
@@ -254,18 +280,33 @@ fn host_of(address: &str) -> Option<String> {
 }
 
 fn is_placeholder(value: &str) -> bool {
-    let low = value.to_ascii_lowercase();
-    let marks = [
+    const WORDS: [&str; 10] = [
+        "null",
+        "none",
+        "undefined",
+        "true",
+        "false",
+        "postgres",
+        "password",
+        "secret",
+        "root",
+        "test",
+    ];
+    const MARKS: [&str; 9] = [
         "your",
         "changeme",
         "change_me",
+        "change-me",
         "example",
         "placeholder",
         "xxxx",
         "todo",
         "dummy",
     ];
-    marks.iter().any(|m| low.contains(m)) || low.starts_with(['<', '$', '%', '{'])
+    let low = value.to_ascii_lowercase();
+    WORDS.contains(&low.as_str())
+        || MARKS.iter().any(|mark| low.contains(mark))
+        || low.starts_with(['<', '$', '%', '{'])
 }
 
 fn looks_random(key: &str) -> bool {

@@ -262,6 +262,7 @@ fn moves_every_key_and_puts_back_every_byte() {
     let after = fake.files();
     let variables: String = account::read(&fake.pc.variables)
         .unwrap()
+        .0
         .into_iter()
         .map(|(_, v)| v)
         .collect();
@@ -308,6 +309,7 @@ fn moves_every_key_and_puts_back_every_byte() {
     assert_eq!(fake.files(), expected);
     let variables: String = account::read(&fake.pc.variables)
         .unwrap()
+        .0
         .into_iter()
         .map(|(_, v)| v)
         .collect();
@@ -338,7 +340,10 @@ fn does_not_take_ordinary_values_for_keys() {
         "code/.env",
         "KEYBOARD_LAYOUT=us\nTOKEN_LIMIT=200000\nSECRET_PATH=C:\\keys\\one\\two\\three\nAPI_KEY=<your key>\n\
          NEXT_PUBLIC_KEY=pk_abcdefghijklmnop\nMONKEY=business-as-usual-1234\nSITE=https://shop.example/a\n\
-         OPENAI_API_KEY=\nGITHUB_TOKEN=${OTHER}\nDATABASE_URL=postgres://localhost/shop\n",
+         OPENAI_API_KEY=\nGITHUB_TOKEN=${OTHER}\nDATABASE_URL=postgres://localhost/shop\n\
+         DB_PASSWORD=\nMAIL_PASSWORD= # optional\nREDIS_PASSWORD=null\n# DB_PASSWORD=postgres\n\
+         #SECRET_KEY_BASE=change-me-in-production\nPASSWORD_MIN_LENGTH=12\nJWT_PRIVATE_KEY_PATH=./key.pem\n\
+         DB_PASSWORD_FILE=/run/secrets/db\nAWS_ACCESS_KEY_ID=AKIAQ3EXMPL7TZ5WB2NK\nCACHE=redis://root:root@cache\n",
     );
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     let names: Vec<_> = found
@@ -442,14 +447,13 @@ fn every_reference_in_a_changed_file_becomes_its_key() {
     );
     std::fs::write(&agent, &json).unwrap();
     let undone = undo(&mut safe).unwrap().unwrap();
-    assert_eq!(
-        (undone.newer.len(), undone.stay.len()),
-        (2, 0),
-        "{:?}",
-        undone.stay
-    );
+    // The first line of `.env` is a sentence and no value.
+    assert_eq!((undone.newer.len(), undone.stay.len()), (2, 1));
+    assert!(undone.stay[0].contains("does not change"));
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
-    assert_eq!(read(&path), env.replace(reference, key));
+    let values = env.replace(reference, key);
+    let values = values.replacen(key, reference, 1);
+    assert_eq!(read(&path), values);
     let json = json
         .replace(reference, key)
         .replace("\"hushkey\"", "\"node\"");
@@ -503,7 +507,7 @@ fn a_renamed_windows_variable_is_not_the_original() {
     account::tests::create(key, &[("SOMETHING_ELSE", &value)]);
     let moved = move_keys(&found, &mut Memory::default(), |_| true, 1).unwrap();
     assert_eq!((moved.files, moved.skipped.len()), (0, 1));
-    assert_eq!(account::read(key).unwrap()[0].1, value);
+    assert_eq!(account::read(key).unwrap().0[0].1, value);
 }
 
 #[test]
@@ -806,7 +810,7 @@ fn a_copy_outside_the_settings_is_named() {
     let copies: Vec<_> = moved.copies.into_iter().collect();
     assert_eq!(copies.len(), 1, "a key that was to stay is no copy");
     assert!(copies[0].0.ends_with(".claude.json"));
-    assert_eq!(copies[0].1, BTreeSet::from(["OPENAI_API_KEY".to_owned()]));
+    assert_eq!(copies[0].1.len(), 1, "one name for one key");
 }
 
 #[test]
@@ -1121,4 +1125,263 @@ fn two_keys_under_one_long_name_both_move() {
     for (name, ..) in &safe.keys {
         vault::check_name(name).unwrap();
     }
+}
+
+/// `~/.claude.json` also holds what the person typed, and other projects.
+#[test]
+fn undo_leaves_sentences_and_earlier_moves_alone() {
+    let fake = Fake::new();
+    let key = random(&["sk", "-proj-"], 40);
+    let server = |value: &str| {
+        format!(r#"{{"mcpServers":{{"db":{{"url":"u","env":{{"OPENAI_API_KEY":"{value}"}}}}}}}}"#)
+    };
+    let file = |starts: u8, a: &str, b: &str| {
+        format!(
+            r#"{{"starts":{starts},"projects":{{"a":{},"b":{}}},"said":"what is hushkey:OPENAI_API_KEY?"}}"#,
+            server(a),
+            server(b)
+        )
+    };
+    let reference = "hushkey:OPENAI_API_KEY";
+    let path = fake.write(".claude.json", &file(1, reference, &key));
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).files, 1);
+    std::fs::write(&path, file(2, reference, reference)).unwrap();
+    let undone = undo(&mut safe).unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        file(2, reference, &key)
+    );
+    assert_eq!((undone.newer.len(), undone.stay.len()), (1, 1));
+
+    // With one more, nobody can say which one the move wrote.
+    move_all(&fake, &mut safe);
+    let more = file(3, reference, reference)
+        .replace(r#""url":"u""#, r#""args":["hushkey:OPENAI_API_KEY"]"#);
+    std::fs::write(&path, &more).unwrap();
+    undo(&mut safe).unwrap();
+    let said =
+        |text: &str| text.replace(&format!("what is {key}"), &format!("what is {reference}"));
+    let now = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(now, said(&more.replace(reference, &key)));
+}
+
+/// The vault takes any password, and a file has its own way to write one.
+#[test]
+fn a_password_with_marks_goes_back_so_that_the_file_still_reads() {
+    let json = |value: &str| {
+        let value = slots::escaped(value);
+        format!(
+            r#"{{"mcpServers":{{"a":{{"command":"x","args":[],"env":{{"DB_PASSWORD":"{value}"}}}}}}}}"#
+        )
+    };
+    let toml = |value: &str| {
+        let value = slots::escaped(value);
+        format!(
+            "[mcp_servers.a]\ncommand = \"x\"\nargs = []\n[mcp_servers.a.env]\nDB_PASSWORD = \"{value}\"\n"
+        )
+    };
+    let env = |value: &str| format!("DB_PASSWORD={value}\n");
+    let (old, new) = (r#"Tr0ub4"dor\3"#, r#"new pa"ss\next #1"#);
+    for line in ["", "\n"] {
+        let fake = Fake::new();
+        let files = [
+            fake.write("code/.mcp.json", &json(old)),
+            fake.write("code/.codex/config.toml", &toml(old)),
+            fake.write("code/.env", &env(old)),
+        ];
+        let read = || {
+            files
+                .each_ref()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+        };
+        let mut safe = Memory::default();
+        assert_eq!(move_all(&fake, &mut safe).files, 3);
+        assert!(read().iter().all(|text| !text.contains("dor")));
+        assert_eq!(undo(&mut safe).unwrap().unwrap().same, 3);
+        assert_eq!(read(), [json(old), toml(old), env(old)]);
+
+        move_all(&fake, &mut safe);
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap() + line;
+            std::fs::write(path, text).unwrap();
+        }
+        safe.keys[0].1 = Zeroizing::new(new.to_owned());
+        let undone = undo(&mut safe).unwrap().unwrap();
+        let [a, b, c] = read();
+        assert_eq!((a, b), (json(new) + line, toml(new) + line));
+        // Without quotes this line would end at the `#`.
+        assert_eq!(c, env("hushkey:DB_PASSWORD") + line);
+        assert_eq!((undone.newer.len(), undone.stay.len()), (2, 1));
+        assert!(undone.stay[0].contains("cannot stand there"));
+    }
+}
+
+#[test]
+fn a_key_in_an_unusual_spelling_is_named() {
+    let fake = Fake::new();
+    let text =
+        r#"{"mcpServers":{"a":{"command":"x","env":{"DB_PASSWORD":"Tr0ub4dor\u00263xyz"}}}}"#;
+    let path = fake.write("code/.mcp.json", text);
+    let note =
+        "# PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n# MIIE\n# -----END PRIVATE KEY-----\"\n";
+    fake.write("code/.env", note);
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    assert!(found.places.is_empty());
+    let why: Vec<_> = found.unread.iter().map(|(_, why)| why.as_str()).collect();
+    assert!(
+        why.iter().any(|why| why.starts_with("a > DB_PASSWORD")),
+        "{why:?}"
+    );
+    assert!(
+        why.iter().any(|why| why.starts_with("# PRIVATE_KEY")),
+        "{why:?}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+}
+
+/// The vault fails at its last write, or the terminal closes before it.
+#[test]
+fn the_undo_after_a_failure_still_names_what_stays() {
+    let key = random(&["sk", "-proj-"], 40);
+    let json = format!(
+        r#"{{"servers":{{"a":{{"command":"node","args":["x"],"env":{{"OPENAI_API_KEY":"{key}"}}}}}}}}"#
+    );
+    for (case, why) in ["you deleted the key", "in front of a", "someone else saved"]
+        .into_iter()
+        .enumerate()
+    {
+        let fake = Fake::new();
+        let path = match case {
+            1 => fake.write("code/.mcp.json", &json),
+            _ => fake.write(
+                "code/.env",
+                &format!("OPENAI_API_KEY={key}\nDB_PASSWORD=Tr0ub4dor3\n"),
+            ),
+        };
+        let mut safe = Memory::default();
+        move_all(&fake, &mut safe);
+        let text = std::fs::read_to_string(&path).unwrap();
+        match case {
+            0 => safe.keys.retain(|(name, ..)| name != "OPENAI_API_KEY"),
+            1 => {
+                let other = text.replace(r#""run", "#, r#""run", "--with", "OTHER", "#);
+                std::fs::write(&path, other).unwrap();
+            }
+            _ => {
+                let stage = &safe.last_change().unwrap().unwrap().files[0].stage;
+                fake.write(&format!("code/.hushkey-{stage}/replaced"), "PORT=1\n");
+                std::fs::write(&path, text + "PORT=2\n").unwrap();
+            }
+        }
+        safe.full = true;
+        assert!(undo(&mut safe).is_err());
+        safe.full = false;
+        let undone = undo(&mut safe).unwrap().unwrap();
+        assert_eq!((undone.newer.len(), undone.stay.len()), (1, 1), "{why}");
+        assert!(undone.stay[0].contains(why), "{:?}", undone.stay);
+        assert!(safe.change.is_none());
+    }
+}
+
+/// A program held the file at the first try, and the person went on working.
+#[test]
+fn an_undo_that_could_not_write_starts_afresh() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for text in ["", "PORT=1\n"] {
+        let fake = Fake::new();
+        let (path, old) = one_key(&fake);
+        let mut safe = Memory::default();
+        move_all(&fake, &mut safe);
+        let moved = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("# note\n{moved}")).unwrap();
+        let busy = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path);
+        assert_eq!(undo(&mut safe).unwrap().unwrap().waiting.len(), 1);
+        drop(busy);
+        let is_moved = text.is_empty();
+        std::fs::write(&path, if is_moved { &moved } else { text }).unwrap();
+        let undone = undo(&mut safe).unwrap().unwrap();
+        assert_eq!(
+            (undone.same, undone.newer.len()),
+            (usize::from(is_moved), 0)
+        );
+        let wanted = if is_moved { &old } else { text };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wanted);
+    }
+}
+
+#[test]
+fn a_server_that_keeps_hushkey_without_a_reason_is_named() {
+    let key = random(&["sk", "-proj-"], 40);
+    let text = format!(
+        r#"{{"mcpServers":{{"a":{{"command":"node","args":["x"],"env":{{"OPENAI_API_KEY":"{key}"}}}}}}}}"#
+    );
+    for (old, new, name) in [
+        (r#""a":"#, r#""search":"#, "in front of search"),
+        (r#""run", "#, r#""run" /* c */, "#, "in front of a"),
+    ] {
+        let fake = Fake::new();
+        let path = fake.write("code/.mcp.json", &text);
+        let mut safe = Memory::default();
+        move_all(&fake, &mut safe);
+        let moved = std::fs::read_to_string(&path).unwrap().replace(old, new);
+        std::fs::write(&path, &moved).unwrap();
+        let undone = undo(&mut safe).unwrap().unwrap();
+        assert_eq!(undone.stay.len(), 1, "{:?}", undone.stay);
+        assert!(undone.stay[0].contains(name), "{:?}", undone.stay);
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(now, moved.replace("hushkey:OPENAI_API_KEY", &key));
+    }
+}
+
+#[test]
+fn every_place_that_still_holds_a_moved_key_is_named() {
+    let fake = Fake::new();
+    let (_, old) = one_key(&fake);
+    let key = old.trim_end().split_once('=').unwrap().1;
+    fake.write(".claude.json", &format!(r#"{{"history":["use {key}"]}}"#));
+    let url = "postgres://u:s3cret@db.internal/app?password=s3cret&ssl=on";
+    let path = fake.write(
+        "code/.env.local",
+        &format!("DATABASE_URL={url}\nSAME=postgres://hushkey:{key}@db\n"),
+    );
+    let mut safe = Memory::default();
+    let moved = move_all(&fake, &mut safe);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("s3cret") && !text.contains(key), "{text}");
+    assert_eq!(moved.copies.len(), 1);
+    assert!(
+        moved
+            .copies
+            .keys()
+            .all(|place| place.contains(".claude.json"))
+    );
+}
+
+/// Some installers write two zeros at the end of a value.
+#[test]
+fn a_broken_windows_variable_hides_no_other() {
+    let fake = Fake::new();
+    fake.write("code/notes.txt", "");
+    let name = &fake.pc.variables;
+    let value = random(&["tv", "ly-"], 32);
+    let two_zeros = format!("{value}\0");
+    account::tests::create(name, &[("TAVILY_API_KEY", &two_zeros), ("BROKEN", "a\0b")]);
+    let before = account::read(name).unwrap();
+    let found = scan(&fake.pc, &fake.pc.home);
+    assert_eq!((found.keys().len(), found.unread.len()), (1, 1));
+    let mut safe = Memory::default();
+    assert_eq!(move_all(&fake, &mut safe).variables, ["TAVILY_API_KEY"]);
+    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(account::read(name).unwrap(), before);
+
+    // Windows takes a name in other letters for the same variable.
+    move_all(&fake, &mut safe);
+    account::tests::remove(name);
+    account::tests::create(name, &[("Tavily_Api_Key", "hushkey:TAVILY_API_KEY")]);
+    assert_eq!(undo(&mut safe).unwrap().unwrap().same, 1);
+    assert_eq!(account::read(name).unwrap().0[0].1, value);
 }

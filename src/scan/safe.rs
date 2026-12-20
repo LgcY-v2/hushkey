@@ -125,7 +125,7 @@ impl Safe for InVault {
 
 impl Change {
     fn record(&self) -> Result<vault::Change, Fail> {
-        let names: BTreeSet<_> = self.files.iter().flat_map(|f| &f.names).collect();
+        let names: BTreeSet<_> = self.files.iter().flat_map(|f| f.names.keys()).collect();
         Ok(vault::Change {
             names: names.into_iter().cloned().collect(),
             files: self.files.iter().map(|f| f.source.to_string()).collect(),

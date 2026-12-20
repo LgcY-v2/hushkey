@@ -15,8 +15,8 @@ pub struct Moved {
     /// Places that only `hushkey undo` can finish, and why.
     pub unfinished: Vec<String>,
     /// Files that still hold a moved key outside of their settings, such as in
-    /// an old chat, and the names of these keys.
-    pub copies: BTreeMap<String, BTreeSet<String>>,
+    /// an old chat, with the name of each key.
+    pub copies: BTreeMap<String, BTreeMap<String, Zeroizing<String>>>,
 }
 
 /// A place and what it will look like.
@@ -26,7 +26,6 @@ struct Draft<'a> {
     text: Zeroizing<String>,
     names: BTreeMap<String, Kind>,
     generations: BTreeMap<String, String>,
-    copies: BTreeSet<String>,
 }
 
 /// Stores the chosen keys, seals the list of places, and then rewrites them.
@@ -40,7 +39,7 @@ pub fn move_keys(
 ) -> Result<Moved, Fail> {
     let _guard = safe.pipe().map(exclusive).transpose()?;
     let mut moved = Moved::default();
-    let drafts = drafts(scan, safe, chosen, &mut moved.skipped)?;
+    let drafts = drafts(scan, safe, chosen, &mut moved)?;
     if drafts.is_empty() {
         return Ok(moved);
     }
@@ -66,9 +65,6 @@ pub fn move_keys(
                     moved.variables.push(variable.name.clone());
                 }
                 moved.names.extend(draft.names);
-                if !draft.copies.is_empty() {
-                    moved.copies.insert(label.clone(), draft.copies);
-                }
                 kept.files.push(file);
             }
             Ok(false) => moved.skipped.push(format!("{label}  it changed just now")),
@@ -89,7 +85,7 @@ fn drafts<'a>(
     scan: &'a Scan,
     safe: &mut dyn Safe,
     chosen: impl Fn(&Kind) -> bool,
-    skipped: &mut Vec<String>,
+    moved: &mut Moved,
 ) -> Result<Vec<Draft<'a>>, Fail> {
     let all = || scan.places.iter().flat_map(|place| &place.found);
     let declined: BTreeSet<&str> = all()
@@ -98,21 +94,15 @@ fn drafts<'a>(
         .collect();
     // The same key under the same rule gets one name.
     let mut all_stored: Vec<(&str, Rule, Stored)> = Vec::new();
-    let mut drafts = Vec::new();
+    let mut drafts: Vec<Draft> = Vec::new();
+    let mut untouched = Vec::new();
     for place in &scan.places {
-        let is_backup = matches!(
-            &place.source,
-            Source::File {
-                format: Format::Copy,
-                ..
-            }
-        );
+        let is_backup = place.source.is_backup();
         // A backup does not say whose value it is, so a declined one stays in it.
         let stays = |secret: &str| is_backup && declined.iter().any(|d| secret.contains(d));
         let mut edits = Vec::new();
         let (mut names, mut generations) = (BTreeMap::new(), BTreeMap::new());
         let mut servers = BTreeSet::new();
-        let mut secrets = BTreeMap::new();
         for found in &place.found {
             if !chosen(&found.kind) || stays(&found.secret) {
                 continue;
@@ -136,11 +126,11 @@ fn drafts<'a>(
             };
             edits.push((found.at.clone(), format!("{REFERENCE}{name}")));
             generations.insert(name.clone(), generation);
-            secrets.insert(name.clone(), found.secret.as_str());
             names.insert(name, found.kind.clone());
             servers.extend(found.server);
         }
         if edits.is_empty() {
+            untouched.push((&place.label, &place.text));
             continue;
         }
         let mut wrapped = Vec::new();
@@ -152,20 +142,31 @@ fn drafts<'a>(
         }
         let keys = names.keys().cloned().collect();
         match ChangedFile::prepare(place, edits, keys, wrapped) {
-            Ok((file, text)) => {
-                secrets.retain(|_, secret| {
-                    !declined.contains(secret) && whole(&text, secret).next().is_some()
-                });
-                drafts.push(Draft {
-                    place,
-                    file,
-                    text,
-                    names,
-                    generations,
-                    copies: secrets.into_keys().collect(),
-                });
-            }
-            Err(error) => skipped.push(format!("{}  {error}", place.label)),
+            Ok((file, text)) => drafts.push(Draft {
+                place,
+                file,
+                text,
+                names,
+                generations,
+            }),
+            Err(error) => moved.skipped.push(format!("{}  {error}", place.label)),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    all_stored.retain(|(secret, ..)| !declined.contains(secret) && seen.insert(*secret));
+    let others = scan.others.iter().map(|(label, text)| (label, text));
+    let changed = drafts.iter().map(|draft| (&draft.place.label, &draft.text));
+    for (label, text) in others.chain(untouched).chain(changed) {
+        let holds = |secret: &str| whole(text, secret).next().is_some();
+        let left = all_stored.iter().filter(|(secret, ..)| {
+            let escaped = Zeroizing::new(slots::escaped(secret));
+            holds(secret) || holds(&escaped)
+        });
+        let left: BTreeMap<_, _> = left
+            .map(|(secret, _, stored)| (stored.name.clone(), Zeroizing::new((*secret).to_owned())))
+            .collect();
+        if !left.is_empty() {
+            moved.copies.insert(label.clone(), left);
         }
     }
     Ok(drafts)

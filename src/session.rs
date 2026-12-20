@@ -38,7 +38,7 @@ pub struct RunOrder {
 }
 
 /// What `hushkey run` gives to the program.
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Opened {
     /// Key names and what stands in for them.
     pub values: Vec<(String, Zeroizing<String>)>,
@@ -72,17 +72,7 @@ impl Session {
         id: u32,
     ) -> Result<(Opened, Self), Refusal> {
         let failed = |error: Fail| Refusal::Failed(error.to_string());
-        let mut reply = Opened {
-            values: Vec::new(),
-            handed_over: Vec::new(),
-            vars: Vec::new(),
-            addresses: Vec::new(),
-            env: Vec::new(),
-            git: Vec::new(),
-            trust: Vec::new(),
-            missing: Vec::new(),
-            without_site: Vec::new(),
-        };
+        let mut reply = Opened::default();
         let mut entries = Vec::new();
         if !order.names.is_empty() {
             let mut file = lock(&office.desk.vault).file().map_err(failed)?;

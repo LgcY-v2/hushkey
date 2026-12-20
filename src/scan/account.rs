@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use super::slots::{Reading, Slot};
+use super::slots::{Reading, Slot, Spelling};
 use crate::vault::Fail;
 use serde::{Deserialize, Serialize};
 
@@ -29,8 +29,12 @@ pub struct Variable {
     pub key: String,
     pub name: String,
     kind: u32,
-    terminator: bool,
+    /// How many zeros end it. Windows writes one, and some installers none or two.
+    zeros: usize,
 }
+
+/// The variables that are text, and the names of those that are broken.
+type Variables = (Vec<(Variable, String)>, Vec<String>);
 
 impl Variable {
     pub fn reading(&self, value: &str) -> Reading {
@@ -40,6 +44,7 @@ impl Variable {
                 name: self.name.clone(),
                 value: value.to_owned(),
                 at: 0..value.len(),
+                spelling: Spelling::Plain,
             }],
             ..Reading::default()
         }
@@ -52,8 +57,14 @@ impl Variable {
     }
 
     fn get(&self, key: &Key) -> Result<Option<(Self, String)>, Fail> {
-        let mut all = variables(&self.key, key)?.into_iter();
-        Ok(all.find(|(variable, _)| variable.name == self.name))
+        // Windows takes `Path` and `PATH` for one name.
+        let is_this = |name: &str| name.to_lowercase() == self.name.to_lowercase();
+        let (all, broken) = variables(&self.key, key)?;
+        if broken.iter().any(|name| is_this(name)) {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        let mut all = all.into_iter();
+        Ok(all.find(|(variable, _)| is_this(&variable.name)))
     }
 
     /// The comparison and update share a registry transaction. A competing write
@@ -89,10 +100,8 @@ impl Variable {
         let Some((now, _)) = self.get(&key)?.filter(|(_, value)| value == old) else {
             return Ok(false);
         };
-        let mut data = wide(new);
-        if !now.terminator {
-            data.pop();
-        }
+        let zeros = std::iter::repeat_n(0, now.zeros);
+        let data: Vec<u16> = new.encode_utf16().chain(zeros).collect();
         // SAFETY: size is in bytes and the variable name is terminated.
         check(unsafe {
             RegSetValueExW(
@@ -127,7 +136,7 @@ impl Drop for Key {
     }
 }
 
-pub fn read(key: &str) -> Result<Vec<(Variable, String)>, Fail> {
+pub fn read(key: &str) -> Result<Variables, Fail> {
     variables(key, &open(key, KEY_READ)?)
 }
 
@@ -163,8 +172,8 @@ fn tell_explorer() {
     }
 }
 
-fn variables(key: &str, open: &Key) -> Result<Vec<(Variable, String)>, Fail> {
-    let mut found = Vec::new();
+fn variables(key: &str, open: &Key) -> Result<Variables, Fail> {
+    let (mut found, mut broken) = (Vec::new(), Vec::new());
     // Windows allows 16383 letters for a name. A value is rarely longer than this.
     let mut name = [0u16; 16384];
     let mut data = vec![0u16; 32768];
@@ -195,30 +204,27 @@ fn variables(key: &str, open: &Key) -> Result<Vec<(Variable, String)>, Fail> {
         check(result)?;
         index += 1;
         if kind == REG_SZ || kind == REG_EXPAND_SZ {
-            let name = String::from_utf16(&name[..name_size as usize])?;
-            if !size.is_multiple_of(2) {
-                return Err(format!("Invalid size for {name}.").into());
+            let name = String::from_utf16_lossy(&name[..name_size as usize]);
+            let data = &data[..size as usize / 2];
+            let end = data
+                .iter()
+                .rposition(|unit| *unit != 0)
+                .map_or(0, |n| n + 1);
+            match String::from_utf16(&data[..end]) {
+                Ok(value) if size.is_multiple_of(2) && !value.contains('\0') => {
+                    let variable = Variable {
+                        key: key.to_owned(),
+                        name,
+                        kind,
+                        zeros: data.len() - end,
+                    };
+                    found.push((variable, value));
+                }
+                _ => broken.push(name),
             }
-            let mut value = String::from_utf16(&data[..size as usize / 2])?;
-            let terminator = value.ends_with('\0');
-            if terminator {
-                value.pop();
-            }
-            if value.contains('\0') {
-                return Err(format!("Embedded zero in {name}.").into());
-            }
-            found.push((
-                Variable {
-                    key: key.to_owned(),
-                    name,
-                    kind,
-                    terminator,
-                },
-                value,
-            ));
         }
     }
-    Ok(found)
+    Ok((found, broken))
 }
 
 fn open(key: &str, access: u32) -> io::Result<Key> {
@@ -245,6 +251,7 @@ pub mod tests {
     use super::*;
     use windows_sys::Win32::System::Registry::{RegCreateKeyW, RegDeleteTreeW};
 
+    /// Writes the values as they are, with one zero behind each.
     pub fn create(key: &str, values: &[(&str, &str)]) {
         let mut open = null_mut();
         // SAFETY: the name is ended by a zero and `Key` closes the handle.

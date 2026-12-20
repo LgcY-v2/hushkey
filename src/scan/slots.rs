@@ -16,7 +16,61 @@ pub struct Slot {
     pub server: Option<usize>,
     pub name: String,
     pub value: String,
+    /// Where the file has it, without its quotes.
     pub at: Range<usize>,
+    pub spelling: Spelling,
+}
+
+/// How a file writes a value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spelling {
+    Plain,
+    /// In double quotes of an `.env` file. Readers of these files take `\n` there
+    /// for the end of a line.
+    DoubleQuotes,
+    /// With the escapes of JSON. TOML has the same ones.
+    Escapes,
+    /// The value is itself such a file, with escapes inside.
+    WholeFile,
+}
+
+impl Slot {
+    /// All of a file that is a backup or that nobody can read any more.
+    pub fn whole_file(text: &str) -> Self {
+        Self {
+            server: None,
+            name: String::new(),
+            value: text.to_owned(),
+            at: 0..text.len(),
+            spelling: Spelling::WholeFile,
+        }
+    }
+
+    /// How a key is written in this place.
+    pub fn spell(&self, key: &str) -> String {
+        match self.spelling {
+            Spelling::Plain | Spelling::DoubleQuotes => key.to_owned(),
+            Spelling::Escapes | Spelling::WholeFile => escaped(key),
+        }
+    }
+
+    /// Where `file` has a part of the value.
+    pub fn place(&self, file: &str, part: &Range<usize>) -> Range<usize> {
+        let place = |end: usize| {
+            if self.spelling != Spelling::Escapes {
+                return self.at.start + end;
+            }
+            let letters = self.value[..end].chars();
+            letters.fold(self.at.start, |at, letter| {
+                at + match file.as_bytes().get(at..).unwrap_or_default() {
+                    [b'\\', b'u', ..] => 6 * letter.len_utf16(),
+                    [b'\\', ..] => 2,
+                    _ => letter.len_utf8(),
+                }
+            })
+        };
+        place(part.start)..place(part.end)
+    }
 }
 
 /// A program an agent starts. Hushkey can stand in front of it.
@@ -67,6 +121,12 @@ pub struct Reading {
 impl Server {
     pub fn name(&self) -> &str {
         self.path.last().map_or("", String::as_str)
+    }
+
+    /// Whether it starts through `hushkey run` without a reason.
+    pub fn is_wrapped_for_nothing(&self) -> bool {
+        let command = self.command.as_ref();
+        command.is_some_and(Command::is_wrapped) && !self.reads_the_vault
     }
 }
 
@@ -120,6 +180,11 @@ fn quote(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
+pub fn escaped(text: &str) -> String {
+    let quoted = quote(text);
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// The first argument can itself be a key. An insertion at its start
 /// precedes the replacement. Every range refers to the same input.
 pub fn apply(text: &str, edits: Vec<Edit>) -> Result<String, Fail> {
@@ -146,8 +211,8 @@ pub(super) fn edit(
     Ok(out)
 }
 
-/// `NAME=value` lines as dotenv tools read them: comments, `export`, quotes,
-/// and quoted values over several lines.
+/// `NAME=value` lines as dotenv and python-dotenv read them. Where the two do not
+/// agree, the reading that finds a key wins.
 pub fn env(text: &str) -> Reading {
     let mut reading = Reading::default();
     let mut at = usize::from(text.starts_with('\u{feff}')) * 3;
@@ -157,22 +222,37 @@ pub fn env(text: &str) -> Reading {
         let note = line.trim_start().strip_prefix('#');
         let line = note.unwrap_or(line);
         let mut next = end + 1;
-        if let Some((name, start)) = assignment(line) {
+        if let Some((name, start)) = assignment(line, note.is_some()) {
             let start = end - line.len() + start;
-            let quoted = quoted(text, start).filter(|value| note.is_none() || value.end < end);
-            let value = quoted.unwrap_or_else(|| {
-                // A quote that is never closed is an ordinary letter.
+            let is_one_note = |value: &Range<usize>| {
+                let mut more = text[value.clone()].lines().skip(1);
+                note.is_none() || more.all(|line| line.trim_start().starts_with('#'))
+            };
+            let quoted = quoted(text, start).filter(is_one_note);
+            let spelling = match text[start..].starts_with('"') && quoted.is_some() {
+                true => Spelling::DoubleQuotes,
+                false => Spelling::Plain,
+            };
+            let at = quoted.unwrap_or_else(|| {
+                // A quote that is never closed does not belong to the value.
                 let start = start + usize::from(text[start..end].starts_with(QUOTES));
-                let value = &text[start..end];
-                let value = value.find(" #").map_or(value, |comment| &value[..comment]);
-                start..start + value.trim_end().len()
+                start..start + without_comment(&text[start - 1..end]).len()
             });
-            next = line_end(text, value.end) + 1;
+            next = line_end(text, at.end) + 1;
+            let mut value = text[at.clone()].to_owned();
+            if note.is_some() && value.contains('\n') {
+                // What it was before someone put a mark in front of each line.
+                let lines = value
+                    .lines()
+                    .map(|line| line.trim_start_matches([' ', '\t', '#']));
+                value = lines.collect::<Vec<_>>().join("\n");
+            }
             let slot = Slot {
                 server: None,
                 name: name.to_owned(),
-                value: text[value.clone()].to_owned(),
-                at: value,
+                value,
+                at,
+                spelling,
             };
             match note {
                 None => reading.slots.push(slot),
@@ -191,6 +271,14 @@ fn line_end(text: &str, at: usize) -> usize {
     text[at..].find(['\n', '\r']).map_or(text.len(), |n| at + n)
 }
 
+/// A value without quotes. The letter in front of it comes along, because only a
+/// blank makes a `#` the start of a comment.
+fn without_comment(value: &str) -> &str {
+    let mut marks = value.match_indices('#').map(|(at, _)| at);
+    let comment = marks.find(|at| value[..*at].ends_with([' ', '\t']));
+    value[..comment.unwrap_or(value.len())][1..].trim_end()
+}
+
 /// What stands between two quotes, if nothing but a comment follows them.
 fn quoted(text: &str, start: usize) -> Option<Range<usize>> {
     let mark = text[start..]
@@ -198,19 +286,33 @@ fn quoted(text: &str, start: usize) -> Option<Range<usize>> {
         .next()
         .filter(|c| QUOTES.contains(c))?;
     let inside = start + 1;
+    let is_last = |end: &usize| {
+        let rest = text[end + 1..line_end(text, *end)].trim_start();
+        rest.is_empty() || rest.starts_with('#')
+    };
     let mut ends = text[inside..].match_indices(mark).map(|(n, _)| inside + n);
-    let end = ends.find(|end| !text[inside..*end].ends_with('\\'))?;
-    let rest = text[end + 1..line_end(text, end)].trim_start();
-    (rest.is_empty() || rest.starts_with('#')).then_some(inside..end)
+    let end = ends.find(|end| !text[inside..*end].ends_with('\\'));
+    // In `"C:\keys\"` the last quote closes the value all the same.
+    let last = || Some(inside + text[inside..line_end(text, inside)].rfind(mark)?);
+    let end = end.filter(is_last).or_else(|| last().filter(is_last))?;
+    Some(inside..end)
 }
 
-fn assignment(line: &str) -> Option<(&str, usize)> {
-    let (left, right) = line.split_once('=')?;
-    let name = left.trim();
-    let name = name.strip_prefix("export ").map_or(name, str::trim_start);
+/// The name, and where the value begins. `NAME: value` is for Node programs. In a
+/// comment it is only a sentence.
+fn assignment(line: &str, is_note: bool) -> Option<(&str, usize)> {
+    let mark = line.find(['=', ':'])?;
+    let (left, right) = (&line[..mark], &line[mark + 1..]);
+    if line[mark..].starts_with(':') && (is_note || !right.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let name = match left.trim().split_once([' ', '\t']) {
+        Some(("export", name)) => name.trim_start(),
+        _ => left.trim(),
+    };
     let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
     let space = right.len() - right.trim_start_matches([' ', '\t']).len();
-    (!name.is_empty() && name.chars().all(valid)).then_some((name, left.len() + 1 + space))
+    (!name.is_empty() && name.chars().all(valid)).then_some((name, mark + 1 + space))
 }
 
 /// The settings of Claude Code, Claude Desktop, Cursor, VS Code, and Gemini:
@@ -225,7 +327,7 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
         if let Some(env) = root.get_object("env") {
             for property in &env.properties {
                 let name = property.name.as_str();
-                json_slot(text, name, &property.value, None, &mut reading.slots);
+                json_slot(name, &property.value, None, &mut reading.slots);
             }
         }
         json_servers(text, root, &mut Vec::new(), &mut reading)?;
@@ -289,11 +391,11 @@ fn json_server(
             .flat_map(|v| &v.properties)
         {
             let name = property.name.as_str();
-            reads_the_vault |= json_slot(text, name, &property.value, number, &mut reading.slots);
+            reads_the_vault |= json_slot(name, &property.value, number, &mut reading.slots);
         }
     }
     for arg in args.iter().flat_map(|a| &a.elements) {
-        reads_the_vault |= json_slot(text, "", arg, number, &mut reading.slots);
+        reads_the_vault |= json_slot("", arg, number, &mut reading.slots);
     }
     reading.servers.push(Server {
         path: path.to_vec(),
@@ -321,38 +423,18 @@ fn with_comma(text: &str, end: usize) -> usize {
 }
 
 /// Adds a value that is text. True if it names a key in the vault.
-fn json_slot(
-    text: &str,
-    name: &str,
-    value: &Json,
-    server: Option<usize>,
-    slots: &mut Vec<Slot>,
-) -> bool {
+fn json_slot(name: &str, value: &Json, server: Option<usize>, slots: &mut Vec<Slot>) -> bool {
     let Json::StringLit(string) = value else {
         return false;
     };
-    let at = string.range.start + 1..string.range.end - 1;
-    push_plain(text, name, &string.value, at, server, slots);
+    slots.push(Slot {
+        server,
+        name: name.to_owned(),
+        value: string.value.to_string(),
+        at: string.range.start + 1..string.range.end - 1,
+        spelling: Spelling::Escapes,
+    });
     !names_in(&string.value).is_empty()
-}
-
-/// Text written with escapes has no one to one position, and no key needs one.
-fn push_plain(
-    text: &str,
-    name: &str,
-    value: &str,
-    at: Range<usize>,
-    server: Option<usize>,
-    slots: &mut Vec<Slot>,
-) {
-    if !value.is_empty() && text[at.clone()] == *value {
-        slots.push(Slot {
-            server,
-            name: name.to_owned(),
-            value: value.to_owned(),
-            at,
-        });
-    }
 }
 
 /// The settings of Codex.
@@ -438,7 +520,16 @@ fn toml_slot(
     let (Some(string), Some(at)) = (value.as_str(), value.span()) else {
         return false;
     };
-    push_plain(text, name, string, at.start + 1..at.end - 1, server, slots);
+    slots.push(Slot {
+        server,
+        name: name.to_owned(),
+        value: string.to_owned(),
+        at: at.start + 1..at.end - 1,
+        spelling: match text[at].starts_with('\'') {
+            true => Spelling::Plain,
+            false => Spelling::Escapes,
+        },
+    });
     !names_in(string).is_empty()
 }
 

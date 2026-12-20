@@ -81,7 +81,8 @@ fn file(
             return Ok(false);
         }
         if names(path)? > 1 {
-            return Err("it has a second name in another folder (a hard link)".into());
+            let why = "it has a second name in another folder (a hard link). Delete one of the two";
+            return Err(why.into());
         }
         stage(&next, |output| output.write_all(new.as_bytes()))?;
         before_swap();
@@ -252,7 +253,7 @@ fn swap(path: &Path, next: &Path, backup: &Path) -> io::Result<()> {
 }
 
 /// Finishes a write that was interrupted. Afterwards the file has its name again
-/// and holds the text of `before`, of `after`, or what someone saved since.
+/// and holds a text that Hushkey knows or what someone saved since.
 /// Returns the folder of the write if it holds anything that is not ours.
 pub(super) fn resume(file: &ChangedFile) -> Result<Option<PathBuf>, Fail> {
     let Source::File { path, .. } = &file.source else {
@@ -272,7 +273,13 @@ pub(super) fn resume(file: &ChangedFile) -> Result<Option<PathBuf>, Fail> {
             }
         }
     }
-    let is_ours = |text: &[u8]| [&file.before, &file.after].contains(&&fingerprint(text));
+    let begun = file.begun.as_ref();
+    let is_ours = |text: &[u8]| {
+        let text = fingerprint(text);
+        text == file.before
+            || text == file.after
+            || begun.is_some_and(|begun| text == begun.from || text == begun.to)
+    };
     let discard_ours = |copy: &Path| -> Result<(), Fail> {
         if copy.try_exists()? {
             let text = fs::read(copy)?;
@@ -286,7 +293,8 @@ pub(super) fn resume(file: &ChangedFile) -> Result<Option<PathBuf>, Fail> {
     if old.try_exists()? && !replaced.try_exists()? {
         let (now, displaced) = (fs::read(path)?, fs::read(&old)?);
         // The text from before the move, or what someone saved during the write.
-        if is_ours(&now) && fingerprint(&displaced) != file.after {
+        let is_undone = begun.is_some_and(|begun| begun.from == fingerprint(&displaced));
+        if is_ours(&now) && !is_undone {
             restore(path, &old, &now)?;
         }
     }

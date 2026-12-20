@@ -1,6 +1,6 @@
 //! What `hushkey scan` and `hushkey undo` print.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use super::judge::Reason;
-use super::{Group, Kind, Moved, Pc, Safe, Scan, Undone, move_keys, scan, undo};
+use super::{Group, Kind, Moved, Pc, Safe, Scan, move_keys, scan, undo};
 use crate::vault::Fail;
 use crate::words::{careful, count, good, key, mask, quiet, someone_is_there, strong};
 
@@ -76,13 +76,10 @@ pub(super) fn scan_at(
     let before = found.keys().len();
     let moved = move_keys(&found, safe, chosen, now)?;
     let after = scan(pc, folder);
-    let copied: BTreeSet<_> = moved.copies.values().flatten().collect();
-    print_moved(
-        &moved,
-        &after.unread,
-        before,
-        after.keys().len() + copied.len(),
-    );
+    let mut left = after.keys();
+    let copies = moved.copies.values().flat_map(BTreeMap::values);
+    left.extend(copies.map(|secret| secret.as_str()));
+    print_moved(&moved, &after.unread, before, left.len());
     Ok(i32::from(
         incomplete
             || !after.unread.is_empty()
@@ -232,12 +229,15 @@ pub(super) fn print_moved(
         println!("  {} {place}", careful("Stopped halfway:"));
         println!("  Run {} to finish it.", strong("hushkey undo"));
     }
-    let paint = if after == 0 { good } else { key };
-    println!(
-        "  plain text keys  {} -> {}",
-        strong(before),
-        paint(strong(after))
-    );
+    // A file that is halfway can hold its key in a place that scan does not read.
+    if moved.unfinished.is_empty() {
+        let paint = if after == 0 { good } else { key };
+        println!(
+            "  plain text keys  {} -> {}",
+            strong(before),
+            paint(strong(after))
+        );
+    }
     let files = moved.files - moved.variables.len();
     println!("  files cleaned    {}", strong(files));
     if !moved.variables.is_empty() {
@@ -260,8 +260,8 @@ pub(super) fn print_moved(
     }
 
     for (place, names) in &moved.copies {
-        let names: Vec<_> = names.iter().map(String::as_str).collect();
-        println!("  {} {place}", careful("Old text still has a key:"));
+        let names: Vec<_> = names.keys().map(String::as_str).collect();
+        println!("  {} {place}", careful("Other text still has a key:"));
         println!("  Replace {} at its site.\n", names.join(", "));
     }
 
@@ -313,12 +313,12 @@ pub(super) fn print_moved(
             "  To move the rest, run {} again.\n",
             strong("hushkey scan")
         );
-        return;
+    } else if moved.unfinished.is_empty() {
+        println!(
+            "  Now start your agent like this:  {}\n",
+            strong("hushkey run claude")
+        );
     }
-    println!(
-        "  Now start your agent like this:  {}\n",
-        strong("hushkey run claude")
-    );
 }
 
 pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
@@ -346,21 +346,15 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
     if !undone.waiting.is_empty() {
         println!("  Then run {} again.", strong("hushkey undo"));
     }
-    let Undone {
-        same,
-        newer,
-        stay,
-        waiting,
-        ..
-    } = &undone;
-    if *same == 0 && newer.is_empty() && stay.is_empty() && waiting.is_empty() {
+    let is_all = undone.gone.is_empty() && undone.stay.is_empty() && undone.waiting.is_empty();
+    if is_all && undone.same == 0 && undone.newer.is_empty() {
         println!("  Nothing of that move was left to put back.");
     }
     println!(
         "  {}\n",
         quiet("The keys also stay in the vault. hushkey forget NAME removes one.")
     );
-    Ok(i32::from(!(stay.is_empty() && waiting.is_empty())))
+    Ok(i32::from(!is_all))
 }
 
 /// Who used which key, newest last.

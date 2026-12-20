@@ -10,6 +10,7 @@ use memchr::memmem;
 
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
+use crate::scan::slots::Spelling;
 use crate::scan::{Format, Pc, SIGNS_IN, account, is_open_key};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{REFERENCE, names_in, replace_names};
@@ -185,8 +186,11 @@ fn settings(
         }
     }
     for (variable, value) in &plan.variables {
-        if value.contains("hushkey:") {
-            set(variable, fill(value));
+        if value.contains(REFERENCE) {
+            let value = fill(value);
+            let lines = || value.replace("\\n", "\n").replace("\\r", "\r");
+            let is_quoted = plan.quoted.contains(variable);
+            set(variable, if is_quoted { lines() } else { value });
         }
     }
     env
@@ -201,6 +205,8 @@ struct Plan {
     variables: BTreeMap<String, String>,
     /// Those variables, and the keys that their values name.
     unsure: BTreeMap<String, BTreeSet<String>>,
+    /// Variables in double quotes, in which `\n` is the end of a line.
+    quoted: BTreeSet<String>,
     remove: Vec<String>,
     signs_in: BTreeSet<String>,
     /// Files that Windows did not let us read. They may name a key.
@@ -228,15 +234,24 @@ impl Plan {
                 .extend(names_in(text).into_iter().map(String::from))
         };
         let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut quoted = BTreeSet::new();
         let root = project(folder);
         let ancestors = folder.ancestors().take_while(|d| d.starts_with(&root));
         let unread = pc.read_files(ancestors, Some(program), |_, _, format, reading, text| {
             if format != Format::Env {
                 add(&text);
             }
+            // Of two lines with one name, every reader of these files takes the last.
+            let mut last = BTreeMap::new();
             for slot in reading.slots.into_iter().filter(|s| s.server.is_none()) {
                 add(&slot.value);
-                found.entry(slot.name).or_default().insert(slot.value);
+                last.insert(slot.name, (slot.value, slot.spelling));
+            }
+            for (name, (value, spelling)) in last {
+                if spelling == Spelling::DoubleQuotes {
+                    quoted.insert(name.clone());
+                }
+                found.entry(name).or_default().insert(value);
             }
         });
         for (path, why) in unread {
@@ -254,12 +269,13 @@ impl Plan {
         // A terminal that was open when `scan` moved a Windows variable still has
         // the real key under that name, so a name that Windows has now wins over it.
         // A name that the person sets in the terminal wins over both.
-        let account = account::read(&pc.variables)?;
+        let (account, _) = account::read(&pc.variables)?;
         let account = account.into_iter().map(|(v, value)| (v.name, value));
         let mut open = BTreeSet::new();
         for (name, value) in account.chain(env) {
             if value.contains(REFERENCE) {
                 add(&value);
+                quoted.remove(&name);
                 found.insert(name, BTreeSet::from([value]));
             } else if is_open_key(&name, &value) {
                 open.insert(name);
@@ -277,6 +293,7 @@ impl Plan {
         let is_set = |name: &String| plan.variables.keys().any(|v| v.eq_ignore_ascii_case(name));
         open.retain(|name| !is_set(name));
         plan.open = open;
+        plan.quoted = quoted;
         Ok(plan)
     }
 
@@ -433,6 +450,15 @@ mod tests {
             ("A=", Some(("A", ""))),
             ("# A=1", None),
             ("no value", None),
+            ("A=b\t# note", Some(("A", "b"))),
+            ("A= # note", Some(("A", ""))),
+            ("A=b#c", Some(("A", "b#c"))),
+            (r#"A="b\""#, Some(("A", r"b\"))),
+            (r#"A="b" c""#, Some(("A", r#"b" c"#))),
+            ("export\tA=b", Some(("A", "b"))),
+            ("A: b", Some(("A", "b"))),
+            ("A: b=c", Some(("A", "b=c"))),
+            ("http://x.test/?a=b", None),
         ] {
             let reading = crate::scan::slots::env(line);
             let first = reading
@@ -459,6 +485,22 @@ mod tests {
         assert_eq!(names, ["ARG", "DB", "GITHUB", "MCP", "OPENAI"]);
         assert_eq!(plan.variables["OPENAI_API_KEY"], "hushkey:OPENAI");
         assert_eq!(plan.variables["GH_TOKEN"], "hushkey:GITHUB");
+    }
+
+    /// Programs get what their own reader would make of the file.
+    #[test]
+    fn a_key_in_double_quotes_gets_its_line_ends() {
+        let project = Project::new(&[(
+            ".env",
+            "PEM=\"hushkey:PEM\"\nPLAIN=hushkey:PEM\nTWICE=hushkey:OLD\nTWICE=hushkey:NEW",
+        )]);
+        let plan = project.plan("", &[], &[]);
+        let fill = |text: &str| text.replace("hushkey:PEM", "a\\nb");
+        let env = settings(&Opened::default(), &plan, &[], fill);
+        assert_eq!(env["PEM"], "a\nb");
+        assert_eq!(env["PLAIN"], "a\\nb");
+        assert_eq!(env["TWICE"], "hushkey:NEW", "the last line counts");
+        assert!(plan.names.contains("OLD"));
     }
 
     #[test]

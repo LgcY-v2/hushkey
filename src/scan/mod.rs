@@ -46,6 +46,25 @@ impl Source {
         }
     }
 
+    /// A backup an agent keeps.
+    fn is_backup(&self) -> bool {
+        matches!(
+            self,
+            Self::File {
+                format: Format::Copy,
+                ..
+            }
+        )
+    }
+
+    /// Every value that can be or name a key.
+    fn values(&self, text: &str) -> Vec<Slot> {
+        match self.reading(text) {
+            Ok(reading) => reading.slots.into_iter().chain(reading.notes).collect(),
+            Err(_) => vec![Slot::whole_file(text)],
+        }
+    }
+
     /// The text as it is now. None if the file or variable was deleted.
     fn current(&self) -> Result<Option<Zeroizing<String>>, Fail> {
         let text = match self {
@@ -117,6 +136,8 @@ pub struct Found {
 #[derive(Default)]
 pub struct Scan {
     pub places: Vec<Place>,
+    /// The label and the text of each other file that was read.
+    others: Vec<(String, Zeroizing<String>)>,
     pub public: usize,
     pub placeholders: usize,
     /// Values that already point to the vault.
@@ -234,7 +255,7 @@ impl Pc {
 /// Reads the folder, the agents' settings, and the account's variables.
 pub fn scan(pc: &Pc, folder: &Path) -> Scan {
     let mut scan = Scan::default();
-    scan.unread = pc.read_files(
+    let unread = pc.read_files(
         std::iter::once(folder),
         None,
         |agent, path, format, reading, text| {
@@ -257,8 +278,12 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
             scan.place(group, label, source, text, reading, agent);
         },
     );
+    scan.unread.extend(unread);
     match account::read(&pc.variables) {
-        Ok(values) => {
+        Ok((values, broken)) => {
+            let why = "a Windows variable that is not text";
+            let broken = broken.into_iter().map(|name| (name.into(), why.into()));
+            scan.unread.extend(broken);
             for (variable, text) in values {
                 let label = format!("Windows variable {}", variable.name);
                 let reading = variable.reading(&text);
@@ -407,12 +432,7 @@ fn read(format: Format, text: &str) -> Result<Reading, Fail> {
         Format::Toml => slots::toml(text),
         // The places of keys in a backup are found by their text.
         Format::Copy => Ok(Reading {
-            slots: vec![Slot {
-                server: None,
-                name: String::new(),
-                value: text.to_owned(),
-                at: 0..text.len(),
-            }],
+            slots: vec![Slot::whole_file(text)],
             ..Reading::default()
         }),
     }
@@ -433,7 +453,9 @@ impl Scan {
             Source::Account(_) => None,
         };
         let mut found = Vec::new();
-        for slot in reading.slots.iter().chain(&reading.notes) {
+        let live = reading.slots.iter().map(|slot| (slot, ""));
+        let notes = reading.notes.iter().map(|slot| (slot, "# "));
+        for (slot, mark) in live.chain(notes) {
             let beside = reading.slots.iter().filter(|s| s.server == slot.server);
             let (at, kind) = match judge::judge(slot, beside, agent) {
                 judge::Verdict::Key(at, kind) => {
@@ -457,31 +479,42 @@ impl Scan {
             };
             let name = judge::name(slot, &kind);
             let server = slot.server.map(|n| reading.servers[n].name());
-            let shown = server.map_or(name.clone(), |server| format!("{server} > {name}"));
+            let shown = match server {
+                Some(server) => format!("{server} > {name}"),
+                None => format!("{mark}{name}"),
+            };
             let secret = &slot.value[at.clone()];
-            // An address can hold its password a second time.
-            let again = whole(&slot.value, secret).filter(|other| *other != at);
-            for at in std::iter::once(at.clone()).chain(again) {
+            // Undo has the key and nothing else to write the old bytes from.
+            let spelled = slot.spell(secret);
+            if text.get(slot.place(&text, &at)) != Some(&spelled) {
+                let why = format!("{shown} is a key in a spelling that Hushkey cannot move");
+                self.unread.push((source.to_string().into(), why));
+                continue;
+            }
+            for at in std::iter::once(at.clone()).chain(again(&slot.value, at)) {
                 found.push(Found {
                     shown: shown.clone(),
                     name: name.clone(),
                     secret: Zeroizing::new(secret.to_owned()),
                     kind: kind.clone(),
-                    at: slot.at.start + at.start..slot.at.start + at.end,
+                    at: slot.place(&text, &at),
                     server: slot.server,
                 });
             }
         }
-        if !found.is_empty() {
-            self.places.push(Place {
-                group,
-                label,
-                source,
-                found,
-                text: Zeroizing::new(text),
-                reading,
-            });
+        let text = Zeroizing::new(text);
+        if found.is_empty() {
+            self.others.push((label, text));
+            return;
         }
+        self.places.push(Place {
+            group,
+            label,
+            source,
+            found,
+            text,
+            reading,
+        });
     }
 
     /// Looks in a backup for the keys that were found in the real files.
@@ -500,7 +533,8 @@ impl Scan {
         let mut found: Vec<Found> = known
             .iter()
             .flat_map(|(secret, first)| {
-                whole(&text, secret).map(|at| Found {
+                let all: Vec<_> = whole(&text, &slots::escaped(secret)).collect();
+                all.into_iter().map(|at| Found {
                     shown: first.name.clone(),
                     name: first.name.clone(),
                     secret: first.secret.clone(),
@@ -559,6 +593,22 @@ fn whole<'a>(text: &'a str, secret: &'a str) -> impl Iterator<Item = Range<usize
     let all = text.match_indices(secret).filter(|_| secret.len() >= 8);
     all.map(|(at, _)| at..at + secret.len())
         .filter(move |at| !text[..at.start].ends_with(part) && !text[at.end..].starts_with(part))
+}
+
+/// Where a value holds its key once more, such as an address that ends in
+/// `?password=`. There, a short one counts too.
+fn again(value: &str, key: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    const NAME: &str = "password=";
+    let secret = &value[key.clone()];
+    let low = value.to_ascii_lowercase();
+    let named = low.rfind(NAME).map(|at| at + NAME.len());
+    let named = named.filter(|at| value[*at..].split('&').next() == Some(secret));
+    let named = named.map(|at| at..at + secret.len());
+    let mut all: Vec<_> = whole(value, secret).chain(named).collect();
+    all.retain(|at| at.start >= key.end || at.end <= key.start);
+    all.sort_by_key(|at| at.start);
+    all.dedup();
+    all.into_iter()
 }
 
 /// What went wrong, in words for the person.
