@@ -62,6 +62,11 @@ pub fn mask(value: &str, start: Option<&str>) -> String {
     }
 }
 
+/// Whether a person can read a question here and answer it.
+pub fn someone_is_there() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

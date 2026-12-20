@@ -1,6 +1,6 @@
 //! What `hushkey scan` and `hushkey undo` print.
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +10,7 @@ use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpeci
 use super::judge::Reason;
 use super::{Group, Kind, Moved, Pc, Safe, Scan, move_keys, scan, undo};
 use crate::vault::Fail;
-use crate::words::{careful, count, good, key, mask, quiet, strong};
+use crate::words::{careful, count, good, key, mask, quiet, someone_is_there, strong};
 
 /// `--move` is for agents and scripts. A person at a terminal is asked.
 pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
@@ -24,7 +24,7 @@ pub fn scan_command(move_now: bool, safe: &mut dyn Safe) -> Result<i32, Fail> {
     if movable + real == 0 {
         return Ok(0);
     }
-    let person = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let person = someone_is_there();
     if !move_now && !person {
         println!(
             "  Move them into the vault:  {}",

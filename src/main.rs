@@ -1,6 +1,5 @@
 //! The `hushkey` command.
 
-use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use hushkey::roads::Roads;
 use hushkey::run::{NotAllowed, run};
 use hushkey::scan::{InVault, report};
 use hushkey::vault::{Entry, Fail, File, Rule, Standing};
-use hushkey::words::{careful, good, key, quiet, strong};
+use hushkey::words::{careful, good, key, quiet, someone_is_there, strong};
 use hushkey::{hello, prove, start, window};
 
 const HELP: &str = "
@@ -166,7 +165,7 @@ fn tell(order: Order) -> Result<Reply, Fail> {
 }
 
 fn scan(move_now: bool) -> Result<i32, Fail> {
-    if move_now || std::io::stdin().is_terminal() {
+    if move_now || someone_is_there() {
         import_old_vault()?;
     }
     report::scan_command(move_now, &mut InVault(start::pipe()?))

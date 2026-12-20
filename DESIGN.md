@@ -1,0 +1,61 @@
+# How Hushkey works
+
+One program, `hushkey.exe`, plays three parts. Each runs as its own process.
+
+| Part | Started by | Holds |
+|---|---|---|
+| The command, `hushkey run claude` | You | Stand-ins |
+| The helper | Windows, when a command needs it | The open vault, in memory |
+| The window | The helper, when it has a question | The question. A key only while you type one |
+
+## Why the helper is started by Windows
+
+Windows gives the program that starts another one full rights over it. If your terminal started the helper, anything in your terminal could read the keys out of its memory. So the command asks Windows Management (WMI) to start it, and it is born with an access list that lets Windows do everything and you only see it, wait for it, and end it. No other program of your account can read its memory, copy its handles, start a thread in it, or change that list.
+
+Closing a process after it has started leaves a gap. A watcher that looked for new processes got in every time. The helper is closed before its first instruction.
+
+The helper loads only libraries that Microsoft signed, writes no crash dumps, and ends if it panics.
+
+## What happens to a request
+
+1. `hushkey run` reads the `hushkey:NAME` entries in the folder's `.env` files and agent settings, and asks the helper for a stand-in for each. A stand-in has the key's beginning and length, and random text for the rest.
+2. The helper opens a port on `127.0.0.1` for this run only. It serves two ways in: an address for each key, such as `OPENAI_BASE_URL`, and an HTTPS proxy with a certificate that only this command trusts. `gh` accepts neither and gets a local socket.
+3. For each connection, the helper asks Windows which process is at the other end, and whether it belongs to this run. Everything a run starts is held in one job object.
+4. The helper swaps the stand-in for the key only if the site, the place in the request (such as `Authorization: Bearer`), and the method are the ones the key is set to. Anything else is refused or passes unchanged, with the stand-in in it.
+5. The reply streams back. If the key appears in it, the stand-in takes its place, also when it is split over two chunks or compressed.
+6. When the command ends, the port closes and the stand-ins are dead.
+
+## The vault
+
+`~\.hushkey\vault.json` holds names, sites, and rules in plain text, and each key encrypted with AES-256-GCM. A key is bound to its name, its sites, and its rules. Change any of them in the file and the key no longer opens.
+
+The vault's own key is protected by your Windows account. With Windows Hello it is also wrapped by a key that Windows opens only after your PIN, face, or fingerprint. Without Hello, a program that runs as you can open the vault file itself, and `hushkey prove` says so.
+
+## The window
+
+The helper takes every name in the window from Windows: the program, its signer, its arguments, its folder. The program that asks supplies none of them. Arguments are cleaned of secrets and of characters that could change how the text looks.
+
+You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. A program cannot make it up.
+
+## Choices and what they cost
+
+| Choice | Instead of | Cost |
+|---|---|---|
+| Swap keys on the way out | Filling variables with the real key, as the old version did | A program that needs the key itself, such as a database client, gets it handed over |
+| Ask at the first use | Asking when the command starts | The first request waits for you |
+| One program, no service | A Windows service with its own account | Needs no administrator. An administrator can still get in |
+| Change bytes in your files where they stand | Parsing and writing the file again | More code in `scan`. Your comments, order, and line endings stay |
+| Drop everything when the helper ends | Remembering runs | After `hushkey lock`, start the agent again |
+
+## Where things are
+
+| Folder or file | What is in it |
+|---|---|
+| `src/run.rs`, `src/start.rs` | The command, and how it reaches the helper |
+| `src/helper.rs`, `src/session.rs` | The helper, and one run inside it |
+| `src/gate.rs`, `src/swap.rs`, `src/cert.rs` | Requests, the swap, and the certificate of a run |
+| `src/vault.rs`, `src/hello.rs` | The vault, and Windows Hello |
+| `src/ask.rs`, `src/who.rs`, `src/window/` | Questions, who asks, and the window |
+| `src/scan/`, `providers.toml` | Finding and moving keys, and the known services |
+| `src/prove.rs` | The hostile program |
+| `tests/core.rs` | Every promise above, as a check that fails without its protection |
