@@ -39,7 +39,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "run",
-        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env files and in your agent settings works\n  for the command, until it ends. The project is the folder with .git, or this\n  folder if there is none. A password whose .env file is in a folder below does not:\n  start the program that needs it in that folder. --with adds a key that no file\n  names. An agent's own sign-in key, such as ANTHROPIC_API_KEY for claude, is left\n  out unless you add it.\n\n  Ends with the code of the command. If that did not start, it is 77 because you\n  said no, 75 because nobody answered, or 1 for anything else.",
+        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env and settings files, and in the settings\n  of the agent you start, works for the command until it ends. The project is the\n  folder with .git, or this folder if there is none. A password whose .env file\n  is in a folder below does not: start the program that needs it in that folder.\n  --with adds a key that no file names. An agent's own sign-in key, such as\n  ANTHROPIC_API_KEY for claude, goes only to what the agent starts, unless you add\n  it.\n\n  Ends with the code of the command. If that did not start, it is 77 because you\n  said no, 75 because nobody answered, or 1 for anything else.",
     ),
     (
         "add",
