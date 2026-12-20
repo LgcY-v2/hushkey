@@ -33,6 +33,8 @@ pub enum Standing {
 #[serde(rename_all = "kebab-case")]
 pub enum Answer {
     No,
+    /// The request had expired, so there was nothing left to refuse.
+    Dismiss,
     Once,
     Project,
 }
@@ -201,6 +203,7 @@ impl Sheet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     No,
+    Dismiss,
     Once,
     Project,
     Copy,
@@ -249,7 +252,7 @@ impl Frame {
             Sheet::Ask(q) => {
                 let direct = q.standing == Standing::HandedOver;
                 let mut choices = vec![if self.expired {
-                    (No, "Dismiss", "leave access unchanged".into())
+                    (Dismiss, "Dismiss", "leave access unchanged".into())
                 } else {
                     (
                         No,

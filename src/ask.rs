@@ -390,6 +390,10 @@ impl Desk {
             self.note("no", question);
             return Err(said_no(question));
         }
+        if answer == Answer::Dismiss {
+            self.note("dismissed", question);
+            return Err(closed());
+        }
         let mut vault = lock(&self.vault);
         let mut open = || -> Result<_, Fail> {
             if project {

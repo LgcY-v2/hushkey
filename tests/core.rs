@@ -158,6 +158,7 @@ tests! {
     this_project_is_remembered_for_the_same_program_and_folder
     two_noes_are_enough_for_ten_minutes
     an_answer_that_comes_late_counts_for_the_next_try
+    dismissing_an_old_question_is_no_answer
     a_run_that_ends_takes_its_question_with_it
     a_key_marked_every_time_asks_every_time
     a_key_that_is_handed_over_needs_a_yes_first
@@ -693,6 +694,20 @@ fn an_answer_that_comes_late_counts_for_the_next_try() {
     bench.person.says(Answer::No);
     let seen = bench.simple(json!([get("/v1/json")]));
     assert_eq!((status(&seen[0]), bench.person.times()), (200, 1));
+}
+
+/// The button says "leave access unchanged".
+fn dismissing_an_old_question_is_no_answer() {
+    let bench = Bench::new();
+    for times in 1..4 {
+        bench.person.says(Answer::Dismiss);
+        let seen = bench.simple(json!([get("/v1/json")]));
+        assert_eq!((status(&seen[0]), bench.person.times()), (403, times));
+        assert!(!body(&seen[0]).contains("said no"), "{seen:?}");
+    }
+    bench.person.says(Answer::Once);
+    let seen = bench.simple(json!([get("/v1/json")]));
+    assert_eq!((status(&seen[0]), bench.person.times()), (200, 4));
 }
 
 fn a_run_that_ends_takes_its_question_with_it() {

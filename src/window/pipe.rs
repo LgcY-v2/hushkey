@@ -280,6 +280,7 @@ pub fn serve() -> i32 {
                     | Action::Restore
                     | Action::Account => Answer::Once,
                     Action::Project => Answer::Project,
+                    Action::Dismiss => Answer::Dismiss,
                     _ => Answer::No,
                 };
                 serde_json::to_writer(&mut *reply, &answer).ok()?;

@@ -245,10 +245,10 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
     if !moved.variables.is_empty() {
         println!(
             "  {} {}",
-            careful("Restart programs that are open, they still have the old value of:"),
+            careful("Programs and terminals that are open now still have the old value of:"),
             moved.variables.join(", ")
         );
-        println!("  {}\n", quiet("Here, hushkey run takes care of it."));
+        println!("  Close them, this terminal too, and open them again.\n");
     }
 
     let named = |test: fn(&Kind) -> bool| -> Vec<&str> {

@@ -549,7 +549,7 @@ fn route(
         y += line.h;
     }
     let hint = match f.result {
-        Some(Action::No) if f.expired => "Dismissed. Access has not changed.",
+        Some(Action::Dismiss) => "Dismissed. Access has not changed.",
         Some(Action::No) => "Refused. Nothing was sent.",
         Some(Action::Project) => "Approved for this folder.",
         Some(_) if hello => "Approved once. Windows Hello is next.",

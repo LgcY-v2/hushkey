@@ -318,9 +318,16 @@ impl<'a> Open<'a> {
                 None
             }
             (Sheet::Ask(question), _) => {
+                let expired = self.control.frame.expired;
+                let action = match action {
+                    // Esc, and a No that came just too late.
+                    Action::No if expired => Action::Dismiss,
+                    action => action,
+                };
                 let offered = match action {
                     Action::No => true,
-                    Action::Once => !self.control.frame.expired,
+                    Action::Dismiss => expired,
+                    Action::Once => !expired,
                     Action::Project => question.project(),
                     _ => false,
                 };
@@ -357,7 +364,7 @@ impl<'a> Open<'a> {
         let frame = &mut self.control.frame;
         frame.result = Some(action);
         frame.notice = "";
-        if action != Action::No {
+        if !matches!(action, Action::No | Action::Dismiss) {
             frame.pressed = Some(action);
             frame.progress = 1.;
         }
