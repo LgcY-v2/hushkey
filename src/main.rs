@@ -171,7 +171,7 @@ fn parts() -> Result<Parts, Fail> {
     Ok(Parts {
         home: start::home()?,
         roads: Roads::real()?,
-        person: Arc::new(AtThisPc),
+        person: Arc::new(AtThisPc::default()),
         rule: |name, value| providers::find(name, value).map(|p| p.rule(name)),
     })
 }

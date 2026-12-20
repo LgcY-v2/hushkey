@@ -120,7 +120,7 @@ struct Yes;
 impl Person for Yes {
     /// Starts the window as the product does. `play_window` takes its part.
     fn ask(&self, question: &Question, stop: &Stop) -> Answer {
-        AtThisPc.ask(question, stop)
+        AtThisPc::default().ask(question, stop)
     }
     fn account_only(&self) -> bool {
         true
@@ -204,6 +204,8 @@ pub fn play_window() -> i32 {
     std::io::stdin().read_line(&mut line).unwrap();
     let sheet: Sheet = serde_json::from_str(&line).unwrap();
     let Sheet::Ask(question) = &sheet else {
+        // Nobody is there to answer.
+        until(PATIENCE, || false);
         return 1;
     };
     let folder = PathBuf::from(&question.folder);

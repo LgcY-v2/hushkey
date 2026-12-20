@@ -3,9 +3,11 @@
 
 mod bench;
 
+use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Stdio, exit};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,7 @@ use bench::real::{
     run_ordinary, windows_of,
 };
 use bench::*;
+use hushkey::ask::{AtThisPc, Person, Stop};
 use hushkey::harden::{Together, as_ordinary, is_administrator, protect_own, start_ordinary};
 use hushkey::helper::{Order, Reply, send};
 use hushkey::roads::Roads;
@@ -193,6 +196,8 @@ tests! {
     two_helpers_never_run_at_once
     windows_starts_the_helper_and_nobody_gets_in
     an_ordinary_copy_has_no_administrator_rights
+    a_window_closes_when_nobody_needs_its_answer
+    a_command_that_is_gone_closes_its_window
     prove_stops_every_attempt
     a_helper_that_fails_leaves_nothing_behind
     a_helper_that_was_not_closed_at_birth_refuses
@@ -1629,6 +1634,48 @@ fn an_ordinary_copy_has_no_administrator_rights() {
     let ordinary = as_ordinary(own).unwrap();
     assert_eq!(ordinary.is_empty(), is_administrator(), "{ordinary:?}");
     assert!(own().contains(&"read memory"), "only for a moment");
+}
+
+fn a_window_closes_when_nobody_needs_its_answer() {
+    let opens: [fn(&dyn Person) -> bool; 3] = [
+        |person| person.type_in("TEST").is_some(),
+        |person| person.may_export("TEST", true),
+        |person| person.may_delete("TEST", false),
+    ];
+    for open in opens {
+        let stop = Arc::new(Stop::default());
+        let person = AtThisPc::default().until(&stop).unwrap();
+        let window = std::thread::spawn(move || open(&*person));
+        std::thread::sleep(SECOND);
+        assert!(!window.is_finished(), "it waits for the person");
+        stop.set();
+        let begin = Instant::now();
+        assert!(!window.join().unwrap());
+        assert!(begin.elapsed() < Duration::from_secs(10));
+    }
+}
+
+/// Its window has nobody to answer to, and the vault waits for no one.
+fn a_command_that_is_gone_closes_its_window() {
+    let bench = Bench::new();
+    let order = Order::Add {
+        name: "NEW".into(),
+        value: None,
+        random: false,
+        rule: None,
+        provider: None,
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let message = serde_json::json!({ "version": version, "order": order });
+    let mut terminal = hushkey::start::connect(&bench.pipe).unwrap();
+    writeln!(terminal, "{message}").unwrap();
+    let is_open = || bench.person.typing.load(Ordering::SeqCst) == 1;
+    assert!(until(Duration::from_secs(10), is_open));
+    let begin = Instant::now();
+    drop(terminal);
+    bench.order(Order::LastChange).unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(10));
+    assert!(!is_open());
 }
 
 fn prove_stops_every_attempt() {

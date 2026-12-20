@@ -27,6 +27,7 @@ use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 /// A program without a window, also when the tests run without a console.
 pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -120,6 +121,9 @@ pub struct Someone {
     pub is_slow: AtomicBool,
     /// Says yes to every change of a key.
     pub lets_change: AtomicBool,
+    /// Windows for a new key that are open, until `stop` closes them.
+    pub typing: AtomicUsize,
+    stop: Mutex<Arc<Stop>>,
     /// What someone else writes to a file while a question is open.
     pub meanwhile: Mutex<Option<(PathBuf, Vec<u8>)>>,
 }
@@ -179,6 +183,17 @@ impl Person for Someone {
             true => Err("Windows Hello was canceled.".into()),
             false => Ok(self.kept.lock().unwrap()[name].clone()),
         }
+    }
+    fn type_in(&self, _: &str) -> Option<Zeroizing<String>> {
+        let stop = self.stop.lock().unwrap().clone();
+        self.typing.fetch_add(1, Ordering::SeqCst);
+        until(Duration::from_secs(30), || stop.is_set());
+        self.typing.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+    fn until(&self, stop: &Arc<Stop>) -> Option<Arc<dyn Person>> {
+        *self.stop.lock().unwrap() = stop.clone();
+        None
     }
     fn may_export(&self, _: &str, _: bool) -> bool {
         self.export

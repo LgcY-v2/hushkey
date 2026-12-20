@@ -41,7 +41,7 @@ Undo writes a key only where the file still means the same afterwards. A passwor
 
 ## The window
 
-The helper asks Windows which program made the request, who signed it, and what its arguments are. The program that asks supplies none of them. The folder is the one `hushkey run` was started in. For a key that is handed over, the program is the one `hushkey run` is about to start, because nothing has asked yet. Arguments are cleaned of secrets and of characters that could change how the text looks.
+The helper asks Windows which program made the request, who signed it, and what its arguments are. The program that asks supplies none of them. The folder is the one `hushkey run` was started in. For a key that is handed over, the program is the one `hushkey run` is about to start, because nothing has asked yet. Arguments are cleaned of secrets and of characters that could change how the text looks. A window closes when the command that needs it is gone, for example because you closed the terminal.
 
 You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. A program cannot make it up.
 

@@ -65,15 +65,21 @@ pub trait Person: Send + Sync {
     fn may_put_back(&self, _change: &Change) -> bool {
         false
     }
+    /// The same person, for one command. When `stop` is set, its windows close. None
+    /// if this person has no windows.
+    fn until(&self, _stop: &Arc<Stop>) -> Option<Arc<dyn Person>> {
+        None
+    }
 }
 
 /// The person in front of this PC. The window under a Windows Hello prompt stays
 /// for as long as the prompt does.
-pub struct AtThisPc;
+#[derive(Default)]
+pub struct AtThisPc(Arc<Stop>);
 
 impl Person for AtThisPc {
     fn ask(&self, question: &Question, stop: &Stop) -> Answer {
-        window::show_until(question.clone(), || stop.is_set())
+        window::show(question.clone(), stop)
     }
     fn has_hello(&self) -> bool {
         hello::ready()
@@ -85,25 +91,28 @@ impl Person for AtThisPc {
         hello::unwrap(name, wrapped, why, Front::new().window())
     }
     fn keeps_recovery_code(&self, code: &str) -> bool {
-        window::recovery(code)
+        window::recovery(code, &self.0)
     }
     fn account_only(&self) -> bool {
-        window::account_only()
+        window::account_only(&self.0)
     }
     fn type_in(&self, name: &str) -> Option<Zeroizing<String>> {
-        window::add(name)
+        window::add(name, &self.0)
     }
     fn type_code(&self) -> Option<Zeroizing<String>> {
-        window::code()
+        window::code(&self.0)
     }
     fn may_export(&self, name: &str, then_hello: bool) -> bool {
-        window::export(name, then_hello)
+        window::export(name, then_hello, &self.0)
     }
     fn may_delete(&self, name: &str, by_new: bool) -> bool {
-        window::delete(name, by_new)
+        window::delete(name, by_new, &self.0)
     }
     fn may_put_back(&self, change: &Change) -> bool {
-        window::undo(&change.files)
+        window::undo(&change.files, &self.0)
+    }
+    fn until(&self, stop: &Arc<Stop>) -> Option<Arc<dyn Person>> {
+        Some(Arc::new(Self(stop.clone())))
     }
 }
 
@@ -227,6 +236,12 @@ impl Desk {
             changes: broadcast::Sender::new(16),
             log: Mutex::default(),
         })
+    }
+
+    /// The person, for as long as `stop` is not set.
+    pub fn person_until(&self, stop: &Arc<Stop>) -> Arc<dyn Person> {
+        let person = self.person.until(stop);
+        person.unwrap_or_else(|| self.person.clone())
     }
 
     pub fn slot(&self, key: &str, host: &str, rule: &Rule) -> Arc<Slot> {

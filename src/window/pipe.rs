@@ -1,5 +1,6 @@
 //! Only the child ends of two anonymous pipes cross CreateProcess.
 use super::model::*;
+use crate::ask::Stop;
 use crate::harden;
 use std::{
     fs::File,
@@ -93,8 +94,10 @@ fn line(reader: impl Read) -> Option<Bytes> {
     None
 }
 
-fn exchange(sheet: &Sheet, cancelled: &dyn Fn() -> bool) -> Option<Bytes> {
-    if !sheet.valid() || cancelled() {
+/// The window closes as soon as nobody needs its answer, such as after the terminal
+/// was closed. Nobody has to be at the PC for that.
+fn exchange(sheet: &Sheet, stop: &Stop) -> Option<Bytes> {
+    if !sheet.valid() || stop.is_set() {
         return None;
     }
     let mut data = Bytes::new(Vec::with_capacity(LIMIT));
@@ -106,32 +109,21 @@ fn exchange(sheet: &Sheet, cancelled: &dyn Fn() -> bool) -> Option<Bytes> {
     let mut child = Child::start().ok()?;
     child.send.write_all(&data).ok()?;
     drop(data);
-    // An approval is a single short enum. It fits in the pipe without a reader.
-    // Other sheets can return much more data, so drain those as they arrive.
-    if matches!(sheet, Sheet::Ask(_)) {
-        loop {
-            if cancelled() {
-                return None;
-            }
-            match unsafe { WaitForSingleObject(handle(&child.process), 100) } {
-                WAIT_OBJECT_0 => break,
-                WAIT_TIMEOUT => continue,
-                _ => return None,
-            }
+    // The pipe holds the longest answer without a reader.
+    while unsafe { WaitForSingleObject(handle(&child.process), 100) } == WAIT_TIMEOUT {
+        if stop.is_set() {
+            return None;
         }
     }
     let response = line(&mut child.receive)?;
-    if child.finish().ok()? != 0 || child.receive.read(&mut [0]).ok()? != 0 || cancelled() {
+    if child.finish().ok()? != 0 || child.receive.read(&mut [0]).ok()? != 0 || stop.is_set() {
         return None;
     }
     Some(response)
 }
 
-fn answer(sheet: Sheet) -> Answer {
-    decide(sheet, &|| false)
-}
-fn decide(sheet: Sheet, cancelled: &dyn Fn() -> bool) -> Answer {
-    let a = exchange(&sheet, cancelled)
+fn answer(sheet: Sheet, stop: &Stop) -> Answer {
+    let a = exchange(&sheet, stop)
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Answer::No);
     if a == Answer::Project && !matches!(&sheet, Sheet::Ask(q) if q.project()) {
@@ -139,46 +131,42 @@ fn decide(sheet: Sheet, cancelled: &dyn Fn() -> bool) -> Answer {
     }
     a
 }
-pub fn show(question: Question) -> Answer {
-    answer(Sheet::Ask(question))
+pub fn show(question: Question, stop: &Stop) -> Answer {
+    answer(Sheet::Ask(question), stop)
 }
-/// Close the window if its run is gone, even if nobody is at the PC.
-pub fn show_until(question: Question, cancelled: impl Fn() -> bool) -> Answer {
-    decide(Sheet::Ask(question), &cancelled)
+pub fn recovery(code: &str, stop: &Stop) -> bool {
+    let recovery = code.into();
+    answer(Sheet::Recovery { recovery }, stop) == Answer::Once
 }
-pub fn recovery(code: &str) -> bool {
-    answer(Sheet::Recovery {
-        recovery: code.into(),
-    }) == Answer::Once
+pub fn account_only(stop: &Stop) -> bool {
+    answer(Sheet::Account { account_only: true }, stop) == Answer::Once
 }
-pub fn account_only() -> bool {
-    answer(Sheet::Account { account_only: true }) == Answer::Once
+pub fn undo(files: &[String], stop: &Stop) -> bool {
+    let undo = files.to_vec();
+    answer(Sheet::Undo { undo }, stop) == Answer::Once
 }
-pub fn undo(files: &[String]) -> bool {
-    answer(Sheet::Undo {
-        undo: files.to_vec(),
-    }) == Answer::Once
-}
-pub fn export(name: &str, then_hello: bool) -> bool {
-    answer(Sheet::Export {
+pub fn export(name: &str, then_hello: bool, stop: &Stop) -> bool {
+    let sheet = Sheet::Export {
         export: name.into(),
         then_hello,
-    }) == Answer::Once
+    };
+    answer(sheet, stop) == Answer::Once
 }
-pub fn delete(name: &str, by_new: bool) -> bool {
-    answer(Sheet::Delete {
+pub fn delete(name: &str, by_new: bool, stop: &Stop) -> bool {
+    let sheet = Sheet::Delete {
         delete: name.into(),
         by_new,
-    }) == Answer::Once
+    };
+    answer(sheet, stop) == Answer::Once
 }
-pub fn add(name: &str) -> Option<Zeroizing<String>> {
-    typed(&Sheet::Add { add: name.into() })
+pub fn add(name: &str, stop: &Stop) -> Option<Zeroizing<String>> {
+    typed(&Sheet::Add { add: name.into() }, stop)
 }
-pub fn code() -> Option<Zeroizing<String>> {
-    typed(&Sheet::Code { enter_code: true })
+pub fn code(stop: &Stop) -> Option<Zeroizing<String>> {
+    typed(&Sheet::Code { enter_code: true }, stop)
 }
-fn typed(sheet: &Sheet) -> Option<Zeroizing<String>> {
-    let reply = exchange(sheet, &|| false)?;
+fn typed(sheet: &Sheet, stop: &Stop) -> Option<Zeroizing<String>> {
+    let reply = exchange(sheet, stop)?;
     let value = Zeroizing::new(serde_json::from_slice::<(String,)>(&reply).ok()?.0);
     (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
 }
@@ -290,6 +278,8 @@ pub fn serve() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
     #[test]
     fn rejects_partial_second_or_oversized_lines() {
         for value in [
@@ -329,27 +319,6 @@ mod tests {
         assert!(text.ends_with("\"no\"\n"), "{text}");
     }
     #[test]
-    fn run_ending_cancels_a_pending_question() {
-        let q = Question {
-            asker: None,
-            signer: None,
-            program: "python".into(),
-            key: "TEST".into(),
-            host: "api.example.com".into(),
-            args: "test.py".into(),
-            folder: "storefront".into(),
-            standing: Standing::StandIn,
-            waiting: 0,
-        };
-        let calls = std::cell::Cell::new(0);
-        let answer = show_until(q, || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        });
-        assert!(calls.get() >= 2);
-        assert_eq!(answer, Answer::No);
-    }
-    #[test]
     fn extra_data_or_disconnected_helper_cancels() {
         let (reader, mut writer) = harden::pipe().unwrap();
         assert!(connected(handle(&reader)));
@@ -358,5 +327,18 @@ mod tests {
         let (r, w) = harden::pipe().unwrap();
         drop(w);
         assert!(!connected(handle(&r)));
+    }
+    #[test]
+    fn the_longest_answer_fits_into_the_pipe() {
+        let (mut reader, mut writer) = harden::pipe().unwrap();
+        let answer = std::thread::spawn(move || writer.write_all(&[b'a'; LIMIT]).unwrap());
+        let begin = Instant::now();
+        while !answer.is_finished() {
+            assert!(begin.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        assert_eq!(read.len(), LIMIT);
     }
 }

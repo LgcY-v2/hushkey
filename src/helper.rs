@@ -297,9 +297,19 @@ impl Office {
                 Reply::Done
             }
             Ok(order) => {
-                let office = self.clone();
-                let done = tokio::task::spawn_blocking(move || office.other(order)).await?;
-                done.unwrap_or_else(|error| Reply::Error(error.to_string()))
+                let stop = Arc::default();
+                let (office, person) = (self.clone(), self.desk.person_until(&stop));
+                let work = move || office.other(order, &*person);
+                tokio::select! {
+                    done = tokio::task::spawn_blocking(work) => {
+                        done?.unwrap_or_else(|error| Reply::Error(error.to_string()))
+                    }
+                    // The vault is busy until its window is closed, too.
+                    _ = read.read_u8() => {
+                        stop.set();
+                        return Ok(());
+                    }
+                }
             }
         };
         let mut line = Zeroizing::new(serde_json::to_vec(&reply)?);
@@ -330,9 +340,8 @@ impl Office {
     }
 
     /// Every order that is not a run.
-    fn other(&self, order: Order) -> Result<Reply, Fail> {
+    fn other(&self, order: Order, person: &dyn Person) -> Result<Reply, Fail> {
         let desk = &self.desk;
-        let person = &*desk.person;
         let closed = || Fail::from("Nothing was changed, because the window was closed.");
         let _editing = match order {
             Order::Add { .. } | Order::Forget { .. } | Order::Import { .. } => {
