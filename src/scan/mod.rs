@@ -95,7 +95,7 @@ pub enum Format {
     Env,
     Json,
     Toml,
-    /// A backup an agent keeps. Only keys found elsewhere are looked for.
+    /// A backup an agent keeps. A key can stand anywhere in its text.
     Copy,
 }
 
@@ -576,7 +576,8 @@ impl Scan {
         self.places.push(place);
     }
 
-    /// Looks in a backup for the keys of the real files, and for those that only it has.
+    /// Looks in a backup for the keys in its settings, and then anywhere in it for those
+    /// and for the keys of the real files.
     fn copy(&mut self, pc: &Pc, path: PathBuf) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -586,30 +587,41 @@ impl Scan {
             }
         };
         let label = format!("Claude Code backup  {}", pc.short(&path));
-        let text = Zeroizing::new(text);
-        // What the settings would show if they were still like this.
-        let mut old = Scan::default();
         let source = Source::File {
             path: path.clone(),
-            format: Format::Json,
+            format: Format::Copy,
         };
-        if let Ok(reading) = source.reading(&text) {
-            let place = Place::new(
-                Group::Agents,
-                label.clone(),
-                source,
-                text.to_string(),
-                reading,
-            );
-            old.place(place, Some("Claude Code"), &[]);
+        let new = |reading| {
+            let (label, source) = (label.clone(), source.clone());
+            Place::new(Group::Agents, label, source, text.clone(), reading)
+        };
+        let mut settings = Scan::default();
+        match slots::json(&text) {
+            Ok(reading) => settings.place(new(reading), Some("Claude Code"), &[]),
+            Err(error) => self.unread.push((path, cannot_read(error))),
+        }
+        let mut place = new(Reading::default());
+        place.found = settings.places.into_iter().flat_map(|p| p.found).collect();
+        for found in &mut place.found {
+            // Nothing starts from a backup, so nothing goes in front of its servers.
+            (found.row, found.server) = (0, None);
         }
         let mut known = BTreeMap::new();
-        for found in self.places.iter().chain(&old.places).flat_map(|p| &p.found) {
+        let all = self.places.iter().flat_map(|place| &place.found);
+        for found in all.chain(&place.found) {
             known.entry(found.secret.as_str()).or_insert(found);
         }
         // `12345678` can stand there as a number, and a reference cannot.
         known.retain(|secret, _| secret.parse::<f64>().is_err());
-        let mut found: Vec<Found> = known
+        let found = place.found.iter().map(|found| found.at.clone());
+        let references = references(&text).into_iter().map(|(_, at)| at);
+        let taken: Vec<_> = found.chain(references).collect();
+        // A password can be the same word as the name of a field.
+        let is_name = |at: &Range<usize>| {
+            let rest = text[at.end..].strip_prefix('"').map(str::trim_start);
+            text[..at.start].ends_with('"') && rest.is_some_and(|rest| rest.starts_with(':'))
+        };
+        let mut copies: Vec<Found> = known
             .iter()
             .flat_map(|(secret, first)| {
                 let all: Vec<_> = whole(&text, &Spelling::WholeFile.spell(secret)).collect();
@@ -624,33 +636,25 @@ impl Scan {
                     server: None,
                 })
             })
+            .filter(|copy| !is_name(&copy.at) && is_free(&copy.at, &taken))
             .collect();
         // A longer value can include a shorter one. Each byte belongs to
         // at most one match, with the longest prefix taking precedence.
-        found.sort_by_key(|f| (f.at.start, std::cmp::Reverse(f.at.end)));
+        copies.sort_by_key(|f| (f.at.start, std::cmp::Reverse(f.at.end)));
         let mut end = 0;
-        found.retain(|f| {
+        copies.retain(|f| {
             if f.at.start < end {
                 return false;
             }
             end = f.at.end;
             true
         });
-        if found.is_empty() {
-            self.others.push((label, text));
+        place.found.extend(copies);
+        if place.found.is_empty() {
+            self.others.push((place.label, place.text));
             return;
         }
-        self.places.push(Place {
-            group: Group::Agents,
-            label,
-            source: Source::File {
-                path,
-                format: Format::Copy,
-            },
-            found,
-            text,
-            reading: Reading::default(),
-        });
+        self.places.push(place);
     }
 
     pub fn keys(&self) -> BTreeSet<&str> {
@@ -694,11 +698,16 @@ fn all_places(value: &str, key: Range<usize>) -> Vec<Range<usize>> {
     // The name of a key in the vault can be the word that is the secret here.
     let taken = references(value).into_iter().map(|(_, at)| at);
     let taken: Vec<_> = taken.chain([key.clone()]).collect();
-    all.retain(|at| taken.iter().all(|t| t.end <= at.start || at.end <= t.start));
+    all.retain(|at| is_free(at, &taken));
     all.push(key);
     all.sort_by_key(|at| at.start);
     all.dedup();
     all
+}
+
+/// Whether a range touches none of these.
+fn is_free(at: &Range<usize>, taken: &[Range<usize>]) -> bool {
+    taken.iter().all(|t| t.end <= at.start || at.end <= t.start)
 }
 
 /// What went wrong, in words for the person.

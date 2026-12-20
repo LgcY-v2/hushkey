@@ -197,41 +197,47 @@ impl ChangedFile {
         values.iter().map(&mut in_value).collect()
     }
 
-    /// Who wrote a reference that stands in the file now. `all` are all of them.
-    fn whose(&self, this: &Reference, all: &[&Reference]) -> Whose {
-        let in_field = |one: &Reference| {
-            let is_in_it = |other: &&Reference| other.is_in_field_of(one);
-            let earlier = self.earlier.iter().filter(is_in_it).count();
-            let ours = self.ours.iter().filter(is_in_it).count();
-            (earlier, ours, all.iter().copied().filter(is_in_it).count())
+    /// Who wrote each reference that stands in the file now. `all` are all of them.
+    ///
+    /// Lines that stand as the move left them come first. A name says whose a changed
+    /// line is only while no name is missing, because a missing one can be any of them.
+    fn whose<'a>(&'a self, all: &'a [&Reference]) -> impl Fn(&Reference) -> Whose + 'a {
+        type Same = fn(&Reference, &Reference) -> bool;
+        let count = move |one: &Reference, is_same: Same| {
+            let before = self.earlier.iter().filter(|other| is_same(other, one));
+            let written = self.ours.iter().filter(|other| is_same(other, one));
+            let now = all.iter().filter(|other| is_same(other, one));
+            (before.count(), written.count(), now.count())
         };
-        // One that is gone can be this one, with another note or another name.
-        let is_gone = |one: &Reference| {
-            let (earlier, ours, now) = in_field(one);
-            let is_fewer = one.is_in_field_of(this) || now < earlier + ours;
-            one.key == this.key && !all.contains(&one) && is_fewer
+        let has_all = |known: &BTreeSet<Reference>, is_same| {
+            known.iter().all(|one| {
+                let (before, written, now) = count(one, is_same);
+                before + written <= now
+            })
         };
-        let (earlier, ours, now) = in_field(this);
-        if ours == 0 && now <= earlier {
-            let is_as_before = self.earlier.contains(this);
-            return match !is_as_before && self.ours.iter().any(is_gone) {
-                true => Whose::Unclear,
-                false => Whose::Earlier,
-            };
-        }
-        let in_line = |other: &&Reference| other.is_in_line_of(this);
-        let before = self.earlier.iter().filter(in_line).count();
-        let written = self.ours.iter().filter(in_line).count();
-        let lines = all.iter().copied().filter(in_line).count();
-        match (before, written) {
-            // The move did not write this line, or not so many of it.
-            (0, _) if lines > written && self.earlier.iter().any(is_gone) => Whose::Unclear,
-            (0, _) => Whose::Ours,
-            (_, 0) if lines <= before => Whose::Earlier,
+        let has_earlier = has_all(&self.earlier, Reference::is_in_line_of);
+        let has_ours = has_all(&self.ours, Reference::is_in_line_of);
+        let has_names = has_all(&self.earlier, Reference::is_in_field_of)
+            && has_all(&self.ours, Reference::is_in_field_of);
+        move |this| match count(this, Reference::is_in_line_of) {
+            (before, written, now) if now == before + written => {
+                match self.earlier.contains(this) {
+                    true => Whose::Earlier,
+                    false => Whose::Ours,
+                }
+            }
+            (before, 0, now) if now < before => Whose::Earlier,
+            (0, written, now) if now < written => Whose::Ours,
             // Lines that are the same. With one more or less, nothing says which is which.
-            _ if lines != before + written => Whose::Unclear,
-            _ if self.earlier.contains(this) => Whose::Earlier,
-            _ => Whose::Ours,
+            (1.., ..) => Whose::Unclear,
+            _ if has_earlier => Whose::Ours,
+            _ => match count(this, Reference::is_in_field_of) {
+                (0, ..) if has_names => Whose::Ours,
+                (before @ 1.., 0, now) if now <= before && (has_names || has_ours) => {
+                    Whose::Earlier
+                }
+                _ => Whose::Unclear,
+            },
         }
     }
 
@@ -260,6 +266,7 @@ impl ChangedFile {
             .map(|value| value.iter().map(|(_, reference)| reference).collect())
             .collect();
         let everywhere = found.concat();
+        let whose = self.whose(&everywhere);
         for (index, found) in found.iter().enumerate() {
             let slot = &all[index].1;
             let mut found = found.iter();
@@ -267,7 +274,7 @@ impl ChangedFile {
             let wanted = replace_names(&slot.value, |at| {
                 let name = &slot.value[at.clone()];
                 let (name, version) = self.names.get_key_value(name)?;
-                match self.whose(found.next()?, &everywhere) {
+                match whose(found.next()?) {
                     Whose::Earlier => return None,
                     Whose::Unclear => {
                         unclear.insert(name);

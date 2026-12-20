@@ -1623,6 +1623,7 @@ fn an_address_with_two_secrets_is_named_and_one_without_is_not() {
             "git+https://KEY:X@x.test/a",
             "git+https://hushkey:REPO:X@x.test/a",
         ),
+        ("HTTPS://KEY:x@x.test/a", "HTTPS://hushkey:REPO:x@x.test/a"),
         (
             "postgres://KEY:x@db/app",
             "postgres://KEY:hushkey:REPO@db/app",
@@ -1636,6 +1637,7 @@ fn an_address_with_two_secrets_is_named_and_one_without_is_not() {
     }
     for address in [
         "https://hushkey:LOGIN@x.test/app".to_owned(),
+        "https://someone:x-oauth-basic@x.test/app".to_owned(),
         "https://x.test/a?page=2&lang=de&password=&token=short".to_owned(),
         format!("https://x.test/a?publicKey={value}&pageToken={value}&monkey={value}"),
         format!("https://x.test/a#b?password=Abc1234&apiKey={value}"),
@@ -2028,6 +2030,63 @@ fn a_key_that_only_a_backup_has_is_found() {
     assert_eq!(found.keys(), [key.as_str(), newer.as_str()].into());
 }
 
+/// A backup is read like settings, whatever its fields are called and however they stand.
+#[test]
+fn a_backup_keeps_its_names_and_says_what_stays() {
+    let run = |text: &str| {
+        let fake = Fake::new();
+        let path = fake.write(".claude.json.backup.1", text);
+        let found = scan(&fake.pc, &fake.pc.home.join("code"));
+        let mut safe = Memory::default();
+        let chosen = |kind: &Kind| !matches!(kind, Kind::SignsIn(_));
+        let moved = move_keys(&found, &mut safe, chosen, 1).unwrap();
+        let now = read(&path);
+        if moved.files > 0 {
+            assert!(undo(&mut safe, |_| ()).unwrap().unwrap().is_all());
+            assert_eq!(read(&path), text);
+        }
+        (found, now)
+    };
+    let env = |fields: &str| format!(r#"{{"env":{{{fields}}}}}"#);
+
+    // The password is the name of its field, and of a reference beside it.
+    let fields = |value: &str| {
+        env(&format!(
+            r#""DB_PASSWORD":"{value}","OLD":"hushkey:DB_PASSWORD""#
+        ))
+    };
+    let (_, now) = run(&fields("DB_PASSWORD"));
+    assert_eq!(now, fields("hushkey:DB_PASSWORD"));
+
+    // An agent signs in with it, so it stays, in any order.
+    let key = random(&["A1b2C3d4E5"], 20);
+    let fields = [
+        format!(r#""OTHER_API_KEY":"{key}""#),
+        format!(r#""ANTHROPIC_AUTH_TOKEN":"{key}""#),
+    ];
+    for fields in [fields.join(","), [&*fields[1], &*fields[0]].join(",")] {
+        let (found, now) = run(&env(&fields));
+        assert_eq!((found.places[0].found.len(), now), (2, env(&fields)));
+    }
+
+    // Short, all digits, or the same word in another place.
+    for password in ["Abc123", "12345678"] {
+        let fields = |value: &str| env(&format!(r#""DB_PASSWORD":"{value}","N":12345678"#));
+        assert_eq!(run(&fields(password)).1, fields("hushkey:DB_PASSWORD"));
+    }
+
+    // What cannot move is named.
+    let (found, _) = run(&env(r#""DB_PASSWORD":"\u0041bcdef123""#));
+    assert!(matches!(found.places[0].found[0].kind, Kind::Stuck(_)));
+    let twice = r#"{"env":{"DB_PASSWORD":"Abcdef123"},"env":{}}"#;
+    for broken in [twice, r#"{"env":{"DB_PASSWORD":"Abcdef123"#] {
+        let (found, now) = run(broken);
+        let mut unread = found.unread.iter();
+        assert!(unread.any(|(path, _)| path.ends_with(".claude.json.backup.1")));
+        assert_eq!(now, broken);
+    }
+}
+
 #[test]
 fn undo_tells_the_references_of_a_changed_backup_apart() {
     let fake = Fake::new();
@@ -2176,15 +2235,13 @@ fn undo_writes_a_key_only_where_the_move_took_one() {
                 };
                 let are_all_there = after[..last].iter().all(|line| looks_like(line, &after));
                 let name = |line: &str| line.split('=').next().unwrap().to_owned();
-                // Names come first: where a name still stands as often as before, the
-                // reference under it is taken for the one it had.
-                let keeps_its_name = |old: &str| {
-                    let then = after.iter().filter(|line| name(line) == name(old)).count();
-                    now.iter()
-                        .filter(|(_, line)| name(line) == name(old))
-                        .count()
-                        >= then
-                };
+                // Two that have each other's names cannot be told from two new notes.
+                let mut names = after.iter().map(|old| {
+                    let then = after.iter().filter(|line| name(line) == name(old));
+                    let now = now.iter().filter(|(_, line)| name(line) == name(old));
+                    (then.count(), now.count())
+                });
+                let has_names = names.all(|(then, now)| then <= now);
                 let is_back = undone.contains("Abcdef123");
                 if are_all_there && now.len() == last && !stay.is_empty() {
                     wrong.push(format!("doubt without a reason, in\n{text}"));
@@ -2193,7 +2250,7 @@ fn undo_writes_a_key_only_where_the_move_took_one() {
                     let is_earlier = looks_like(line, &after[..last]);
                     let is_ours = looks_like(line, &after[last..])
                         || are_all_there && !is_earlier
-                        || keeps_its_name(after[*at]);
+                        || has_names;
                     if *at != last && !is_ours && line != undone {
                         wrong.push(format!("a key in {line}, in\n{text}"));
                     }
