@@ -26,6 +26,8 @@ Windows 11. One file. No account, no server.
 
 A stand-in looks like your key and is worthless. When the agent sends it to the site the key belongs to, Hushkey puts the real key in on the way out. Sent anywhere else, it stays a stand-in. When the command ends, it is dead.
 
+<sub>Recorded on a test PC, with a made-up key and a made-up site that answers as api.openai.com.</sub>
+
 Nothing in the agent or your code changes. Tools read the same variable they always did.
 
 ## Install
