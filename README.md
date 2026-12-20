@@ -105,7 +105,7 @@ Anything you can start from a terminal. Your `.env` files and settings keep nami
 | Node, Python, curl, git, `gh` | Nothing to set up |
 | PowerShell, and programs with their own list of certificates | Send the request to the address in `OPENAI_BASE_URL`, or the variable like it for another service |
 
-`cargo test` runs all of these except the two agents against a made-up site. 28 services are known by name, so `scan` knows where their keys may go. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`. To teach it one for everybody, add [a block to `providers.toml`](CONTRIBUTING.md).
+`cargo test` runs all of these except the two agents against a made-up site. The agents were tried by hand on 20 December 2026, with a made-up key and the real address of OpenAI: Claude Code 2.1.353 and Codex 0.179.0, also in its own sandbox. 28 services are known by name, so `scan` knows where their keys may go. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`. To teach it one for everybody, add [a block to `providers.toml`](CONTRIBUTING.md).
 
 ## Hushkey and the others
 
