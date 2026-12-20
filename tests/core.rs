@@ -9,6 +9,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use bench::real::{
+    Real, Watcher, load, plant_libraries, play_helper, play_window, powers, processes, rights_over,
+    windows_of,
+};
 use bench::*;
 use hushkey::helper::{Order, Reply};
 use hushkey::run::{NotAllowed, run};
@@ -39,6 +43,14 @@ fn main() {
         ["cat"] => {
             std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
         }
+        ["start", arguments] => {
+            hushkey::start::start(arguments).unwrap();
+            // The helper copies this process's token, so it stays until told.
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+        }
+        ["hatch", waiting, ..] => hushkey::start::hatch(waiting, &args[2..]).unwrap(),
+        ["window"] => exit(play_window()),
+        ["helper", folder, pipe, how] => exit(play_helper(folder, pipe, how)),
         ["order", pipe] => match hushkey::helper::ask(pipe, Order::LastChange) {
             Ok(_) => println!("answered"),
             Err(error) => println!("{error}"),
@@ -102,6 +114,10 @@ tests! {
     ending_hushkey_ends_the_command
     only_hushkey_talks_to_the_helper
     two_helpers_never_run_at_once
+    windows_starts_the_helper_and_nobody_gets_in
+    a_helper_that_fails_leaves_nothing_behind
+    a_helper_that_was_not_closed_at_birth_refuses
+    libraries_beside_the_exe_are_ignored
     lock_ends_every_run
     orders_for_scan_and_undo
     a_vault_changed_by_someone_else_sends_nothing
@@ -452,6 +468,14 @@ fn the_question_shows_what_windows_sees() {
     assert_eq!(question.standing, Standing::StandIn);
     assert!(question.args.starts_with("agent ") && question.args.contains("/v1/json"));
     assert!(!question.args.contains("abcdef1234"), "{}", question.args);
+    // The window names the program it would remember, not only the one that asks.
+    let steps = json!([get("/v1/json")]).to_string();
+    let command = ["cmd", "/c", me_text(), "agent", &steps];
+    let output = bench.command(&folder, &[], &command).output().unwrap();
+    assert_eq!(status(&seen_first(&output)), 200);
+    let question = bench.person.last();
+    assert_eq!(question.program, me_text());
+    assert_eq!(question.asker.as_deref(), Some("cmd.exe"));
 }
 
 fn this_project_is_remembered_for_the_same_program_and_folder() {
@@ -832,6 +856,97 @@ fn two_helpers_never_run_at_once() {
     assert_eq!(status(&bench.simple(json!([get("/v1/json")]))[0]), 200);
 }
 
+fn windows_starts_the_helper_and_nobody_gets_in() {
+    let mut bench = Bench::with(false);
+    let watcher = Watcher::start();
+    let mut open = quiet(me());
+    let open = open.arg("cat").stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut open = open.spawn().unwrap();
+    let real = Real::start(&bench, &bench.pipe.replace("test", "real"), "serve");
+
+    // A run with the real thing behind it.
+    bench.helper = None;
+    bench.pipe.clone_from(&real.pipe);
+    let open_pipe = |pipe: &str| std::fs::File::options().read(true).write(true).open(pipe);
+    let listens = || open_pipe(&real.pipe).is_ok();
+    assert!(until(20 * SECOND, listens), "{}", real.note("error"));
+    bench.add("OPENAI_API_KEY", OPENAI, openai());
+    assert_eq!(status(&bench.simple(json!([get("/v1/json")]))[0]), 200);
+    assert_eq!(bench.arrived()[0]["key"], "real");
+    let check = |pipe: &str| hushkey::start::check_server(&open_pipe(pipe).unwrap());
+    check(&real.pipe).expect("it is hushkey, and closed");
+
+    // Another program in its place would be told new keys.
+    let other = Bench::with(false);
+    let error = check(&other.pipe).unwrap_err();
+    assert!(error.to_string().contains("Another program answers"));
+
+    let seen = watcher.end();
+    assert!(seen[&open.id()].rights.contains("read memory"), "it works");
+    let window = std::fs::read_to_string(bench.temp.0.join("shop/window-id")).unwrap();
+    for id in [real.id, window.parse().unwrap()] {
+        let seen = &seen[&id];
+        assert!(seen.tries > 5, "{} tries", seen.tries);
+        assert!(seen.rights.is_empty(), "{:?}", seen.rights);
+    }
+    println!(
+        "       the watcher tried the helper {} times",
+        seen[&real.id].tries
+    );
+    let threads = &processes()[&real.id];
+    assert!(threads.len() > 2 && rights_over(real.id, threads).is_empty());
+    open.kill().unwrap();
+    open.wait().unwrap();
+
+    // Nothing on the screen, and no way in through a library.
+    assert_eq!(
+        (windows_of(real.id), real.note("console").as_str()),
+        (0, "0")
+    );
+    let unsigned = real.folder.join("unsigned.dll");
+    assert_eq!(load(&unsigned), 0, "an ordinary program loads it");
+    assert_eq!(real.note("library"), "577", "Windows says: not signed");
+    assert_eq!(real.note("extension-points"), "1");
+    // It can do what any program of this user can, and so can its window.
+    let ordinary = powers(&bench.temp.0);
+    assert!(ordinary.contains("vault Ok"));
+    assert_eq!(real.note("powers"), ordinary);
+    let window = std::fs::read_to_string(bench.temp.0.join("shop/window")).unwrap();
+    assert_eq!(window, format!("{ordinary}\ndrawn Ok(())\nrights []"));
+
+    let second = Real::start(&bench, &real.pipe, "serve");
+    assert_eq!(second.exit_code(), Some(1));
+    assert!(second.note("error").contains("could not listen"));
+    assert!(matches!(bench.order(Order::Lock), Ok(Reply::Done)));
+    assert_eq!(real.exit_code(), Some(0));
+}
+
+fn a_helper_that_fails_leaves_nothing_behind() {
+    let bench = Bench::with(false);
+    let real = Real::start(&bench, &bench.pipe, "panic");
+    assert_eq!(real.exit_code(), Some(hushkey::harden::PANICKED));
+}
+
+fn a_helper_that_was_not_closed_at_birth_refuses() {
+    let bench = Bench::with(false);
+    let folder = bench.temp.0.to_str().unwrap();
+    let pipe = bench.pipe.replace("test", "open");
+    let mut helper = quiet(me());
+    let helper = helper.args(["helper", folder, &pipe, "serve"]).output();
+    assert_eq!(helper.unwrap().status.code(), Some(1));
+    let error = std::fs::read_to_string(bench.temp.0.join("error")).unwrap();
+    assert!(error.contains("Windows starts the helper by itself"));
+}
+
+fn libraries_beside_the_exe_are_ignored() {
+    let temp = Temp::new();
+    let exe = temp.0.join("hushkey.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_hushkey"), &exe).unwrap();
+    assert!(plant_libraries(&exe) > 10);
+    let output = quiet(&exe).arg("--version").output().unwrap();
+    assert!(text(&output.stdout).starts_with("hushkey "), "{output:?}");
+}
+
 fn lock_ends_every_run() {
     let mut bench = Bench::new();
     let (ready, go) = (bench.temp.0.join("ready"), bench.temp.0.join("go"));
@@ -914,6 +1029,24 @@ fn orders_for_scan_and_undo() {
     bench.order(random).unwrap();
     let file = hushkey::vault::File::read(&bench.home).unwrap().unwrap();
     assert_eq!(file.keys["PEPPER"].length, 40);
+
+    // A key forgotten since the change does not keep the others from going back.
+    assert_eq!(put("GITHUB", GITHUB), "GITHUB");
+    let change = Change {
+        names: vec![name(), "GITHUB".into()],
+        files: vec!["C:\\shop\\.env".into()],
+        details: "{}".into(),
+    };
+    bench.order(Order::Remember { change }).unwrap();
+    bench.order(Order::Forget { name: name() }).unwrap();
+    bench.person.says(Answer::Once);
+    match bench.order(Order::GiveBack).unwrap() {
+        Reply::Secrets(keys) => {
+            assert_eq!(keys.len(), 1);
+            assert_eq!((keys[0].0.as_str(), keys[0].1.as_str()), ("GITHUB", GITHUB));
+        }
+        _ => panic!("no keys"),
+    }
 
     let closed = Bench::new();
     assert!(matches!(

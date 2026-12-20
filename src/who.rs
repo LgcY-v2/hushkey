@@ -59,7 +59,7 @@ impl Process {
         Some(Self { id, handle })
     }
 
-    fn raw(&self) -> HANDLE {
+    pub fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
     }
 
@@ -213,14 +213,6 @@ pub fn behind_socket(socket: &impl AsRawSocket) -> Option<Process> {
         )
     };
     (status == 0).then(|| Process::open(id))?
-}
-
-/// The processes from `asking` up to the one that `run` started, outermost
-/// first. A process that has ended is missing.
-pub fn chain(run: u32, asking: &Process) -> Vec<Process> {
-    let mut chain: Vec<_> = lineage(asking.id).take_while(|p| p.id != run).collect();
-    chain.reverse();
-    chain
 }
 
 /// A process and those it came from, as far as they still live.

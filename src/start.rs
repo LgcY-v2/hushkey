@@ -6,6 +6,7 @@
 //! and a COM server for one user all left it open for a moment, and a program
 //! that watched for new processes got in every time.
 
+use std::env::current_exe;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStringExt;
@@ -78,8 +79,7 @@ pub fn connect(pipe: &str) -> Result<File, Fail> {
                                 vault. Sign in once, then try again."
                         .into());
                 }
-                let exe = std::env::current_exe()?;
-                start(&exe, "helper")?;
+                start("helper")?;
                 started = true;
             }
             Some(ERROR_FILE_NOT_FOUND) if started && waiting => {}
@@ -110,7 +110,7 @@ pub fn check_server(pipe: &File) -> Result<(), Fail> {
 }
 
 pub fn is_this_program(id: u32) -> bool {
-    let own = std::env::current_exe().ok();
+    let own = current_exe().ok();
     let path = Process::open(id).and_then(|process| process.path());
     own.is_some() && own == path
 }
@@ -122,9 +122,15 @@ pub fn session() -> u32 {
     session
 }
 
-/// Has Windows start a program that no other program of this user can open.
-pub fn start(exe: &Path, arguments: &str) -> Result<(), Fail> {
-    let line = format!("\"{}\" {arguments}", exe.display());
+pub const BY_ITSELF: &str = "Windows starts the helper by itself when a command needs it.";
+
+/// Has Windows start this program with `arguments`, so that no other program of
+/// this user can open it. It happens in two steps: Windows starts `hatch`, and
+/// that starts the rest.
+pub fn start(arguments: &str) -> Result<(), Fail> {
+    let exe = current_exe()?;
+    let own = std::process::id();
+    let line = format!("\"{}\" hatch {own} {arguments}", exe.display());
     // A thread of its own, so the caller's COM settings do not matter.
     let started = harden::while_births_are_closed(|| {
         std::thread::scope(|scope| scope.spawn(|| create(&line)).join())
@@ -137,6 +143,18 @@ pub fn start(exe: &Path, arguments: &str) -> Result<(), Fail> {
         )
         .into()
     })
+}
+
+/// The first step. `waiting` is the process of the command that needs a helper.
+pub fn hatch(waiting: &str, arguments: &[String]) -> Result<(), Fail> {
+    if !harden::is_closed() {
+        return Err(BY_ITSELF.into());
+    }
+    let waiting = Process::open(waiting.parse()?).filter(|p| p.path() == current_exe().ok());
+    let waiting = waiting.ok_or("The command that needed the helper has ended.")?;
+    let arguments: Vec<_> = arguments.iter().map(|a| format!("\"{a}\"")).collect();
+    harden::start_closed(&arguments.join(" "), &harden::token_of(&waiting)?, None)?;
+    Ok(())
 }
 
 fn create(line: &str) -> windows::core::Result<()> {

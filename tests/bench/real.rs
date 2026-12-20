@@ -1,0 +1,367 @@
+//! The helper as Windows really starts it, and a program that tries to get in.
+
+use std::collections::{HashMap, HashSet};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use hushkey::ask::{AtThisPc, Person, Stop};
+use hushkey::helper::{self, Parts};
+use hushkey::roads::Roads;
+use hushkey::vault::{Vault, random_text};
+use hushkey::window::{Answer, Question};
+use hushkey::{hello, start, who};
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::core::PCWSTR;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::System::Console::GetConsoleCP;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows_sys::Win32::System::Threading as threads;
+use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+
+use super::{Bench, me, openai, quiet, until};
+
+/// A helper in a process of its own, with the vault in `folder`.
+pub struct Real {
+    pub folder: PathBuf,
+    pub pipe: String,
+    process: OwnedHandle,
+    pub id: u32,
+}
+
+/// `how` is "serve" or "panic".
+impl Real {
+    pub fn start(bench: &Bench, pipe: &str, how: &str) -> Self {
+        let folder = bench.temp.0.join(random_text(8).unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("site.der"), &bench.site.root).unwrap();
+        std::fs::write(folder.join("address"), bench.site.address.to_string()).unwrap();
+        std::fs::copy(me(), folder.join("unsigned.dll")).unwrap();
+        let arguments = format!("helper \"{}\" {pipe} {how}", folder.display());
+        // Like a command, this is a process of its own: for a moment everything
+        // it starts is closed, also to itself.
+        let mut start = quiet(me());
+        let start = start.args(["start", &arguments]).stdin(Stdio::piped());
+        let mut start = start.spawn().unwrap();
+        let id = folder.join("id");
+        assert!(until(Duration::from_secs(20), || id.exists()), "no helper");
+        drop(start.stdin.take());
+        assert!(start.wait().unwrap().success());
+        let id = std::fs::read_to_string(id).unwrap().parse().unwrap();
+        let rights = threads::PROCESS_QUERY_LIMITED_INFORMATION
+            | threads::PROCESS_SYNCHRONIZE
+            | threads::PROCESS_TERMINATE;
+        // SAFETY: the handle is checked and owned.
+        let process = unsafe {
+            let process = threads::OpenProcess(rights, 0, id);
+            assert!(!process.is_null(), "the helper is gone already");
+            OwnedHandle::from_raw_handle(process)
+        };
+        Self {
+            folder,
+            pipe: pipe.into(),
+            process,
+            id,
+        }
+    }
+
+    /// What the helper wrote down about itself from inside.
+    pub fn note(&self, name: &str) -> String {
+        let file = self.folder.join(name);
+        until(Duration::from_secs(20), || file.exists());
+        std::fs::read_to_string(file).unwrap_or_default()
+    }
+
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0;
+        // SAFETY: the handle is open, and `code` receives a number.
+        unsafe {
+            let ended = threads::WaitForSingleObject(self.process.as_raw_handle(), 10_000) == 0;
+            threads::GetExitCodeProcess(self.process.as_raw_handle(), &mut code);
+            ended.then_some(code)
+        }
+    }
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open. Ending an ended process does nothing.
+        unsafe {
+            threads::TerminateProcess(self.process.as_raw_handle(), 1);
+            threads::WaitForSingleObject(self.process.as_raw_handle(), 5000);
+        }
+    }
+}
+
+struct Yes;
+
+impl Person for Yes {
+    /// Starts the window as the product does. `play_window` takes its part.
+    fn ask(&self, question: &Question, stop: &Stop) -> Answer {
+        AtThisPc.ask(question, stop)
+    }
+    fn account_only(&self) -> bool {
+        true
+    }
+}
+
+/// What `hushkey helper` does, for a site on this PC.
+pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
+    let folder = Path::new(folder);
+    // A file appears with all of its text or not at all.
+    let note = |name: &str, text: String| {
+        let part = folder.join(format!("{name}.part"));
+        std::fs::write(&part, text).unwrap();
+        std::fs::rename(part, folder.join(name)).unwrap();
+    };
+    note("id", std::process::id().to_string());
+    let parts = || {
+        note("library", load(&folder.join("unsigned.dll")).to_string());
+        note(
+            "extension-points",
+            policy(threads::ProcessExtensionPointDisablePolicy),
+        );
+        // SAFETY: plain call. Zero means that this process has no console.
+        note("console", unsafe { GetConsoleCP() }.to_string());
+        note("powers", powers(folder));
+        if how == "panic" {
+            panic!("on purpose");
+        }
+        let address = std::fs::read_to_string(folder.join("address"))?.parse()?;
+        let root = std::fs::read(folder.join("site.der"))?.into();
+        Ok(Parts {
+            home: folder.join("home"),
+            roads: Roads::only(&[("api.openai.com", address)], root)?,
+            person: Arc::new(Yes),
+            rule: |_, _| Some(openai()),
+        })
+    };
+    let done = helper::main(parts, pipe);
+    if let Err(error) = &done {
+        note("error", error.to_string());
+    }
+    i32::from(done.is_err())
+}
+
+/// What `hushkey window` does, without a window: it writes down what this process
+/// may do and what it could draw, and says yes.
+pub fn play_window() -> i32 {
+    use hushkey::window::model::{Frame, Sheet};
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let sheet: Sheet = serde_json::from_str(&line).unwrap();
+    let Sheet::Ask(question) = &sheet else {
+        return 1;
+    };
+    let folder = PathBuf::from(&question.folder);
+    let graphics = hushkey::window::paint::Graphics::new().unwrap();
+    let drawn = hushkey::window::ui::render(&graphics, &sheet, &Frame::default(), true, 96);
+    let drawn = drawn.map(|_| ()).map_err(|error| error.to_string());
+    let id = std::process::id();
+    let rights = rights_over(id, &processes()[&id]);
+    let text = format!("{}\ndrawn {drawn:?}\nrights {rights:?}", powers(&folder));
+    std::fs::write(folder.join("window"), text).unwrap();
+    std::fs::write(folder.join("window-id"), id.to_string()).unwrap();
+    println!("\"once\"");
+    0
+}
+
+/// Loads a library into this process and returns the error number of Windows.
+pub fn load(library: &Path) -> i32 {
+    let path: Vec<u16> = library.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path ends with a zero. No code of the library runs, because
+    // the exe behind it has no entry point for libraries.
+    let loaded = unsafe { LoadLibraryW(PCWSTR(path.as_ptr())) };
+    loaded.map_or_else(|error| error.code().0 & 0xFFFF, |_| 0)
+}
+
+/// What a helper needs from Windows, as one text. The same text must come out
+/// of an ordinary process, although a helper may not open its own token.
+pub fn powers(folder: &Path) -> String {
+    let said = |error: hushkey::vault::Fail| error.to_string();
+    let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+    // No such key exists, so Windows Hello has nothing to ask about.
+    let unknown = hello::unwrap("hushkey-test-unknown", &[0; 256], "Test", 1);
+    let vault = folder.join(random_text(8).unwrap());
+    let mut vault = Vault::at(&vault);
+    format!(
+        "user {:?}\nhome {:?}\nhello {} {:?}\nvault {:?}\nsigner {:?}\nroots {}",
+        start::pipe().map_err(said),
+        start::home().map_err(said),
+        hello::ready(),
+        unknown.map(|_| ()).map_err(said),
+        vault.create(&Yes).map_err(said),
+        who::signer(notepad),
+        Roads::real().map_or(0, |roads| roads.pem.len()),
+    )
+}
+
+fn policy(which: threads::PROCESS_MITIGATION_POLICY) -> String {
+    let mut flags = 0u32;
+    // SAFETY: the policy is one 32-bit set of flags.
+    unsafe {
+        let process = threads::GetCurrentProcess();
+        let size = size_of_val(&flags);
+        threads::GetProcessMitigationPolicy(process, which, (&raw mut flags).cast(), size);
+    }
+    flags.to_string()
+}
+
+/// A program of the same user that waits for new processes and opens each one
+/// the moment it appears.
+pub struct Watcher {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<HashMap<u32, Seen>>,
+}
+
+#[derive(Default)]
+pub struct Seen {
+    pub tries: usize,
+    pub rights: HashSet<&'static str>,
+}
+
+impl Watcher {
+    pub fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        let thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let old: HashSet<u32> = processes().into_keys().collect();
+                ready.send(()).unwrap();
+                let mut seen: HashMap<u32, Seen> = HashMap::new();
+                while !stop.load(Ordering::SeqCst) {
+                    for (id, threads) in processes() {
+                        let seen = seen.entry(id).or_default();
+                        // Once it is in, there is nothing left to try.
+                        if !old.contains(&id) && seen.rights.is_empty() {
+                            seen.tries += 1;
+                            seen.rights.extend(rights_over(id, &threads));
+                        }
+                    }
+                }
+                seen
+            })
+        };
+        is_ready.recv().unwrap();
+        Self { stop, thread }
+    }
+
+    pub fn end(self) -> HashMap<u32, Seen> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// Everything that would let a program read this one or act inside it.
+pub fn rights_over(id: u32, its_threads: &[u32]) -> Vec<&'static str> {
+    let whole = [
+        ("read memory", threads::PROCESS_VM_READ),
+        ("write memory", threads::PROCESS_VM_WRITE),
+        ("change memory", threads::PROCESS_VM_OPERATION),
+        ("start a thread", threads::PROCESS_CREATE_THREAD),
+        ("start a child", threads::PROCESS_CREATE_PROCESS),
+        ("copy handles", threads::PROCESS_DUP_HANDLE),
+        ("ask for details", threads::PROCESS_QUERY_INFORMATION),
+        ("change settings", threads::PROCESS_SET_INFORMATION),
+        ("change rights", threads::PROCESS_WRITE_DAC),
+        ("take it over", threads::PROCESS_WRITE_OWNER),
+    ];
+    let part = [
+        ("change a thread", threads::THREAD_SET_CONTEXT),
+        ("read a thread", threads::THREAD_GET_CONTEXT),
+        ("stop a thread", threads::THREAD_SUSPEND_RESUME),
+        ("act as a thread", threads::THREAD_IMPERSONATE),
+        ("change a thread's rights", threads::THREAD_WRITE_DAC),
+    ];
+    // SAFETY: each handle is only compared with zero and closed.
+    let opens = |handle| unsafe { CloseHandle(handle) != 0 };
+    let whole = whole.into_iter().filter(|(_, right)| {
+        let process = unsafe { threads::OpenProcess(*right, 0, id) };
+        !process.is_null() && opens(process)
+    });
+    let part = part.into_iter().filter(|(_, right)| {
+        its_threads.iter().any(|thread| {
+            let thread = unsafe { threads::OpenThread(*right, 0, *thread) };
+            !thread.is_null() && opens(thread)
+        })
+    });
+    whole.chain(part).map(|(name, _)| name).collect()
+}
+
+/// Every process of this exe, with its threads.
+pub fn processes() -> HashMap<u32, Vec<u32>> {
+    let own = me();
+    let own: Vec<u16> = own.file_name().unwrap().encode_wide().collect();
+    let mut process = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut thread = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut found: HashMap<u32, Vec<u32>> = HashMap::new();
+    // SAFETY: both entries have their size set, and the snapshot is closed once.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD, 0);
+        let mut more = Process32FirstW(snapshot, &mut process);
+        while more != 0 {
+            if process.szExeFile.starts_with(&own) {
+                found.insert(process.th32ProcessID, Vec::new());
+            }
+            more = Process32NextW(snapshot, &mut process);
+        }
+        let mut more = Thread32First(snapshot, &mut thread);
+        while more != 0 {
+            if let Some(threads) = found.get_mut(&thread.th32OwnerProcessID) {
+                threads.push(thread.th32ThreadID);
+            }
+            more = Thread32Next(snapshot, &mut thread);
+        }
+        CloseHandle(snapshot);
+    }
+    found
+}
+
+/// Counts the windows of a process, shown or not.
+pub fn windows_of(id: u32) -> usize {
+    unsafe extern "system" fn one(window: HWND, data: LPARAM) -> i32 {
+        // SAFETY: `data` is the pair below, which outlives the call.
+        unsafe {
+            let (id, count) = &mut *(data as *mut (u32, usize));
+            let mut owner = 0;
+            GetWindowThreadProcessId(window, &mut owner);
+            *count += usize::from(owner == *id);
+        }
+        1
+    }
+    let mut found = (id, 0usize);
+    // SAFETY: `one` runs only during this call.
+    unsafe { EnumWindows(Some(one), (&raw mut found) as LPARAM) };
+    found.1
+}
+
+/// Puts a broken library beside an exe for every one that the exe names.
+pub fn plant_libraries(exe: &Path) -> usize {
+    let bytes = std::fs::read(exe).unwrap();
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+    let names: HashSet<String> = bytes
+        .split(|b| !is_name(*b))
+        .filter_map(|word| std::str::from_utf8(word).ok())
+        .map(str::to_ascii_lowercase)
+        .filter(|word| word.len() > 4 && word.ends_with(".dll"))
+        .collect();
+    for name in &names {
+        std::fs::write(exe.with_file_name(name), "not a library").unwrap();
+    }
+    names.len()
+}

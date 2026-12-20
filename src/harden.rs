@@ -1,46 +1,52 @@
 //! Windows calls that protect the helper and tie a command's processes together.
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Wdk::System::Threading::ProcessAccessToken;
+use windows_sys::Win32::Foundation::{
+    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    SetKernelObjectSecurity, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL,
-    TOKEN_USER, TokenDefaultDacl, TokenUser,
+    ACL, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SecurityImpersonation,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL,
+    TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenPrimary, TokenUser,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
-};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, OpenThread,
-    PROCESS_MITIGATION_POLICY, ProcessExtensionPointDisablePolicy, ProcessSignaturePolicy,
-    SetProcessMitigationPolicy, TerminateProcess,
+    CREATE_SUSPENDED, CreateProcessAsUserW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
 
-use crate::who::wide;
+use crate::who::{Process, wide};
 
 /// Windows itself may do everything. The owner may see that the process runs,
 /// wait for it, and end it. The owner entry (OW) matters: without it the owner
 /// could rewrite the list.
 const CLOSED: &str = "D:P(A;;GA;;;SY)(A;;0x101001;;;OW)";
+
+/// The same entries on a process, in the words of Windows.
+const CLOSED_PROCESS: &str = "(A;;0x1fffff;;;SY)(A;;0x101001;;;OW)";
 
 fn check(ok: i32) -> io::Result<()> {
     match ok {
@@ -76,6 +82,17 @@ impl AccessList {
     }
 }
 
+impl AccessList {
+    fn list(&self) -> io::Result<*mut ACL> {
+        let (mut present, mut defaulted, mut list) = (0, 0, null_mut());
+        // SAFETY: the list points into `self`.
+        check(unsafe {
+            GetSecurityDescriptorDacl(self.0, &mut present, &mut list, &mut defaulted)
+        })?;
+        Ok(list)
+    }
+}
+
 impl Drop for AccessList {
     fn drop(&mut self) {
         // SAFETY: Windows allocated it with LocalAlloc.
@@ -83,23 +100,12 @@ impl Drop for AccessList {
     }
 }
 
-/// This process's own token, for reading. A program that was born closed may not
-/// open its token, and this handle needs no opening.
+/// This process's token, for questions only. It needs no right to the token,
+/// which in a helper is as closed as the process.
 pub const OWN_TOKEN: HANDLE = -4isize as HANDLE;
 
-fn own_token(access: u32) -> io::Result<OwnedHandle> {
-    let mut token: HANDLE = null_mut();
-    // SAFETY: the token is owned once the call has worked.
-    unsafe {
-        check(OpenProcessToken(GetCurrentProcess(), access, &mut token))?;
-        Ok(OwnedHandle::from_raw_handle(token))
-    }
-}
-
-/// What new processes and threads of this process get when nobody says
-/// otherwise.
-fn set_default_list(list: *mut ACL) -> io::Result<()> {
-    let token = own_token(TOKEN_ADJUST_DEFAULT)?;
+/// What new processes and threads get from this token when nobody says otherwise.
+fn set_default_list(token: &OwnedHandle, list: *mut ACL) -> io::Result<()> {
     let default = TOKEN_DEFAULT_DACL { DefaultDacl: list };
     // SAFETY: the pointer and size describe `default`.
     check(unsafe {
@@ -112,12 +118,26 @@ fn set_default_list(list: *mut ACL) -> io::Result<()> {
     })
 }
 
-fn closed_default() -> io::Result<()> {
-    let closed = AccessList::parse(CLOSED)?;
-    let (mut present, mut defaulted, mut list) = (0, 0, null_mut());
-    // SAFETY: `list` points into `closed`, which outlives its use.
-    check(unsafe { GetSecurityDescriptorDacl(closed.0, &mut present, &mut list, &mut defaulted) })?;
-    set_default_list(list)
+/// The token of a process of this user, to give to a new one.
+pub fn token_of(process: &Process) -> io::Result<OwnedHandle> {
+    open_token(process.raw(), TOKEN_DUPLICATE | TOKEN_QUERY)
+}
+
+pub fn own_token() -> io::Result<OwnedHandle> {
+    // SAFETY: plain call on our own process.
+    open_token(
+        unsafe { GetCurrentProcess() },
+        TOKEN_DUPLICATE | TOKEN_QUERY,
+    )
+}
+
+fn open_token(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: the token is owned once the call has worked.
+    unsafe {
+        check(OpenProcessToken(process, access, &mut token))?;
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
 }
 
 /// Windows builds a process it starts for us from our token. So while `work`
@@ -134,11 +154,175 @@ pub fn while_births_are_closed<T>(work: impl FnOnce() -> T) -> io::Result<T> {
             &mut 0,
         )
     })?;
-    closed_default()?;
+    // SAFETY: plain call on our own process.
+    let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_ADJUST_DEFAULT)?;
+    set_default_list(&token, AccessList::parse(CLOSED)?.list()?)?;
     let result = work();
     // SAFETY: Windows wrote this structure above.
-    set_default_list(unsafe { (*before.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl })?;
+    let before = unsafe { (*before.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+    set_default_list(&token, before)?;
     Ok(result)
+}
+
+/// A pipe between this process and one that it starts. It has a list of its own,
+/// because the usual one here is closed, also to whoever makes the pipe.
+pub fn pipe() -> io::Result<(File, File)> {
+    let own = AccessList::parse("D:P(A;;GA;;;SY)(A;;GA;;;OW)")?;
+    let (mut read, mut write) = (null_mut(), null_mut());
+    // SAFETY: both ends are owned once the call has worked.
+    unsafe {
+        check(CreatePipe(
+            &mut read,
+            &mut write,
+            &own.attributes(),
+            64 * 1024,
+        ))?;
+        Ok((File::from_raw_handle(read), File::from_raw_handle(write)))
+    }
+}
+
+/// Starts this exe so that no program of this user can open it. `ends` become
+/// its standard input and output, and it gets no other handle. The exe's
+/// manifest keeps it from having a console.
+pub fn start_closed(
+    arguments: &str,
+    like: &OwnedHandle,
+    ends: Option<[HANDLE; 2]>,
+) -> io::Result<OwnedHandle> {
+    let closed = AccessList::parse(CLOSED)?;
+    let token = healthy_copy(like)?;
+    let exe = std::env::current_exe()?;
+    let mut line = wide(format!("\"{}\" {arguments}", exe.display()).as_ref());
+    // Windows Management has no desktop to pass on.
+    let mut desktop = wide(r"winsta0\default".as_ref());
+    // Programs of this user can ask Windows to load their code into others, and
+    // can put a library where a program looks for one.
+    let policy = NO_EXTENSION_POINTS | ONLY_MICROSOFT_LIBRARIES;
+    let mut size = 0;
+    // SAFETY: every pointer outlives the calls, and every handle is owned.
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size);
+        let mut attributes = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list = attributes.as_mut_ptr().cast();
+        check(InitializeProcThreadAttributeList(list, 2, 0, &mut size))?;
+        let set = |what: u32, value: *const c_void, size: usize| {
+            check(UpdateProcThreadAttribute(
+                list,
+                0,
+                what as usize,
+                value,
+                size,
+                null_mut(),
+                null(),
+            ))
+        };
+        set(
+            PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+            (&raw const policy).cast(),
+            size_of_val(&policy),
+        )?;
+        let mut start = STARTUPINFOEXW::default();
+        start.StartupInfo.cb = size_of_val(&start) as u32;
+        start.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        start.lpAttributeList = list;
+        if let Some(ends) = &ends {
+            for end in ends {
+                check(SetHandleInformation(
+                    *end,
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                ))?;
+            }
+            set(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                ends.as_ptr().cast(),
+                size_of_val(ends),
+            )?;
+            start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            start.StartupInfo.hStdInput = ends[0];
+            start.StartupInfo.hStdOutput = ends[1];
+        }
+        let mut made = PROCESS_INFORMATION::default();
+        check(CreateProcessAsUserW(
+            token.as_raw_handle(),
+            null(),
+            line.as_mut_ptr(),
+            &closed.attributes(),
+            &closed.attributes(),
+            i32::from(ends.is_some()),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+            null(),
+            null(),
+            &start.StartupInfo,
+            &mut made,
+        ))?;
+        let process = OwnedHandle::from_raw_handle(made.hProcess);
+        let thread = OwnedHandle::from_raw_handle(made.hThread);
+        let given = give_token(&process, healthy_copy(like)?);
+        if given.is_err() {
+            TerminateProcess(process.as_raw_handle(), PANICKED);
+        }
+        given?;
+        ResumeThread(thread.as_raw_handle());
+        Ok(process)
+    }
+}
+
+/// Gives a process that has not begun to run a token it can work with. Windows
+/// protects the token of a new process with the list for its threads. When that
+/// list is closed, the process may not read its own token, and without it
+/// Windows encrypts nothing, knows no Windows Hello, and starts no other
+/// program.
+fn give_token(process: &OwnedHandle, token: OwnedHandle) -> io::Result<()> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetInformationProcess(of: HANDLE, what: i32, new: *const c_void, size: u32) -> i32;
+    }
+    #[repr(C)]
+    struct New {
+        token: HANDLE,
+        thread: HANDLE,
+    }
+    let new = New {
+        token: token.as_raw_handle(),
+        thread: null_mut(),
+    };
+    // SAFETY: the pointer and size describe `new`.
+    let status = unsafe {
+        NtSetInformationProcess(
+            process.as_raw_handle(),
+            ProcessAccessToken,
+            (&raw const new).cast(),
+            size_of_val(&new) as u32,
+        )
+    };
+    match status {
+        0 => Ok(()),
+        status => Err(io::Error::other(format!(
+            "Windows kept the token ({status:08x})."
+        ))),
+    }
+}
+
+/// Threads made with this token are closed. Other programs may read it, as they
+/// may read their own, and nobody may change it.
+fn healthy_copy(token: &OwnedHandle) -> io::Result<OwnedHandle> {
+    let to_read = AccessList::parse("D:P(A;;GA;;;SY)(A;;0x2000E;;;OW)")?;
+    let mut copy = null_mut();
+    // SAFETY: the copy is owned once the call has worked.
+    let copy = unsafe {
+        check(DuplicateTokenEx(
+            token.as_raw_handle(),
+            TOKEN_ALL_ACCESS,
+            &to_read.attributes(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut copy,
+        ))?;
+        OwnedHandle::from_raw_handle(copy)
+    };
+    set_default_list(&copy, AccessList::parse(CLOSED)?.list()?)?;
+    Ok(copy)
 }
 
 /// Whether other programs of this user were kept out from the first moment.
@@ -168,10 +352,9 @@ pub fn is_closed() -> bool {
         if !read {
             return false;
         }
-        // Windows writes "everything" as a number once a process exists.
-        let list = take_text(text).replace("0x1fffff", "GA");
-        let same = list.trim_start_matches(['D', ':', 'P']) == CLOSED.trim_start_matches("D:P");
-        same
+        let text = take_text(text);
+        // A list is marked P when it was given and not inherited.
+        text.trim_start_matches("D:").trim_start_matches('P') == CLOSED_PROCESS
     }
 }
 
@@ -208,55 +391,11 @@ pub fn user() -> io::Result<String> {
     }
 }
 
-/// Keeps other programs of this user out of this process. Call it before any
-/// key is loaded.
-pub fn harden() -> io::Result<()> {
-    write_no_memory_to_disk();
-    // Programs of this user can ask Windows to load their code into others, and
-    // can put a library where a program looks for one.
-    forbid(ProcessExtensionPointDisablePolicy, 1)?;
-    const ONLY_MICROSOFT: u32 = 1;
-    forbid(ProcessSignaturePolicy, ONLY_MICROSOFT)?;
-
-    // Born closed, this process already makes closed things and may not say so again.
-    if !is_closed() {
-        closed_default()?;
-    }
-    let closed = AccessList::parse(CLOSED)?;
-    let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    // Windows starts loader threads before `main`, so close every one.
-    for id in own_threads()? {
-        const WRITE_DAC: u32 = 0x0004_0000;
-        // SAFETY: a thread that has ended gives no handle. Others are owned.
-        unsafe {
-            let thread = OpenThread(WRITE_DAC, 0, id);
-            if !thread.is_null() {
-                let thread = OwnedHandle::from_raw_handle(thread);
-                check(SetKernelObjectSecurity(
-                    thread.as_raw_handle(),
-                    what,
-                    closed.0,
-                ))?;
-            }
-        }
-    }
-    // SAFETY: plain call on our own process.
-    check(unsafe { SetKernelObjectSecurity(GetCurrentProcess(), what, closed.0) })
-}
-
-fn forbid(policy: PROCESS_MITIGATION_POLICY, flags: u32) -> io::Result<()> {
-    // SAFETY: both policies are one 32-bit set of flags.
-    check(unsafe {
-        SetProcessMitigationPolicy(
-            policy,
-            (&raw const flags).cast::<c_void>(),
-            size_of::<u32>(),
-        )
-    })
-}
+const NO_EXTENSION_POINTS: u64 = 1 << 32;
+const ONLY_MICROSOFT_LIBRARIES: u64 = 1 << 44;
 
 /// A crash would let Windows save this process's memory in a report.
-fn write_no_memory_to_disk() {
+pub fn write_no_memory_to_disk() {
     // SAFETY: plain calls. Ending at once is what the hook is for.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     std::panic::set_hook(Box::new(|_| unsafe {
@@ -266,31 +405,6 @@ fn write_no_memory_to_disk() {
 
 /// The exit code after a panic in the helper.
 pub const PANICKED: u32 = 70;
-
-fn own_threads() -> io::Result<Vec<u32>> {
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    let mut ids = Vec::new();
-    // SAFETY: `entry` has its size set and the snapshot is closed once.
-    unsafe {
-        let own = GetCurrentProcessId();
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let snapshot = OwnedHandle::from_raw_handle(snapshot);
-        let mut more = Thread32First(snapshot.as_raw_handle(), &mut entry);
-        while more != 0 {
-            if entry.th32OwnerProcessID == own {
-                ids.push(entry.th32ThreadID);
-            }
-            more = Thread32Next(snapshot.as_raw_handle(), &mut entry);
-        }
-    }
-    Ok(ids)
-}
 
 /// While this lives, ending `hushkey` ends everything the command started.
 pub struct Together(HANDLE);

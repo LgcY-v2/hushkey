@@ -1,6 +1,8 @@
 //! A helper in memory, a fake site, and a person who answers as told. This exe
 //! also plays `hushkey run`, the program an agent starts, and hostile programs.
 
+pub mod real;
+
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -153,6 +155,9 @@ impl Person for Someone {
     }
     fn may_export(&self, _: &str) -> bool {
         self.export
+    }
+    fn may_put_back(&self, _: &hushkey::vault::Change) -> bool {
+        *self.answer.lock().unwrap() == Some(Answer::Once)
     }
 }
 

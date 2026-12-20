@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Question {
-    /// Name of the agent at the top of the process tree, when its signer is known.
+    /// The program `hushkey run` started, when another one asks or people know
+    /// it by another name, such as Claude Code.
     pub asker: Option<String>,
     pub signer: Option<String>,
     pub program: String,

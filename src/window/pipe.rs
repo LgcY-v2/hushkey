@@ -1,21 +1,18 @@
 //! Only the child ends of two anonymous pipes cross CreateProcess.
 use super::model::*;
+use crate::harden;
 use std::{
     fs::File,
     io::{Read, Write},
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use windows::{
     Win32::{
         Foundation::*,
-        Security::{Authorization::*, *},
         Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
         System::{Console::*, Diagnostics::Debug::*, ErrorReporting::*, Pipes::*, Threading::*},
     },
-    core::{Error, PCWSTR, PWSTR, Result, w},
+    core::{Error, PWSTR, Result},
 };
 use zeroize::Zeroizing;
 
@@ -28,32 +25,6 @@ fn invalid() -> Error {
 fn handle(f: &impl AsRawHandle) -> HANDLE {
     HANDLE(f.as_raw_handle())
 }
-fn pipe() -> Result<(File, File)> {
-    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
-    unsafe {
-        CreatePipe(&mut r, &mut w, None, LIMIT as u32)?;
-        Ok((File::from_raw_handle(r.0), File::from_raw_handle(w.0)))
-    }
-}
-
-struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteProcThreadAttributeList(self.0);
-        }
-    }
-}
-
-struct Descriptor(PSECURITY_DESCRIPTOR);
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(self.0.0)));
-        }
-    }
-}
-
 struct Child {
     process: OwnedHandle,
     send: File,
@@ -62,92 +33,18 @@ struct Child {
 
 impl Child {
     fn start() -> Result<Self> {
-        let exe = std::env::current_exe().map_err(|_| invalid())?;
-        let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
         #[cfg(not(test))]
-        let arg = "window";
+        let arguments = "window";
         #[cfg(test)]
-        let arg = "--exact window::pipe::tests::child_probe --nocapture --test-threads=1";
-        let mut cmd: Vec<_> = format!("\"{}\" {arg}\0", exe.display())
-            .encode_utf16()
-            .collect();
-        let (input, send) = pipe()?;
-        let (receive, output) = pipe()?;
-        let ends = [handle(&input), handle(&output)];
-        // WinBase.h: disable extension points and require Microsoft-signed binaries.
-        let mitigation: u64 = (1 << 32) | (1 << 44);
-        // SAFETY: the aligned attribute buffer, both handles, descriptor, command line,
-        // and policy stay alive through CreateProcessW. No global process setting changes.
-        unsafe {
-            let mut size = 0;
-            let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
-            let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
-            let ptr = LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr().cast());
-            InitializeProcThreadAttributeList(Some(ptr), 2, None, &mut size)?;
-            let attrs = Attributes(ptr);
-            UpdateProcThreadAttribute(
-                attrs.0,
-                0,
-                PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
-                Some((&raw const mitigation).cast()),
-                size_of_val(&mitigation),
-                None,
-                None,
-            )?;
-            UpdateProcThreadAttribute(
-                attrs.0,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                Some(ends.as_ptr().cast()),
-                size_of_val(&ends),
-                None,
-                None,
-            )?;
-            let mut descriptor = Descriptor(PSECURITY_DESCRIPTOR::default());
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:P(A;;GA;;;SY)(A;;0x101001;;;OW)"),
-                SDDL_REVISION_1,
-                &mut descriptor.0,
-                None,
-            )?;
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.0.0,
-                ..Default::default()
-            };
-            let start = STARTUPINFOEXW {
-                StartupInfo: STARTUPINFOW {
-                    cb: size_of::<STARTUPINFOEXW>() as u32,
-                    dwFlags: STARTF_USESTDHANDLES,
-                    hStdInput: ends[0],
-                    hStdOutput: ends[1],
-                    ..Default::default()
-                },
-                lpAttributeList: attrs.0,
-            };
-            let mut info = PROCESS_INFORMATION::default();
-            for end in ends {
-                SetHandleInformation(end, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
-            }
-            CreateProcessW(
-                PCWSTR(path.as_ptr()),
-                Some(PWSTR(cmd.as_mut_ptr())),
-                Some(&sa),
-                Some(&sa),
-                true,
-                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                None,
-                None,
-                &start.StartupInfo,
-                &mut info,
-            )?;
-            let _ = CloseHandle(info.hThread);
-            Ok(Self {
-                process: OwnedHandle::from_raw_handle(info.hProcess.0),
-                send,
-                receive,
-            })
-        }
+        let arguments = "--exact window::pipe::tests::child_probe --nocapture --test-threads=1";
+        let (input, send) = harden::pipe()?;
+        let (receive, output) = harden::pipe()?;
+        let ends = [input.as_raw_handle(), output.as_raw_handle()];
+        Ok(Self {
+            process: harden::start_closed(arguments, &harden::own_token()?, Some(ends))?,
+            send,
+            receive,
+        })
     }
 
     fn finish(&self) -> Result<u32> {
@@ -451,11 +348,11 @@ mod tests {
     }
     #[test]
     fn extra_data_or_disconnected_helper_cancels() {
-        let (reader, mut writer) = pipe().unwrap();
+        let (reader, mut writer) = harden::pipe().unwrap();
         assert!(connected(handle(&reader)));
         writer.write_all(b"?").unwrap();
         assert!(!connected(handle(&reader)));
-        let (r, w) = pipe().unwrap();
+        let (r, w) = harden::pipe().unwrap();
         drop(w);
         assert!(!connected(handle(&r)));
     }

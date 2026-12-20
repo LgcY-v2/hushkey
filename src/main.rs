@@ -125,6 +125,7 @@ fn command(args: &[String]) -> Result<i32, Fail> {
             println!("{} Keep the new recovery code.", good("Open again."));
         }
         // Windows starts these.
+        ["hatch", waiting, ..] => start::hatch(waiting, &args[2..])?,
         ["helper"] => helper::main(parts, &start::pipe()?)?,
         ["window"] => return Ok(window::serve()),
         ["hello-check"] => hello::check()?,

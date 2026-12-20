@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
-use crate::ask::{Desk, Refusal, Slot, lock};
+use crate::ask::{Desk, Refusal, Slot, file_name, lock};
 use crate::cert::SessionCa;
 use crate::gate::Gate;
 use crate::helper::Office;
@@ -293,6 +293,7 @@ pub struct Run {
 struct Started {
     image: PathBuf,
     identity: String,
+    name: String,
 }
 
 impl Run {
@@ -339,31 +340,34 @@ impl Run {
         host: &str,
         asking: &Process,
     ) -> impl FnOnce() -> Result<(Question, Allowed), Fail> + Send + 'static {
-        let (run, asking, started) = (self.id, asking.id, self.started());
+        let (asking, started) = (asking.id, self.started());
         let (key, host) = (self.grants[grant].name.clone(), host.to_owned());
         let (folder, standing) = (self.folder.clone(), self.slots[grant].standing);
         move || {
             let ended = "The program that asked has ended.";
             let asking = Process::open(asking).ok_or(ended)?;
             let program = asking.path().ok_or(ended)?;
+            let shown = program.display().to_string();
             let line = asking.command_line().unwrap_or_default();
-            let chain = who::chain(run, &asking);
-            let asker = chain.iter().find_map(|p| who::agent(&p.path()?));
-            let scope = Allowed {
-                key: key.clone(),
-                folder: folder.clone(),
-                program: started?.identity,
-            };
+            let started = started?;
             let question = Question {
-                asker: asker.map(Into::into),
+                // "This project" remembers the program of the run, so the
+                // window names that one and not some other program in between.
+                asker: (started.image != program || started.name != file_name(&shown))
+                    .then_some(started.name),
                 signer: who::signer(&program),
-                program: program.display().to_string(),
+                program: shown,
                 args: who::shown_arguments(who::without_program(&line)),
-                key,
+                key: key.clone(),
                 host,
-                folder,
+                folder: folder.clone(),
                 standing,
                 waiting: 0,
+            };
+            let scope = Allowed {
+                key,
+                folder,
+                program: started.identity,
             };
             Ok((question, scope))
         }
@@ -384,6 +388,10 @@ impl Run {
         let program = if is_script { &self.program } else { &image };
         let started = Started {
             identity: identity(program, who::signer(program).as_deref()),
+            name: match who::agent(program) {
+                Some(agent) => agent.to_owned(),
+                None => file_name(&program.display().to_string()).to_owned(),
+            },
             image,
         };
         Ok(self.started.get_or_init(|| started).clone())

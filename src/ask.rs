@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -78,8 +78,8 @@ impl AtThisPc {
 }
 
 impl Person for AtThisPc {
-    fn ask(&self, question: &Question, _stop: &Stop) -> Answer {
-        window::show(question.clone())
+    fn ask(&self, question: &Question, stop: &Stop) -> Answer {
+        window::show_until(question.clone(), || stop.is_set())
     }
     fn has_hello(&self) -> bool {
         hello::ready()
@@ -109,30 +109,15 @@ impl Person for AtThisPc {
 
 /// Tells a window that nobody needs its answer any more.
 #[derive(Default)]
-pub struct Stop(Mutex<(bool, Option<End>)>);
-
-type End = Box<dyn FnOnce() + Send>;
+pub struct Stop(AtomicBool);
 
 impl Stop {
     pub fn set(&self) {
-        let mut inner = lock(&self.0);
-        inner.0 = true;
-        if let Some(end) = inner.1.take() {
-            end();
-        }
+        self.0.store(true, Ordering::SeqCst);
     }
 
     pub fn is_set(&self) -> bool {
-        lock(&self.0).0
-    }
-
-    /// Runs `end` when the answer is no longer needed, at once if that is now.
-    pub fn then(&self, end: impl FnOnce() + Send + 'static) {
-        let mut inner = lock(&self.0);
-        match inner.0 {
-            true => end(),
-            false => inner.1 = Some(Box::new(end)),
-        }
+        self.0.load(Ordering::SeqCst)
     }
 }
 

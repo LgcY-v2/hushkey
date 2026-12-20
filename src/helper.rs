@@ -140,10 +140,10 @@ pub fn send(pipe: &str, order: Order) -> Result<(Reply, Lines<File>), Fail> {
 
 /// Runs the real helper until it is locked or the person signs out.
 pub fn main(parts: impl FnOnce() -> Result<Parts, Fail>, pipe: &str) -> Result<(), Fail> {
+    harden::write_no_memory_to_disk();
     if !harden::is_closed() {
-        return Err("Windows starts the helper by itself when a command needs it.".into());
+        return Err(start::BY_ITSELF.into());
     }
-    harden::harden()?;
     Helper::start(parts()?, pipe)?.wait();
     Ok(())
 }
@@ -371,7 +371,10 @@ impl Office {
                     let real = vault.open(name, &format!("Put {name} back"), person)?;
                     Ok::<_, Fail>((name.clone(), real))
                 };
-                let keys = change.names.iter().map(open).collect::<Result<_, _>>()?;
+                // A key that was forgotten since then cannot go back. The others can.
+                let kept = vault.file()?.keys;
+                let names = change.names.iter().filter(|name| kept.contains_key(*name));
+                let keys = names.map(open).collect::<Result<_, _>>()?;
                 vault.forget_last_change()?;
                 Reply::Secrets(keys)
             }
