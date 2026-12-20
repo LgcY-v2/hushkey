@@ -1066,8 +1066,8 @@ fn orders_for_scan_and_undo() {
         details: "{}".into(),
     };
     bench.order(Order::Remember { change }).unwrap();
-    bench.order(Order::Forget { name: name() }).unwrap();
     bench.person.says(Answer::Once);
+    bench.order(Order::Forget { name: name() }).unwrap();
     match bench.order(Order::GiveBack).unwrap() {
         Reply::Secrets(keys) => {
             assert_eq!(keys.len(), 1);
