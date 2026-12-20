@@ -85,17 +85,28 @@ pub(super) fn scan_at(
     let before = found.keys().len();
     let moved = move_keys(&found, safe, chosen, now)?;
     let after = scan(pc, folder);
-    let mut left = after.keys();
-    let copies = moved.copies.values().flat_map(BTreeMap::values);
-    left.extend(copies.map(|secret| secret.as_str()));
+    let left = still_open(&found, &after, &moved);
     let is_rest = !moved.skipped.is_empty() && !after.keys().is_empty();
-    print_moved(&moved, &after.unread, before, left.len(), is_rest);
+    print_moved(&moved, &after.unread, before, left, is_rest);
     Ok(i32::from(
         incomplete
             || after.is_incomplete()
             || !moved.skipped.is_empty()
             || !moved.unfinished.is_empty(),
     ))
+}
+
+/// How many keys stand in plain text after a move. None if a file cannot be read that
+/// could be read before, because then nobody knows.
+pub(super) fn still_open(before: &Scan, after: &Scan, moved: &Moved) -> Option<usize> {
+    let was_unread = |path| before.unread.iter().any(|(known, _)| known == path);
+    if !after.unread.iter().all(|(path, _)| was_unread(path)) {
+        return None;
+    }
+    let mut left = after.keys();
+    let copies = moved.copies.values().flat_map(BTreeMap::values);
+    left.extend(copies.map(|secret| secret.as_str()));
+    Some(left.len())
 }
 
 fn ask(question: &str, note: &str, enter_means_yes: bool) -> Result<bool, Fail> {
@@ -235,7 +246,7 @@ pub(super) fn print_moved(
     moved: &Moved,
     unread: &[(PathBuf, String)],
     before: usize,
-    after: usize,
+    after: Option<usize>,
     is_rest: bool,
 ) {
     println!();
@@ -248,12 +259,12 @@ pub(super) fn print_moved(
     }
     // A file that is halfway can hold its key in a place that scan does not read.
     if moved.unfinished.is_empty() {
-        let paint = if after == 0 { good } else { key };
-        println!(
-            "  plain text keys  {} -> {}",
-            strong(before),
-            paint(strong(after))
-        );
+        let after = match after {
+            Some(0) => good(strong("0".to_owned())),
+            Some(some) => key(strong(some.to_string())),
+            None => careful(strong("unknown".to_owned())),
+        };
+        println!("  plain text keys  {} -> {after}", strong(before));
     }
     let files = moved.files - moved.variables.len();
     println!("  files cleaned    {}", strong(files));
@@ -262,8 +273,10 @@ pub(super) fn print_moved(
     }
     if moved.servers > 0 {
         println!(
-            "  MCP servers      {} now start through hushkey run",
-            strong(moved.servers)
+            "  MCP servers      {} now start through hushkey run. Quit the apps that use\n  \
+             {:15}  them, also in the tray, and open them again",
+            strong(moved.servers),
+            ""
         );
     }
     if moved.files > 0 {
@@ -277,6 +290,19 @@ pub(super) fn print_moved(
     }
     if !unread.is_empty() {
         println!();
+    }
+
+    let unused = moved
+        .stored
+        .iter()
+        .filter(|name| !moved.names.contains_key(*name));
+    let unused: Vec<_> = unused.map(String::as_str).collect();
+    if !unused.is_empty() {
+        let names = unused.join(", ");
+        println!(
+            "  {} {names}\n",
+            careful("In the vault, but no file names it yet:")
+        );
     }
 
     for (place, names) in &moved.copies {
@@ -396,12 +422,8 @@ pub fn log(home: &Path) -> Result<(), Fail> {
         Err(error) => return Err(format!("The log could not be read: {error}").into()),
     };
     let text = String::from_utf8_lossy(&text);
-    let entry = |line: &str| {
-        let line: serde_json::Value = serde_json::from_str(line).ok()?;
-        Some((line["at"].as_u64()?, line))
-    };
     let all = text.lines().count();
-    let lines: Vec<_> = text.lines().filter_map(entry).collect();
+    let lines: Vec<_> = text.lines().filter_map(log_line).collect();
     if all == 0 {
         println!("\n  No program has asked for a key yet.\n");
         return Ok(());
@@ -414,40 +436,43 @@ pub fn log(home: &Path) -> Result<(), Fail> {
             careful(format!("{broken} of the log cannot be read."))
         );
     }
-    for (at, line) in &lines[lines.len().saturating_sub(SHOWN)..] {
-        let word = |name: &str| line[name].as_str().unwrap_or_default();
-        let who = match word("asker") {
-            "" => word("program").to_owned(),
-            asker => format!("{asker} > {}", word("program")),
-        };
-        println!(
-            "  {}  {:<9}  {}  {}  {who}",
-            quiet(local_time(*at)),
-            word("what"),
-            key(word("key")),
-            word("host"),
-        );
+    for line in &lines[lines.len().saturating_sub(SHOWN)..] {
+        println!("  {line}");
     }
     println!();
     Ok(())
 }
 
-/// `2026-12-20 03:41`, in this PC's time zone.
-fn local_time(seconds: u64) -> String {
+/// A line of the log for a person. None if it is not one that Hushkey wrote.
+pub(super) fn log_line(line: &str) -> Option<String> {
+    let line: serde_json::Value = serde_json::from_str(line).ok()?;
+    let word = |name: &str| line[name].as_str();
+    let (what, program) = (word("what")?, word("program")?);
+    let who = match word("asker") {
+        None => program.to_owned(),
+        Some(asker) => format!("{asker} > {program}"),
+    };
+    let at = quiet(local_time(line["at"].as_u64()?)?);
+    let (name, host) = (key(word("key")?), word("host")?);
+    Some(format!("{at}  {what:<9}  {name}  {host}  {who}"))
+}
+
+/// `2026-12-20 03:41`, in this PC's time zone. None if Windows knows no such time.
+fn local_time(seconds: u64) -> Option<String> {
     // Windows counts 100 ns steps since 1601.
     let ticks = seconds
-        .saturating_add(11_644_473_600)
-        .saturating_mul(10_000_000);
+        .checked_add(11_644_473_600)?
+        .checked_mul(10_000_000)?;
     let file_time = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
     let (mut world, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     // SAFETY: plain values in, plain values out.
-    unsafe {
-        FileTimeToSystemTime(&file_time, &mut world);
-        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &world, &mut local);
-    }
+    let is_known = unsafe {
+        FileTimeToSystemTime(&file_time, &mut world) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &world, &mut local) != 0
+    };
     let SYSTEMTIME {
         wYear,
         wMonth,
@@ -456,5 +481,5 @@ fn local_time(seconds: u64) -> String {
         wMinute,
         ..
     } = local;
-    format!("{wYear}-{wMonth:02}-{wDay:02} {wHour:02}:{wMinute:02}")
+    is_known.then(|| format!("{wYear}-{wMonth:02}-{wDay:02} {wHour:02}:{wMinute:02}"))
 }

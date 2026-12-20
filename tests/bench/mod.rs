@@ -164,11 +164,11 @@ impl Person for Someone {
     fn has_hello(&self) -> bool {
         self.hello
     }
-    fn account_only(&self) -> bool {
-        true
+    fn account_only(&self) -> Result<bool, Fail> {
+        Ok(true)
     }
-    fn keeps_recovery_code(&self, _: &str) -> bool {
-        true
+    fn keeps_recovery_code(&self, _: &str) -> Result<bool, Fail> {
+        Ok(true)
     }
     fn wrap(&self, name: &str, secret: &Root) -> Result<Vec<u8>, Fail> {
         let mut kept = self.kept.lock().unwrap();
@@ -195,14 +195,14 @@ impl Person for Someone {
         *self.stop.lock().unwrap() = stop.clone();
         None
     }
-    fn may_export(&self, _: &str, _: bool) -> bool {
-        self.export
+    fn may_export(&self, _: &str, _: bool) -> Result<bool, Fail> {
+        Ok(self.export)
     }
-    fn may_delete(&self, _: &str, _: bool) -> bool {
-        self.lets_change()
+    fn may_delete(&self, _: &str, _: bool) -> Result<bool, Fail> {
+        Ok(self.lets_change())
     }
-    fn may_put_back(&self, _: &hushkey::vault::Change) -> bool {
-        *self.answer.lock().unwrap() == Some(Answer::Once)
+    fn may_put_back(&self, _: &hushkey::vault::Change) -> Result<bool, Fail> {
+        Ok(*self.answer.lock().unwrap() == Some(Answer::Once))
     }
 }
 

@@ -20,9 +20,9 @@ use bench::real::{
 use bench::*;
 use hushkey::ask::{AtThisPc, Person, Stop, file_name};
 use hushkey::harden::{Together, as_ordinary, is_administrator, protect_own, start_ordinary};
-use hushkey::helper::{Order, Reply, send};
+use hushkey::helper::{NotAllowed, Order, Reply, send};
 use hushkey::roads::Roads;
-use hushkey::run::{NotAllowed, run};
+use hushkey::run::run;
 use hushkey::session::RunOrder;
 use hushkey::site::{Site, say};
 use hushkey::vault::{Change, Rule};
@@ -118,6 +118,7 @@ fn play_claim(pipe: &str, program: &str, steps: &str, shell: &str) {
     let order = RunOrder {
         names: vec!["OPENAI_API_KEY".into()],
         below: Vec::new(),
+        with: Vec::new(),
         signs_in: Vec::new(),
         program: program.into(),
         arguments: String::new(),
@@ -560,7 +561,8 @@ fn a_websocket_carries_the_key_and_hides_it() {
 
 fn nothing_is_asked_before_the_key_is_needed_and_then_once() {
     let bench = Bench::new();
-    bench.simple(json!([{ "print": "nothing" }]));
+    let said = bench.simple(json!([{ "print": "nothing" }]));
+    assert_eq!(said, [json!("nothing")]);
     assert_eq!(bench.person.times(), 0);
     bench.person.says(None);
     let mut steps = vec![];
@@ -1174,7 +1176,6 @@ fn an_agent_keeps_its_own_sign_in() {
         )
     };
     bench.add("ANTHROPIC_API_KEY", ANTHROPIC, anthropic);
-    let folder = bench.project("shop", "ANTHROPIC_API_KEY=hushkey:ANTHROPIC_API_KEY");
     let claude = bench.temp.0.join("claude.exe");
     std::fs::copy(me(), &claude).unwrap();
     let child = json!([far(
@@ -1192,18 +1193,24 @@ fn an_agent_keeps_its_own_sign_in() {
     ])
     .to_string();
     let program = claude.to_str().unwrap();
-    let mut run = bench.command(&folder, &[], &[program, "agent", &steps]);
-    let seen = seen(&run.output().unwrap());
-    assert_eq!((&seen[0], &seen[1]), (&json!(false), &json!(false)));
-    // Its own connection is not opened on the way, so not even the name works.
-    assert_eq!((status(&seen[2]), status(&seen[3])), (401, 401));
-    let child: Value = serde_json::from_str(seen[4]["out"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        status(&child[0]),
-        200,
-        "what the agent starts may use the key"
-    );
+    // The last one is for something else here, and goes to the same site.
+    for (n, variable) in ["ANTHROPIC_API_KEY", "Anthropic_Api_Key", "BOT"]
+        .into_iter()
+        .enumerate()
+    {
+        let env = format!("{variable}=hushkey:ANTHROPIC_API_KEY");
+        let folder = bench.project(&format!("shop{n}"), &env);
+        let mut run = bench.command(&folder, &[], &[program, "agent", &steps]);
+        let seen = seen(&run.output().unwrap());
+        assert_eq!((&seen[0], &seen[1]), (&json!(false), &json!(false)));
+        // Its own connection is not opened on the way, so not even the name works.
+        assert_eq!((status(&seen[2]), status(&seen[3])), (401, 401));
+        let child: Value = serde_json::from_str(seen[4]["out"].as_str().unwrap()).unwrap();
+        let why = "what the agent starts may use the key";
+        assert_eq!(status(&child[0]), 200, "{why}");
+    }
 
+    let folder = bench.project("shop", "ANTHROPIC_API_KEY=hushkey:ANTHROPIC_API_KEY");
     let steps = json!([{ "has": "ANTHROPIC_API_KEY" }]).to_string();
     let with = ["ANTHROPIC_API_KEY"];
     let mut run = bench.command(&folder, &with, &[program, "agent", &steps]);
@@ -1731,8 +1738,8 @@ fn an_ordinary_copy_has_no_administrator_rights() {
 fn a_window_closes_when_nobody_needs_its_answer() {
     let opens: [fn(&dyn Person, &str) -> bool; 3] = [
         |person, key| person.type_in(key).is_some(),
-        |person, key| person.may_export(key, true),
-        |person, key| person.may_delete(key, false),
+        |person, key| person.may_export(key, true).is_ok(),
+        |person, key| person.may_delete(key, false).is_ok(),
     ];
     let temp = Temp::new();
     for (n, open) in opens.into_iter().enumerate() {

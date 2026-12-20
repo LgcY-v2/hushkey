@@ -4,7 +4,6 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
 use super::*;
 use crate::helper::{self, Order, Reply};
-use crate::run::NotAllowed;
 
 pub trait Safe {
     /// The same pipe identifies the vault to all clients. Tests own their stores.
@@ -136,11 +135,7 @@ impl Change {
 
 impl InVault {
     fn ask(&self, order: Order) -> Result<Reply, Fail> {
-        match helper::ask(&self.0, order)? {
-            Reply::No(text) => Err(NotAllowed { code: 77, text }.into()),
-            Reply::NoAnswer(text) => Err(NotAllowed { code: 75, text }.into()),
-            reply => Ok(reply),
-        }
+        helper::ask(&self.0, order)?.answered()
     }
 }
 

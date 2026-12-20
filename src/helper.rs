@@ -118,6 +118,33 @@ pub enum Reply {
     Error(String),
 }
 
+/// A no, or a question that nobody answered. It ends the command with this code.
+#[derive(Debug)]
+pub struct NotAllowed {
+    pub code: i32,
+    text: String,
+}
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for NotAllowed {}
+
+impl Reply {
+    /// The reply, if it is one.
+    pub fn answered(self) -> Result<Self, Fail> {
+        let (code, text) = match self {
+            Self::No(text) => (77, text),
+            Self::NoAnswer(text) => (75, text),
+            reply => return Ok(reply),
+        };
+        Err(NotAllowed { code, text }.into())
+    }
+}
+
 impl From<Refusal> for Reply {
     fn from(refusal: Refusal) -> Self {
         match refusal {
@@ -386,7 +413,7 @@ impl Office {
                 let typed = value.is_none() && !random;
                 let file = vault.file()?;
                 let replaces = file.keys.contains_key(&name);
-                if replaces && !typed && !person.may_delete(&name, true) {
+                if replaces && !typed && !person.may_delete(&name, true)? {
                     return Ok(Reply::No(format!("{name} stays as it is.")));
                 }
                 let value = match (value, random) {
@@ -407,7 +434,7 @@ impl Office {
             Order::Forget { name } => {
                 vault.unlock(person)?;
                 let file = vault.file()?;
-                if file.keys.contains_key(&name) && !person.may_delete(&name, false) {
+                if file.keys.contains_key(&name) && !person.may_delete(&name, false)? {
                     return Ok(Reply::No(format!("{name} was not deleted.")));
                 }
                 vault.forget(file, &name)?;
@@ -417,7 +444,7 @@ impl Office {
             Order::Export { name } => {
                 let file = vault.file()?;
                 file.entry(&name)?;
-                if !person.may_export(&name, file.has_hello()) {
+                if !person.may_export(&name, file.has_hello())? {
                     return Ok(Reply::No(format!("{name} was not exported.")));
                 }
                 Reply::Secret(vault.export(&name, person)?)
@@ -434,7 +461,7 @@ impl Office {
             Order::GiveBack => {
                 vault.unlock(person)?;
                 let change = vault.last_change()?.ok_or("There is nothing to undo.")?;
-                if !person.may_put_back(&change) {
+                if !person.may_put_back(&change)? {
                     return Ok(Reply::No("Nothing was put back.".into()));
                 }
                 // A key that was forgotten since then cannot go back. The others can.

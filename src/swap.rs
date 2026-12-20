@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -21,19 +22,21 @@ pub const REFERENCE: &str = "hushkey:";
 
 /// The names in a text such as `postgres://shop:hushkey:DB_PASSWORD@db:5432`.
 pub fn names_in(text: &str) -> Vec<&str> {
-    let mut names = Vec::new();
+    references(text).into_iter().map(|(name, _)| name).collect()
+}
+
+/// Every `hushkey:NAME` in a text: the name, and where all of it stands.
+pub fn references(text: &str) -> Vec<(&str, Range<usize>)> {
+    let mut all = Vec::new();
     replace_names(text, |name| {
-        names.push(&text[name]);
+        all.push((&text[name.clone()], name.start - REFERENCE.len()..name.end));
         None
     });
-    names
+    all
 }
 
 /// Puts something else in the place of every `hushkey:NAME`.
-pub fn replace_names(
-    text: &str,
-    mut with: impl FnMut(std::ops::Range<usize>) -> Option<String>,
-) -> String {
+pub fn replace_names(text: &str, mut with: impl FnMut(Range<usize>) -> Option<String>) -> String {
     let (mut out, mut done) = (String::new(), 0);
     while let Some(at) = text[done..].find(REFERENCE).map(|at| done + at) {
         let start = at + REFERENCE.len();

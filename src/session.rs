@@ -15,7 +15,7 @@ use crate::gate::Gate;
 use crate::helper::Office;
 use crate::socket::{self, LocalSocket};
 use crate::swap::{Grant, Place, make_stand_in};
-use crate::vault::{Allowed, Entry, Fail, Standing, random_text};
+use crate::vault::{Allowed, Entry, Fail, Rule, Standing, random_text};
 use crate::who::{self, Job, Process};
 use crate::window::{self, Question};
 
@@ -26,8 +26,10 @@ pub struct RunOrder {
     /// More of them, which only files in folders below name. Nobody needs their real
     /// value when the run begins.
     pub below: Vec<String>,
-    /// Those the program signs itself in with. They work for what it starts, and
-    /// its own connections to their hosts are left alone.
+    /// Those that the person chose with `--with`.
+    pub with: Vec<String>,
+    /// Sites where the program signs in by itself. Other keys for them work for what
+    /// it starts, and its own connections are left alone.
     pub signs_in: Vec<String>,
     pub program: PathBuf,
     /// For the window, when a key is handed over before the program begins.
@@ -38,6 +40,14 @@ pub struct RunOrder {
     /// The person's own proxy, and the hosts they reach without it.
     pub proxy: String,
     pub no_proxy: String,
+}
+
+impl RunOrder {
+    /// Whether a key would stand in the way of the program's own sign-in.
+    fn leaves_alone(&self, name: &String, rule: &Rule) -> bool {
+        let is_its_site = |host: &String| self.signs_in.contains(host);
+        !self.with.contains(name) && rule.hosts.iter().any(is_its_site)
+    }
 }
 
 /// What `hushkey run` gives to the program.
@@ -114,7 +124,7 @@ impl Session {
             let value = grant.stand_in.clone().into();
             reply.values.push((name.clone(), value));
             if let Some(base) = &entry.rule.base_env
-                && !order.signs_in.contains(name)
+                && !order.leaves_alone(name, &entry.rule)
                 && !order.below.contains(name)
             {
                 let (port, path) = (gate.port, &entry.rule.base_path);
@@ -155,15 +165,15 @@ impl Session {
         let folder = Folder(office.runs.join(random_text(8)?));
         std::fs::create_dir_all(&folder.0)?;
 
-        let signs_in = order.signs_in.iter();
-        let signs_in = signs_in.filter_map(|name| grants.iter().position(|g| g.name == *name));
+        let signs_in = entries.iter().enumerate();
+        let signs_in = signs_in.filter(|(_, (name, entry))| order.leaves_alone(name, &entry.rule));
         let run = Run {
             desk: office.desk.clone(),
             id,
             job,
             program: order.program.clone(),
             folder: order.folder.clone(),
-            signs_in: signs_in.collect(),
+            signs_in: signs_in.map(|(n, _)| n).collect(),
             grants,
             slots: slots.clone(),
             started: OnceLock::new(),

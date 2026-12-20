@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::who::{is_visible, visible};
+
 /// Everything here was observed by the helper. The asking program supplies no text.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -83,12 +85,7 @@ impl Drop for Sheet {
 }
 
 fn displayable(s: &str) -> bool {
-    !s.chars().any(|c| {
-        c.is_control()
-            || matches!(c,
-        '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' |
-        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    })
+    s.chars().all(is_visible)
 }
 
 fn name(s: &str) -> bool {
@@ -117,15 +114,25 @@ impl Question {
 
 /// Both ends of a long path, which say the most.
 fn shortened(path: &str) -> String {
+    let path = visible(path);
     let letters: Vec<char> = path.chars().collect();
     if letters.len() <= 84 {
-        return path.to_owned();
+        return path;
     }
     let (start, end) = (&letters[..20], &letters[letters.len() - 63..]);
     start.iter().chain(&['…']).chain(end).collect()
 }
 
 impl Sheet {
+    /// Windows takes almost any letter in a path, also one that nobody sees.
+    pub fn ask(question: Question) -> Self {
+        Self::Ask(Question {
+            program: visible(&question.program),
+            folder: visible(&question.folder),
+            ..question
+        })
+    }
+
     /// Names only as many places as fit on a small screen. The terminal names all.
     pub fn undo(places: &[String]) -> Self {
         const MOST: usize = 7;
@@ -425,6 +432,24 @@ mod tests {
                 .announcement(false)
                 .contains("will hold the real key")
         );
+    }
+
+    /// The joiner in this picture is a letter that nobody sees.
+    #[test]
+    fn a_folder_with_an_invisible_letter_is_shown() {
+        let path = "C:\\Work\\👩\u{200d}💻\\.env";
+        let shown = "C:\\Work\\👩\\u{200d}💻\\.env";
+        let Sheet::Undo { undo } = &Sheet::undo(&[path.into()]) else {
+            panic!("another sheet");
+        };
+        assert_eq!(undo, &[shown]);
+        assert!(Sheet::undo(&[path.into()]).valid());
+        let asked = Sheet::ask(Question {
+            program: path.into(),
+            folder: path.into(),
+            ..question()
+        });
+        assert!(asked.valid());
     }
 
     #[test]

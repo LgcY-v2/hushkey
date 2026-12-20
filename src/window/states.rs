@@ -3,6 +3,7 @@ pub mod model;
 pub mod paint;
 pub mod ui;
 
+use hushkey::who;
 use model::*;
 use paint::*;
 use std::{

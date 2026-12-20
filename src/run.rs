@@ -6,10 +6,9 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use memchr::memmem;
-
 use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{self, Order, Reply, send};
+use crate::providers;
 use crate::scan::slots::Spelling;
 use crate::scan::{Format, Pc, SIGNS_IN, account, env_files_below, is_open_key};
 use crate::session::{Opened, RunOrder};
@@ -29,21 +28,6 @@ pub struct Ended {
     /// there read the file themselves, so they need a run of their own.
     pub out_of_reach: Vec<(String, PathBuf)>,
 }
-
-/// The command did not start, because nobody allowed a key it needs at once.
-#[derive(Debug)]
-pub struct NotAllowed {
-    pub code: i32,
-    pub text: String,
-}
-
-impl std::fmt::Display for NotAllowed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
-impl std::error::Error for NotAllowed {}
 
 /// Runs `command` with every key the folder and the environment name, and with
 /// the keys in `with`, also those the agent would sign in with. `before` sees
@@ -79,6 +63,7 @@ pub fn run(
     let order = RunOrder {
         names: plan.names.iter().cloned().collect(),
         below: plan.below.keys().cloned().collect(),
+        with: with.to_vec(),
         signs_in: plan.signs_in.iter().cloned().collect(),
         program: program.clone(),
         arguments: args.join(" "),
@@ -88,11 +73,8 @@ pub fn run(
         no_proxy: std::env::var("NO_PROXY").unwrap_or_default(),
     };
     let (reply, mut helper) = send(pipe, Order::Run(order))?;
-    let opened = match reply {
-        Reply::Run(opened) => opened,
-        Reply::No(text) => return Err(NotAllowed { code: 77, text }.into()),
-        Reply::NoAnswer(text) => return Err(NotAllowed { code: 75, text }.into()),
-        _ => return Err(helper::UNKNOWN_ANSWER.into()),
+    let Reply::Run(opened) = reply.answered()? else {
+        return Err(helper::UNKNOWN_ANSWER.into());
     };
     let mut ended = Ended {
         code: 1,
@@ -102,8 +84,8 @@ pub fn run(
         out_of_reach: Vec::new(),
     };
     for name in &opened.out_of_reach {
-        if let Some(below) = plan.below.remove(name) {
-            ended.out_of_reach.push((name.clone(), below.file));
+        if let Some(file) = plan.below.remove(name) {
+            ended.out_of_reach.push((name.clone(), file));
         }
     }
     before(&ended);
@@ -219,22 +201,21 @@ struct Plan {
     /// Variables in double quotes, in which `\n` is the end of a line.
     quoted: BTreeSet<String>,
     remove: Vec<String>,
+    /// The sites where the program signs in by itself.
     signs_in: BTreeSet<String>,
-    /// Keys that only `.env` files in the folders below name.
-    below: BTreeMap<String, Below>,
+    /// Keys that only `.env` files in the folders below name, each with the first of
+    /// them. A program that reads such a file sends `hushkey:NAME` as it stands there,
+    /// and the name is enough for the gate. So no variable of the run gets it.
+    below: BTreeMap<String, PathBuf>,
     /// Files that Windows did not let us read. They may name a key.
     unread: Vec<String>,
     /// Variables of this terminal that are real keys.
     open: BTreeSet<String>,
 }
 
-/// A program that reads such a file sends `hushkey:NAME` as it stands there, and the
-/// name is enough for the gate. So nothing of it goes into the variables of the run.
-#[derive(Debug, PartialEq)]
-struct Below {
-    /// The first file that names the key, and all variables that do.
-    file: PathBuf,
-    variables: BTreeSet<String>,
+/// Whether a file that cannot be read as settings names a key all the same.
+fn names_a_key(bytes: &[u8]) -> bool {
+    !names_in(&String::from_utf8_lossy(bytes)).is_empty()
 }
 
 fn names_of(values: &BTreeSet<String>) -> BTreeSet<String> {
@@ -280,7 +261,7 @@ impl Plan {
             let line = format!("Could not read {}: {why}", path.display());
             match std::fs::read(&path) {
                 // A file that names no key has no say in whether a command starts.
-                Ok(bytes) if memmem::find(&bytes, REFERENCE.as_bytes()).is_none() => {}
+                Ok(bytes) if !names_a_key(&bytes) => {}
                 Ok(_) => return Err(line.into()),
                 Err(_) => plan.unread.push(line),
             }
@@ -336,9 +317,7 @@ impl Plan {
         }
         for (path, reading) in files {
             let Ok(reading) = reading else {
-                let holds_one =
-                    |bytes: Vec<u8>| memmem::find(&bytes, REFERENCE.as_bytes()).is_some();
-                if std::fs::read(&path).map_or(true, holds_one) {
+                if std::fs::read(&path).map_or(true, |bytes| names_a_key(&bytes)) {
                     self.unread
                         .push(format!("Could not read {}", path.display()));
                 }
@@ -346,14 +325,10 @@ impl Plan {
             };
             for slot in reading.slots {
                 for name in names_in(&slot.value) {
-                    if self.names.contains(name) {
-                        continue;
+                    if !self.names.contains(name) && !self.below.contains_key(name) {
+                        let file = path.strip_prefix(root).unwrap_or(&path);
+                        self.below.insert(name.to_owned(), file.to_owned());
                     }
-                    let below = self.below.entry(name.to_owned()).or_insert_with(|| Below {
-                        file: path.strip_prefix(root).unwrap_or(&path).to_owned(),
-                        variables: BTreeSet::new(),
-                    });
-                    below.variables.insert(slot.name.clone());
                 }
             }
         }
@@ -366,19 +341,17 @@ impl Plan {
             .iter()
             .find(|(agent, ..)| program.eq_ignore_ascii_case(agent));
         for variable in known.map_or(&[][..], |(.., variables)| variables) {
-            let below = self.below.iter();
-            let below = below.filter(|(_, below)| below.variables.contains(*variable));
-            self.signs_in.extend(below.map(|(name, _)| name.clone()));
-            let Some(value) = self.variables.get(*variable) else {
-                continue;
+            let provider = providers::find(variable, "");
+            self.signs_in
+                .extend(provider.iter().flat_map(|p| p.hosts.clone()));
+            // For Windows, names in other letters are the same variable.
+            let is_in_the_way = |name: &String, value: &mut String| {
+                let keys = names_in(value);
+                let is_wanted = keys.iter().any(|key| with.iter().any(|name| name == key));
+                name.eq_ignore_ascii_case(variable) && !keys.is_empty() && !is_wanted
             };
-            let names: Vec<String> = names_in(value).into_iter().map(String::from).collect();
-            if names.is_empty() || names.iter().any(|name| with.contains(name)) {
-                continue;
-            }
-            self.signs_in.extend(names);
-            self.variables.remove(*variable);
-            self.remove.push((*variable).to_owned());
+            let taken = self.variables.extract_if(.., is_in_the_way);
+            self.remove.extend(taken.map(|(name, _)| name));
         }
     }
 }
@@ -570,18 +543,15 @@ mod tests {
             ("shop/web/node_modules/x/.env", "X=hushkey:FOREIGN"),
             ("other/.env", "X=hushkey:OTHER"),
         ]);
-        let mut plan = project.plan("shop/web", &[], &[]);
+        let plan = project.plan("shop/web", &[], &[]);
         assert_eq!(plan.names, BTreeSet::from(["TOP".into()]));
         let below: Vec<&str> = plan.below.keys().map(String::as_str).collect();
         assert_eq!(below, ["CLAUDE", "DB"]);
-        assert_eq!(plan.below["DB"].file, Path::new("api/.env"));
+        assert_eq!(plan.below["DB"], Path::new("api/.env"));
         assert!(
             !plan.variables.contains_key("DB"),
             "the program reads its file"
         );
-        // Claude Code signs in with its own account there, too.
-        plan.leave_sign_in("claude", &[]);
-        assert_eq!(plan.signs_in, BTreeSet::from(["CLAUDE".into()]));
 
         // In the person's own folder, this would read everything they have.
         let nothing = std::iter::empty();
@@ -623,20 +593,25 @@ mod tests {
 
     #[test]
     fn an_agent_keeps_its_own_sign_in_unless_asked() {
-        let project = Project::new(&[(".env", "ANTHROPIC_API_KEY=hushkey:CLAUDE\nB=hushkey:B")]);
-        let mut plan = project.plan("", &[], &[]);
-        plan.leave_sign_in("C:\\bin\\Claude.exe", &[]);
-        assert_eq!(plan.remove, ["ANTHROPIC_API_KEY"]);
-        assert!(!plan.variables.contains_key("ANTHROPIC_API_KEY"));
-        assert!(plan.names.contains("CLAUDE"), "programs it starts need it");
-        assert!(plan.signs_in.contains("CLAUDE"));
-
-        for (program, with) in [("python", vec![]), ("claude", vec!["CLAUDE".to_owned()])] {
+        // Windows takes both for one variable.
+        for variable in ["ANTHROPIC_API_KEY", "Anthropic_Api_Key"] {
+            let text = format!("{variable}=hushkey:CLAUDE\nB=hushkey:B");
+            let project = Project::new(&[(".env", &text)]);
             let mut plan = project.plan("", &[], &[]);
-            plan.leave_sign_in(program, &with);
-            assert!(plan.remove.is_empty() && plan.signs_in.is_empty());
-            assert!(plan.variables.contains_key("ANTHROPIC_API_KEY"));
+            plan.leave_sign_in("C:\\bin\\Claude.exe", &[]);
+            assert_eq!(plan.remove, [variable]);
+            assert!(!plan.variables.contains_key(variable));
+            assert!(plan.names.contains("CLAUDE"), "programs it starts need it");
+            assert_eq!(plan.signs_in, BTreeSet::from(["api.anthropic.com".into()]));
+
+            for (program, with) in [("python", vec![]), ("claude", vec!["CLAUDE".to_owned()])] {
+                let mut plan = project.plan("", &[], &[]);
+                plan.leave_sign_in(program, &with);
+                assert!(plan.remove.is_empty());
+                assert!(plan.variables.contains_key(variable));
+            }
         }
+        let project = Project::new(&[(".env", "ANTHROPIC_API_KEY=hushkey:CLAUDE")]);
         let mut own = project.plan("", &[], &[]);
         own.variables
             .insert("ANTHROPIC_API_KEY".into(), "their own".into());
@@ -678,6 +653,12 @@ mod tests {
         let project = Project::new(&[(".env", "A=hushkey:A"), (".vscode/mcp.json", broken)]);
         let plan = project.plan("", &[], &[]);
         assert_eq!(plan.names, BTreeSet::from(["A".into()]));
+
+        // A port and a half sentence name none.
+        let port = r#"{ "servers": { "a": { "args": [], "args": ["http://hushkey:8080"] } } }"#;
+        let word = r#"{ "note": "written as hushkey: and a name", "#;
+        let project = Project::new(&[(".vscode/mcp.json", port), (".mcp.json", word)]);
+        assert!(project.plan("", &[], &[]).names.is_empty());
 
         let project = Project::new(&[(".mcp.json", r#"{ "env": "hushkey:B", "#)]);
         let nothing = std::iter::empty();

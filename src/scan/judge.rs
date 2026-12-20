@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::slots::{Slot, Spelling};
 use crate::providers::{self, Provider};
-use crate::swap::replace_names;
+use crate::swap::references;
 use crate::vault::{Rule, Standing};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,15 +64,11 @@ pub fn judge<'a>(
     if value.trim().is_empty() {
         return Verdict::Nothing;
     }
-    let mut moved = Vec::new();
-    replace_names(value, |name| {
-        moved.push(name);
-        None
-    });
-    let is_plain = |at: &Range<usize>| moved.iter().all(|n| n.end <= at.start || at.end <= n.start);
-    let sign_in = token_in_address(value).or_else(|| password_in_address(value));
-    let in_address = sign_in.into_iter().chain(secrets_in_query(value));
-    let mut in_address = in_address.filter(is_plain);
+    let moved: Vec<_> = references(value).into_iter().map(|(_, at)| at).collect();
+    let is_plain = |at: &Range<usize>| moved.iter().all(|m| m.end <= at.start || at.end <= m.start);
+    let mut in_address = secrets_in_sign_in(value, &moved);
+    in_address.extend(secrets_in_query(value));
+    let mut in_address = in_address.into_iter().filter(is_plain);
     if let Some(at) = in_address.next() {
         let is_one = in_address.all(|other| value[other] == value[at.clone()]);
         let kind = match is_one {
@@ -108,7 +104,13 @@ pub fn judge<'a>(
     let provider = providers::find(&name, key).filter(|_| looks_random(key));
     if let Some(provider) = provider {
         let mut hosts = provider.hosts.clone();
-        let sites = beside.filter(|slot| provider.site_vars.contains(&slot.name));
+        let names = |slot: &&Slot| {
+            provider
+                .site_vars
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(&slot.name))
+        };
+        let sites = beside.filter(names);
         let sites: BTreeSet<String> = sites.filter_map(|site| host_of(&site.value)).collect();
         // With two sites, only the person knows which one the key is for.
         if sites.len() == 1 {
@@ -168,6 +170,7 @@ pub fn judge<'a>(
 pub fn is_open_key(name: &str, value: &str) -> bool {
     let slot = Slot {
         server: None,
+        section: "",
         name: name.to_owned(),
         value: value.to_owned(),
         at: 0..value.len(),
@@ -229,10 +232,13 @@ pub fn rule(name: &str, kind: &Kind) -> Rule {
 /// Whole words only: `MONKEY` and `KEYBOARD` hold no key. Neither does a name that
 /// goes on, such as `DB_PASSWORD_FILE` or `PASSWORD_MIN_LENGTH`.
 fn names_a_secret(name: &str) -> bool {
-    const SECRETS: [&str; 10] = [
+    const SECRETS: [&str; 13] = [
         "KEY",
         "APIKEY",
+        "ACCESSKEY",
         "TOKEN",
+        "AUTHTOKEN",
+        "ACCESSTOKEN",
         "SECRET",
         "PASSWORD",
         "PASSWD",
@@ -305,56 +311,72 @@ fn key_start(value: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// `scheme://user:password@host`: where the user and the password stand.
-fn sign_in(value: &str) -> Option<Range<usize>> {
-    let start = value.find("://")? + 3;
-    let end = value[start..]
-        .find(['/', '?', '#'])
-        .map_or(value.len(), |n| start + n);
-    Some(start..value[start..end].rfind('@')? + start)
-}
+/// `scheme://user:password@host`: where the password stands, and the user if that is
+/// the key of a known service, as in `https://ghp_...@github.com`. `moved` are the
+/// references in this value, and each brings a colon of its own.
+fn secrets_in_sign_in(value: &str, moved: &[Range<usize>]) -> Vec<Range<usize>> {
+    let Some(start) = value.find("://").map(|at| at + 3) else {
+        return Vec::new();
+    };
+    let host = value[start..].split(['/', '?', '#']).next();
+    let Some(end) = host.and_then(|host| host.rfind('@')).map(|at| start + at) else {
+        return Vec::new();
+    };
+    let name = moved.iter().find(|name| name.start == start);
+    let behind = name.map_or(start, |name| name.end);
+    let colon = value[behind..end].find(':').map_or(end, |at| behind + at);
+    let (user, password) = (start..colon, end.min(colon + 1)..end);
 
-fn password_in_address(value: &str) -> Option<Range<usize>> {
-    let at = sign_in(value)?;
-    let colon = value[at.clone()].find(':')? + at.start + 1;
-    let password = &value[colon..at.end];
-    (!password.is_empty() && !is_placeholder(password)).then_some(colon..at.end)
-}
-
-/// `https://ghp_...@github.com`: a key of a known service in the place of the user.
-fn token_in_address(value: &str) -> Option<Range<usize>> {
-    let at = sign_in(value)?;
-    let user = value[at.clone()].split(':').next()?;
-    let is_key = looks_random(user) && providers::find("", user).is_some();
-    is_key.then_some(at.start..at.start + user.len())
+    let is_key = |user: &str| looks_random(user) && providers::find("", user).is_some();
+    let is_secret = |password: &str| {
+        // What services want there when the user is the key.
+        let is_fixed = ["x", "X", "x-oauth-basic"].contains(&password);
+        !password.is_empty() && !is_fixed && !is_placeholder(password)
+    };
+    let mut all = Vec::new();
+    all.extend(is_key(&value[user.clone()]).then_some(user));
+    all.extend(is_secret(&value[password.clone()]).then_some(password));
+    all
 }
 
 /// `?password=...&apiKey=...` behind an address: where the secrets stand.
-fn secrets_in_query(value: &str) -> Vec<Range<usize>> {
-    let Some(start) = value
+pub(super) fn secrets_in_query(value: &str) -> Vec<Range<usize>> {
+    let address = value.split('#').next().unwrap_or_default();
+    let query = address
         .find("://")
-        .and_then(|at| Some(at + value[at..].find('?')? + 1))
-    else {
+        .and_then(|at| Some(at + address[at..].find('?')? + 1));
+    let Some(mut at) = query else {
         return Vec::new();
     };
-    let query = value[start..].split('#').next().unwrap_or_default();
-    let mut at = start;
     let mut all = Vec::new();
-    for pair in query.split('&') {
+    for pair in address[at..].split('&') {
         if let Some((name, secret)) = pair.split_once('=') {
-            let name = name.to_ascii_lowercase();
-            let named = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
-            let is_password = named(&["password"]) && !secret.is_empty() && !is_placeholder(secret);
-            let is_key = named(&["key", "token", "secret"])
-                && !named(&["public_key", "publishable_key"])
+            let words = in_words(name);
+            let is_password = words.ends_with("PASSWORD");
+            let is_public = ["PUBLIC_KEY", "PUBLISHABLE_KEY", "ANON_KEY", "PAGE_TOKEN"];
+            let is_key = names_a_secret(&words) && !is_public.iter().any(|w| words.ends_with(w))
                 || providers::find("", secret).is_some();
-            if is_password || is_key && looks_random(secret) {
+            if is_password && !secret.is_empty() && !is_placeholder(secret)
+                || is_key && looks_random(secret)
+            {
                 all.push(at + name.len() + 1..at + pair.len());
             }
         }
         at += pair.len() + 1;
     }
     all
+}
+
+/// `apiKey` and `api-key` as `API_KEY`.
+fn in_words(name: &str) -> String {
+    let mut words = String::new();
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && words.ends_with(|c: char| c.is_ascii_lowercase()) {
+            words.push('_');
+        }
+        words.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+    }
+    words.to_ascii_uppercase()
 }
 
 /// The host of an address, with its port if that is not the usual one.

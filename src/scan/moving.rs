@@ -8,6 +8,8 @@ pub struct Moved {
     /// MCP servers that now start through `hushkey run`.
     pub servers: usize,
     pub names: BTreeMap<String, Kind>,
+    /// Everything that the vault took, also for a place that did not change then.
+    pub stored: BTreeSet<String>,
     /// Windows variables. Programs that are open still have the old value.
     pub variables: Vec<String>,
     /// Places that still hold their keys, and why.
@@ -129,6 +131,7 @@ fn drafts<'a>(
                         rule: rule.clone(),
                         provider: found.kind.provider().map(|p| p.name.clone()),
                     })?;
+                    moved.stored.insert(stored.name.clone());
                     all_stored.push((&found.secret, rule, stored.clone()));
                     stored
                 }

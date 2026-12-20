@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use hushkey::ask::AtThisPc;
 use hushkey::harden::is_administrator;
-use hushkey::helper::{self, Order, Parts, Reply};
+use hushkey::helper::{self, NotAllowed, Order, Parts, Reply};
 use hushkey::providers;
 use hushkey::roads::Roads;
-use hushkey::run::{NotAllowed, run};
+use hushkey::run::run;
 use hushkey::scan::{InVault, report};
 use hushkey::vault::{Entry, Fail, File, Imported, Rule, Standing};
 use hushkey::words::{careful, good, key, quiet, someone_is_there, strong};
@@ -35,11 +35,11 @@ const HELP: &str = "
 const MORE: [(&str, &str); 12] = [
     (
         "scan",
-        "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. Without --move it asks before it moves anything. The first\n  time, it also copies the keys of an old win-dpapi-agent-vault into the vault.",
+        "hushkey scan [--move]\n\n  Looks in this folder, in the settings of your agents, and in the variables of\n  your Windows account. It asks before it moves anything. --move says yes for API\n  keys. Passwords that programs need themselves always wait for a person. The first\n  time, it also copies the keys of an old win-dpapi-agent-vault into the vault.",
     ),
     (
         "run",
-        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env files and in your agent settings works\n  for the command, until it ends. The project is the folder with .git, or this\n  folder if there is none. --with adds a key that no file names. An agent's own\n  sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add it.",
+        "hushkey run [--with NAME] COMMAND [ARGUMENTS]\n\n  Every hushkey:NAME in this project's .env files and in your agent settings works\n  for the command, until it ends. The project is the folder with .git, or this\n  folder if there is none. A password that only a folder below names does not: start\n  the program that needs it there. --with adds a key that no file names. An agent's\n  own sign-in key, such as ANTHROPIC_API_KEY for claude, is left out unless you add\n  it.\n\n  Ends with the code of the command. If that did not start, it is 77 because you\n  said no, 75 because nobody answered, or 1 for anything else.",
     ),
     (
         "add",
@@ -51,7 +51,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "prove",
-        "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. It also tries to open your own vault without\n  you. Ends with code 1 if an attempt gets through or could not be made.",
+        "hushkey prove\n\n  A made-up key, a made-up site on this PC, and a program that tries to take the\n  key with all the rights you have. Ends with code 1 if one of the ten attempts gets\n  through or could not be made. It also tries to open your own vault without you,\n  and says so in a line of its own.",
     ),
     (
         "undo",
@@ -59,7 +59,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "log",
-        "hushkey log\n\n  The last 40 answers: yours, and those that \"This project\" remembers. The whole\n  log is ~\\.hushkey\\log.jsonl. What a key was used for is in the account at its site.",
+        "hushkey log\n\n  The last 40 answers: yours, those that \"This project\" remembers, and what was\n  stopped. More are in log.jsonl and log.old.jsonl in ~\\.hushkey. What a key was used\n  for is in the account at its site.",
     ),
     (
         "lock",
@@ -75,7 +75,7 @@ const MORE: [(&str, &str); 12] = [
     ),
     (
         "hello",
-        "hushkey hello\n\n  Adds Windows Hello to a vault that was made without it.",
+        "hushkey hello\n\n  Adds Windows Hello to a vault that was made without it. Set it up first, in\n  Settings under Sign-in options. A PIN is enough.",
     ),
     (
         "recover",
@@ -195,13 +195,8 @@ fn parts() -> Result<Parts, Fail> {
     })
 }
 
-/// Sends an order. A no, or a question that nobody answered, ends the command.
 fn tell(order: Order) -> Result<Reply, Fail> {
-    match helper::ask(&start::pipe()?, order)? {
-        Reply::No(text) => Err(NotAllowed { code: 77, text }.into()),
-        Reply::NoAnswer(text) => Err(NotAllowed { code: 75, text }.into()),
-        reply => Ok(reply),
-    }
+    helper::ask(&start::pipe()?, order)?.answered()
 }
 
 fn scan(move_now: bool) -> Result<i32, Fail> {

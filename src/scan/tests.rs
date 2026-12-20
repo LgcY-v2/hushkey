@@ -328,8 +328,22 @@ fn leaves_a_file_alone_that_changed_in_the_meantime() {
     std::fs::write(&file, &newer).unwrap();
     let moved = move_keys(&found, &mut Memory::default(), |_| true, 1).unwrap();
     assert_eq!((moved.files, moved.skipped.len()), (0, 1));
+    assert!(moved.names.is_empty() && moved.stored.contains("OPENAI_API_KEY"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
     assert_eq!(fake.files().len(), 1, "no second file stays behind");
+}
+
+#[test]
+fn the_number_of_open_keys_is_unknown_once_a_file_cannot_be_read() {
+    let fake = Fake::new();
+    let (path, _) = one_key(&fake);
+    fake.write("code/broken/.mcp.json", "{");
+    let look = || scan(&fake.pc, &fake.pc.home.join("code"));
+    let before = look();
+    let moved = move_keys(&before, &mut Memory::default(), |_| true, 1).unwrap();
+    assert_eq!(report::still_open(&before, &look(), &moved), Some(0));
+    std::fs::write(&path, b"OPENAI_API_KEY=\xff").unwrap();
+    assert_eq!(report::still_open(&before, &look(), &moved), None);
 }
 
 #[test]
@@ -389,7 +403,7 @@ fn show() {
         1,
     )
     .unwrap();
-    report::print_moved(&moved, &[], found.keys().len(), 0, false);
+    report::print_moved(&moved, &[], found.keys().len(), Some(0), false);
 }
 
 fn one_key(fake: &Fake) -> (PathBuf, String) {
@@ -1459,6 +1473,10 @@ fn every_copy_of_a_password_moves_and_every_byte_comes_back() {
         (ENV, "URL=postgres://Abcd1234xy:Abcd1234xy@db/app\n".into()),
         (
             ENV,
+            "URL=postgres://u@db/app?password=abc123&sslpassword=abc123\n".into(),
+        ),
+        (
+            ENV,
             "DB_PASSWORD=Abcd1234\n123=postgres://u:Abcd1234@db/app\n".into(),
         ),
         (
@@ -1506,21 +1524,53 @@ fn a_secret_behind_the_question_mark_is_found() {
         assert_eq!(read(&path), text);
     }
 
-    let reference = "DATABASE_URL=postgres://u:hushkey:DATABASE_URL@db/app?password=Second123\n";
-    let (.., now) = moved(ENV, reference);
-    assert!(!now.contains("Second123"), "{now}");
+    // One that has a name in the vault hides no other.
+    for address in [
+        "postgres://u:hushkey:DATABASE_URL@db/app?password=Second123",
+        "https://hushkey:LOGIN:Second123@x.test/app",
+        "postgres://db/app?password=Second123&note=hushkey:Second123",
+    ] {
+        let (.., now) = moved(ENV, &format!("DATABASE_URL={address}\n"));
+        assert!(!now.replace("hushkey:Second123", "").contains("Second123"));
+        assert!(now.contains("hushkey:DATABASE_URL"), "{now}");
+    }
+}
 
-    let fake = Fake::new();
-    let two = "postgres://u:Abcd1234@db/app?password=Second123";
-    fake.write("code/a/.env", &format!("DATABASE_URL={two}\n"));
-    fake.write(
-        "code/b/.env",
-        "URL=https://x.test/a?page=2&lang=de&password=&token=short\n",
+#[test]
+fn an_address_with_two_secrets_is_named_and_one_without_is_not() {
+    let token = random(&["gh", "p_"], 36);
+    let value = random(&["A1b2C3d4E5"], 20);
+    let first = |text: String| {
+        let fake = Fake::new();
+        fake.write(ENV, &text);
+        let found = scan(&fake.pc, &fake.pc.home.join("code"));
+        let place = found.places.first()?;
+        Some((place.found[0].kind.clone(), place.found.len()))
+    };
+    for address in [
+        "postgres://u:Abcd1234@db/app?password=Second123".to_owned(),
+        format!("https://{token}:Other123@x.test/app"),
+    ] {
+        let (kind, _) = first(format!("DATABASE_URL={address}\n")).unwrap();
+        assert!(matches!(kind, Kind::Stuck(why) if why.contains("two")));
+    }
+    // What GitHub wants there when the user is the key.
+    let alone = first(format!("REPO=https://{token}:x-oauth-basic@github.com/a\n"));
+    assert_eq!(
+        alone,
+        Some((Kind::HandedOver(judge::Reason::InsideAddress), 1))
     );
-    let found = scan(&fake.pc, &fake.pc.home.join("code"));
-    assert_eq!(found.places.len(), 1);
-    assert!(matches!(found.places[0].found[0].kind, Kind::Stuck(why) if why.contains("two")));
-    assert!(found.is_incomplete());
+    for name in ["apiKey", "x-access-token", "client_secret", "authtoken"] {
+        assert!(first(format!("URL=https://x.test/a?{name}={value}\n")).is_some());
+    }
+    for address in [
+        "https://hushkey:LOGIN@x.test/app".to_owned(),
+        "https://x.test/a?page=2&lang=de&password=&token=short".to_owned(),
+        format!("https://x.test/a?publicKey={value}&pageToken={value}&monkey={value}"),
+        format!("https://x.test/a#b?password=Abc1234&apiKey={value}"),
+    ] {
+        assert_eq!(first(format!("URL={address}\n")), None, "{address}");
+    }
 }
 
 #[test]
@@ -1609,8 +1659,9 @@ fn a_key_goes_only_to_the_one_site_that_stands_beside_it() {
         Kind::StandIn { hosts, .. } => hosts.clone(),
         _ => Vec::new(),
     };
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
         ("SUPABASE_URL=https://a.test", &["a.test"]),
+        ("Supabase_Url=https://a.test", &["a.test"]),
         ("SUPABASE_URL=https://a.test:8443/x", &["a.test:8443"]),
         (
             "SUPABASE_URL=\nVITE_SUPABASE_URL=https://a.test:443",
@@ -1647,9 +1698,22 @@ fn a_key_goes_only_to_the_one_site_that_stands_beside_it() {
 /// An empty history and one that cannot be read are not the same.
 #[test]
 fn a_broken_log_is_not_an_empty_one() {
+    let line = |at: u64| format!(r#"{{"at":{at},"what":"no","program":"a","key":"K","host":"h"}}"#);
+    let shown = report::log_line(&line(1_800_000_000)).unwrap();
+    assert!(
+        shown.contains("2027-01-1") && shown.contains("K"),
+        "{shown}"
+    );
+    // The second number is too large by so little that it would become the year 1601.
+    let without_site = line(1_800_000_000).replace(r#","host":"h""#, "");
+    let (far, farther) = (line(u64::MAX), line(1_833_029_933_771));
+    for broken in [&far, &farther, &without_site, "{}", "\u{fffd}"] {
+        assert_eq!(report::log_line(broken), None, "{broken}");
+    }
+
     let fake = Fake::new();
     let log = fake.write("log.jsonl", "");
-    std::fs::write(&log, b"\xff\xff\n{}\n{\"at\":18446744073709551615}\n").unwrap();
+    std::fs::write(&log, b"\xff\xff\n{}\n").unwrap();
     assert!(report::log(&fake.pc.home).is_ok());
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir(&log).unwrap();
@@ -1756,6 +1820,22 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
             noted,
             "DB_PASSWORD=hushkey:DB_PASSWORD # moved\n".to_owned(),
             "DB_PASSWORD=Abcdef123 # moved\n".to_owned(),
+        ),
+        // Nothing but the space in front tells them apart.
+        (
+            ENV,
+            "DB_PASSWORD=hushkey:DB_PASSWORD\n  DB_PASSWORD=Abcdef123\n",
+            "  DB_PASSWORD=hushkey:DB_PASSWORD\nDB_PASSWORD=hushkey:DB_PASSWORD\n".to_owned(),
+            "  DB_PASSWORD=Abcdef123\nDB_PASSWORD=hushkey:DB_PASSWORD\n".to_owned(),
+        ),
+        // Another layout, in which no line is as it was.
+        (
+            JSON,
+            headers,
+            headers
+                .replace("Abcdef123", "hushkey:DB_PASSWORD")
+                .replace("},\"", "},\n\""),
+            headers.replace("},\"", "},\n\""),
         ),
         // The line that the move wrote has another comment now.
         (
@@ -1894,6 +1974,15 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
             "OTHER=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
             format!("OTHER={reference},{reference}\n"),
         ),
+        // One of them was written like the other.
+        (
+            "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
+            format!("DB_PASSWORD={reference} # moved\n").repeat(2),
+        ),
+        (
+            "DB_PASSWORD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n",
+            format!("DB_PASSWORD={reference} # kept\n").repeat(2),
+        ),
     ];
     for (old, left) in cases {
         let (_fake, mut safe, path, _) = moved(ENV, old);
@@ -1932,6 +2021,30 @@ fn undo_waits_for_a_broken_file_and_for_a_second_name() {
     std::fs::remove_file(&second).unwrap();
     assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().same, 1);
     assert_eq!(read(&path), old);
+}
+
+/// Undo could not say which of them started through Hushkey.
+#[test]
+fn two_servers_with_one_name_are_named_and_stay() {
+    let server = |command: &str, key: &str| {
+        format!(r#""a":{{"command":"{command}","args":[],"env":{{"DB_PASSWORD":"{key}"}}}}"#)
+    };
+    let (one, two) = (server("node", "Abcdef123"), server("python", "Zyxw98765"));
+    let old = format!(r#"{{"servers":{{{one},{two}}}}}"#);
+    let (fake, safe, path, now) = moved(JSON, &old);
+    assert_eq!(now, old);
+    assert!(safe.keys.is_empty());
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    let (_, why) = found.unread.iter().find(|(file, _)| *file == path).unwrap();
+    assert!(why.contains(r#"two servers "a""#), "{why}");
+
+    let apart = format!(
+        r#"{{"projects":{{"x":{{"mcpServers":{{{one}}}}},"y":{{"mcpServers":{{{two}}}}}}}}}"#
+    );
+    let (_fake, mut safe, path, now) = moved(JSON, &apart);
+    std::fs::write(&path, now + "\n").unwrap();
+    assert!(undo(&mut safe, |_| ()).unwrap().unwrap().is_all());
+    assert_eq!(read(&path), apart + "\n");
 }
 
 /// The terminal closed before anyone could read the result.

@@ -74,7 +74,7 @@ impl AccessList {
         // SAFETY: the text ends with a zero, and the result is freed once.
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide(text.as_ref()).as_ptr(),
+                wide(text).as_ptr(),
                 SDDL_REVISION_1,
                 &mut list.0,
                 null_mut(),
@@ -363,9 +363,9 @@ fn begin(
     flags: PROCESS_CREATION_FLAGS,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let exe = std::env::current_exe()?;
-    let mut line = wide(format!("\"{}\" {arguments}", exe.display()).as_ref());
+    let mut line = wide(format!("\"{}\" {arguments}", exe.display()));
     // Windows Management has no desktop to pass on.
-    let mut desktop = wide(r"winsta0\default".as_ref());
+    let mut desktop = wide(r"winsta0\default");
     let mut size = 0;
     // SAFETY: every pointer outlives the calls, and every handle is owned.
     unsafe {
@@ -623,7 +623,7 @@ impl Together {
         let name = format!(r"Global\hushkey-{}", random_text(24)?);
         // SAFETY: the handle is ours until the process ends.
         unsafe {
-            let job = CreateJobObjectW(&list.attributes(), wide(name.as_ref()).as_ptr());
+            let job = CreateJobObjectW(&list.attributes(), wide(&name).as_ptr());
             if job.is_null() {
                 return Err(io::Error::last_os_error().into());
             }
@@ -681,7 +681,7 @@ mod tests {
         const TERMINATE: u32 = 8;
         const WRITE_DAC: u32 = 0x40000;
         let run = Together::empty().unwrap();
-        let name = wide(run.name.as_ref());
+        let name = wide(&run.name);
         // SAFETY: a handle that Windows gives is closed.
         let open = |right| unsafe {
             let job = OpenJobObjectW(right, 0, name.as_ptr());

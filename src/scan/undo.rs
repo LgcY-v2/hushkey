@@ -2,7 +2,7 @@
 //! places, and fingerprints, never a key.
 
 use super::*;
-use crate::swap::{names_in, replace_names};
+use crate::swap::{names_in, references, replace_names};
 use slots::{Edit, Slot, Spelling, apply};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -173,16 +173,18 @@ impl ChangedFile {
         text: &str,
         values: &[(String, Slot)],
     ) -> Vec<Vec<(Range<usize>, Reference)>> {
-        let mut seen = BTreeMap::new();
+        let (mut seen, mut lines) = (BTreeMap::new(), BTreeMap::new());
         let mut in_value = |(field, slot): &(String, Slot)| {
             let mut all = references(&slot.value);
             all.retain(|(name, _)| self.names.contains_key(*name));
-            let line = all.first().map(|_| fingerprint(line(text, &slot.at)));
             let number = |(name, at): (&str, Range<usize>)| {
+                let line = line(text, &slot.place(text, &at).unwrap_or(slot.at.clone()));
+                let known = lines.entry((line.start, line.end));
+                let line = known.or_insert_with(|| fingerprint(&text[line]));
                 let mut reference = Reference {
                     key: name.to_owned(),
                     field: field.clone(),
-                    line: line.clone().unwrap_or_default(),
+                    line: line.clone(),
                     n: 0,
                 };
                 let count = seen.entry(reference.clone()).or_insert(0);
@@ -207,16 +209,18 @@ impl ChangedFile {
         if !self.ours.iter().any(|ours| in_field(&ours)) && now <= earlier.len() {
             return Whose::Earlier;
         }
+        let is_one_missing = !earlier.iter().all(|earlier| all.contains(earlier));
         let before = self.earlier.iter().filter(in_line).count();
         let written = self.ours.iter().filter(in_line).count();
+        let now = all.iter().copied().filter(in_line).count();
         match (before, written) {
-            // A line that is new or changed. It can be an earlier one if one is missing.
-            (0, 0) if earlier.iter().all(|earlier| all.contains(earlier)) => Whose::Ours,
-            (0, 0) => Whose::Unclear,
-            (_, 0) => Whose::Earlier,
+            // More of this line than the move wrote. An earlier one that is missing in
+            // its own line can be among them.
+            (0, _) if now > written && is_one_missing => Whose::Unclear,
             (0, _) => Whose::Ours,
-            // Lines that are the same. With one of them gone, nothing says which is left.
-            _ if all.iter().copied().filter(in_line).count() != before + written => Whose::Unclear,
+            (_, 0) if now <= before => Whose::Earlier,
+            // Lines that are the same. With one more or less, nothing says which is which.
+            _ if now != before + written => Whose::Unclear,
             _ if self.earlier.contains(this) => Whose::Earlier,
             _ => Whose::Ours,
         }
@@ -394,21 +398,13 @@ impl ChangedFile {
     }
 }
 
-/// The whole lines that a value stands in, without the space around them.
-fn line<'a>(text: &'a str, at: &Range<usize>) -> &'a str {
-    let start = text[..at.start].rfind('\n').map_or(0, |end| end + 1);
-    let end = text[at.end..].find('\n').map_or(text.len(), |n| at.end + n);
-    text[start..end].trim()
-}
-
-/// Every `hushkey:NAME` in a value: the name, and where all of it stands.
-fn references(value: &str) -> Vec<(&str, Range<usize>)> {
-    let mut all = Vec::new();
-    replace_names(value, |name| {
-        all.push((&value[name.clone()], name.start - REFERENCE.len()..name.end));
-        None
-    });
-    all
+/// The whole line of a reference. The space in front of it can be all that tells it
+/// from another one.
+fn line(text: &str, at: &Range<usize>) -> Range<usize> {
+    let ends = ['\r', '\n'];
+    let start = text[..at.start].rfind(ends).map_or(0, |end| end + 1);
+    let end = text[at.end..].find(ends).map_or(text.len(), |n| at.end + n);
+    start..end
 }
 
 fn count(text: &str, name: &str) -> usize {

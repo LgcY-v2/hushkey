@@ -13,7 +13,7 @@ use hushkey::ask::{AtThisPc, Person, Stop};
 use hushkey::harden::{as_ordinary, is_administrator, protect_own, start_ordinary};
 use hushkey::helper::{self, Parts};
 use hushkey::roads::Roads;
-use hushkey::vault::{Vault, random_text};
+use hushkey::vault::{Fail, Vault, random_text};
 use hushkey::window::{Answer, Question};
 use hushkey::{hello, start, who};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
@@ -122,8 +122,8 @@ impl Person for Yes {
     fn ask(&self, question: &Question, stop: &Stop) -> Answer {
         AtThisPc::default().ask(question, stop)
     }
-    fn account_only(&self) -> bool {
-        true
+    fn account_only(&self) -> Result<bool, Fail> {
+        Ok(true)
     }
 }
 

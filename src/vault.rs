@@ -364,7 +364,7 @@ impl Vault {
         std::fs::create_dir_all(&self.home)?;
         if person.has_hello() {
             lock_with_hello(&mut file, &root, &self.home, person)?;
-        } else if person.account_only() {
+        } else if person.account_only()? {
             let sealed = B64.encode(protect(&*root, V2_ENTROPY)?);
             file.unlock = vec![Unlock::WindowsAccount { sealed }];
             file.save(&self.home)?;
@@ -764,7 +764,7 @@ fn lock_with_hello(
     let code = Zeroizing::new(groups.join("-"));
     let about = file.about(&"recovery-code");
     let recovery = seal(&code_key(&code, &file.id), &**root, &about)?;
-    if !person.keeps_recovery_code(&code) {
+    if !person.keeps_recovery_code(&code)? {
         return Err("Nothing was changed, because the recovery code was not saved.".into());
     }
     file.unlock = vec![
@@ -977,9 +977,9 @@ mod tests {
             let kept = self.kept.lock().unwrap();
             kept.get(name).cloned().ok_or_else(|| hello::Gone.into())
         }
-        fn keeps_recovery_code(&self, code: &str) -> bool {
+        fn keeps_recovery_code(&self, code: &str) -> Result<bool, Fail> {
             self.codes.lock().unwrap().push(code.into());
-            true
+            Ok(true)
         }
     }
 
@@ -990,8 +990,8 @@ mod tests {
         fn ask(&self, _: &Question, _: &crate::ask::Stop) -> Answer {
             unreachable!("the vault asks nothing")
         }
-        fn account_only(&self) -> bool {
-            self.0
+        fn account_only(&self) -> Result<bool, Fail> {
+            Ok(self.0)
         }
     }
 

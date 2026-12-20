@@ -126,7 +126,7 @@ impl Job {
     pub fn named(name: &str) -> io::Result<Self> {
         // SAFETY: the handle is checked and then owned.
         unsafe {
-            let job = OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name.as_ref()).as_ptr());
+            let job = OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name).as_ptr());
             match job.is_null() {
                 true => Err(io::Error::last_os_error()),
                 false => Ok(Self(OwnedHandle::from_raw_handle(job))),
@@ -382,24 +382,30 @@ pub fn shown_arguments(arguments: &str) -> String {
         out.push_str(&piece[word.len()..]);
         before = piece;
     }
-    let mut clean = String::new();
-    for c in out.chars() {
-        if clean.chars().count() >= LONGEST {
-            clean.push('…');
-            break;
-        }
-        match c {
-            '\n' | '\r' | '\t' => clean.push(' '),
-            c if c.is_control() || is_invisible(c) => clean.extend(c.escape_unicode()),
-            c => clean.push(c),
-        }
+    let out = visible(&out.replace(['\n', '\r', '\t'], " "));
+    match out.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &out[..end]),
+        None => out,
     }
-    clean
 }
 
-fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+/// Whether a person can see this letter. Some others change how the rest looks.
+pub fn is_visible(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// A text with the other letters as their number, such as `\u{200d}` in `👩‍💻`.
+pub fn visible(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match is_visible(c) {
+            true => out.push(c),
+            false => out.extend(c.escape_unicode()),
+        }
+    }
+    out
 }
 
 fn looks_secret(word: &str) -> bool {
@@ -415,8 +421,8 @@ fn looks_secret(word: &str) -> bool {
     long || (word.len() >= 16 && !known_start(word).is_empty() && !word.contains("hushkey"))
 }
 
-pub fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
+pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
 }
 
 pub fn last_error(what: &str) -> crate::vault::Fail {

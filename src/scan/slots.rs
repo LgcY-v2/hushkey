@@ -15,6 +15,8 @@ use crate::vault::Fail;
 pub struct Slot {
     /// The MCP server it belongs to.
     pub server: Option<usize>,
+    /// The part of the settings, such as `env`. Two of them can have one name.
+    pub section: &'static str,
     pub name: String,
     pub value: String,
     /// Where the file has it, without its quotes.
@@ -125,13 +127,21 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Keeps a value. True if it names a key in the vault.
+    fn add(&mut self, slot: Option<Slot>) -> bool {
+        let names_a_key = |slot: &Slot| !names_in(&slot.value).is_empty();
+        let found = slot.as_ref().is_some_and(names_a_key);
+        self.slots.extend(slot);
+        found
+    }
+
     /// Every value that can be or name a key, each with a name for its field. That
     /// name stays the same when an agent writes the file in another order.
     pub fn values(self) -> Vec<(String, Slot)> {
         let servers = self.servers;
         let live = self.slots.into_iter().map(|slot| {
             let server = slot.server.map(|n| &servers[n].path);
-            (format!("{server:?} {}", slot.name), slot)
+            (format!("{server:?} {} {}", slot.section, slot.name), slot)
         });
         let notes = self.notes.into_iter();
         live.chain(notes.map(|slot| (format!("#{}", slot.name), slot)))
@@ -267,6 +277,7 @@ pub fn env(text: &str) -> Reading {
             }
             let slot = Slot {
                 server: None,
+                section: "",
                 name: name.to_owned(),
                 value,
                 at,
@@ -353,7 +364,7 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
         if let Some(env) = root.get_object("env") {
             for property in &env.properties {
                 let name = property.name.as_str();
-                json_slot(name, &property.value, None, &mut reading.slots);
+                reading.add(json_slot(None, "env", name, &property.value));
             }
         }
         json_servers(text, root, &mut Vec::new(), &mut reading)?;
@@ -390,7 +401,13 @@ fn json_servers(
         if matches!(path[path.len() - 1].as_str(), "mcpServers" | "servers") {
             for server in &inner.properties {
                 if let Json::Object(settings) = &server.value {
-                    path.push(server.name.as_str().to_owned());
+                    let name = server.name.as_str();
+                    path.push(name.to_owned());
+                    if reading.servers.iter().any(|known| known.path == *path) {
+                        return Err(
+                            format!("it has two servers \"{name}\". Rename one first").into()
+                        );
+                    }
                     json_server(text, settings, path, reading)?;
                     path.pop();
                 }
@@ -423,22 +440,22 @@ fn json_server(
         syntax: Syntax::Json,
     });
     let mut reads_the_vault = false;
-    for values in ["env", "headers"] {
+    for section in ["env", "headers"] {
         for property in settings
-            .get_object(values)
+            .get_object(section)
             .iter()
             .flat_map(|v| &v.properties)
         {
-            let name = property.name.as_str();
-            reads_the_vault |= json_slot(name, &property.value, number, &mut reading.slots);
+            let (name, value) = (property.name.as_str(), &property.value);
+            reads_the_vault |= reading.add(json_slot(number, section, name, value));
         }
     }
     for arg in args.iter().flat_map(|a| &a.elements) {
-        reads_the_vault |= json_slot("", arg, number, &mut reading.slots);
+        reads_the_vault |= reading.add(json_slot(number, "args", "", arg));
     }
     for address in ADDRESSES {
         if let Some(value) = settings.get(address) {
-            json_slot(address, &value.value, number, &mut reading.slots);
+            reading.add(json_slot(number, "", address, &value.value));
         }
     }
     reading.servers.push(Server {
@@ -467,19 +484,22 @@ fn with_comma(text: &str, end: usize) -> usize {
     }
 }
 
-/// Adds a value that is text. True if it names a key in the vault.
-fn json_slot(name: &str, value: &Json, server: Option<usize>, slots: &mut Vec<Slot>) -> bool {
-    let Json::StringLit(string) = value else {
-        return false;
-    };
-    slots.push(Slot {
+/// A value, if it is text.
+fn json_slot(
+    server: Option<usize>,
+    section: &'static str,
+    name: &str,
+    value: &Json,
+) -> Option<Slot> {
+    let string = value.as_string_lit()?;
+    Some(Slot {
         server,
+        section,
         name: name.to_owned(),
         value: string.value.to_string(),
         at: string.range.start + 1..string.range.end - 1,
         spelling: Spelling::Escapes,
-    });
-    !names_in(&string.value).is_empty()
+    })
 }
 
 /// The settings of Codex.
@@ -529,19 +549,20 @@ pub fn toml(text: &str) -> Result<Reading, Fail> {
             })
         });
         let mut reads_the_vault = false;
-        for values in ["env", "http_headers"] {
-            let values = settings.get(values).and_then(|item| item.as_table_like());
+
+        for section in ["env", "http_headers"] {
+            let values = settings.get(section).and_then(|item| item.as_table_like());
             for (name, value) in values.iter().flat_map(|v| TableLike::iter(*v)) {
                 if let Some(value) = value.as_value() {
-                    reads_the_vault |= toml_slot(text, name, value, number, &mut reading.slots);
+                    reads_the_vault |= reading.add(toml_slot(text, number, section, name, value));
                 }
             }
         }
         for arg in args.iter().flat_map(|a| a.iter()) {
-            reads_the_vault |= toml_slot(text, "", arg, number, &mut reading.slots);
+            reads_the_vault |= reading.add(toml_slot(text, number, "args", "", arg));
         }
         if let Some(url) = value("url") {
-            toml_slot(text, "url", url, number, &mut reading.slots);
+            reading.add(toml_slot(text, number, "", "url", url));
         }
         reading.servers.push(Server {
             path: vec![name.to_owned()],
@@ -561,14 +582,12 @@ fn toml_arg(text: &str, value: &Toml) -> Option<(String, Range<usize>)> {
 /// Like `json_slot`.
 fn toml_slot(
     text: &str,
+    server: Option<usize>,
+    section: &'static str,
     name: &str,
     value: &Toml,
-    server: Option<usize>,
-    slots: &mut Vec<Slot>,
-) -> bool {
-    let (Some(string), Some(at)) = (value.as_str(), value.span()) else {
-        return false;
-    };
+) -> Option<Slot> {
+    let (string, at) = (value.as_str()?, value.span()?);
     let raw = &text[at.clone()];
     let is_long = raw.starts_with("\"\"\"") || raw.starts_with("\'\'\'");
     let quotes = if is_long { 3 } else { 1 };
@@ -576,8 +595,9 @@ fn toml_slot(
     let first = raw[quotes..].strip_prefix('\r').unwrap_or(&raw[quotes..]);
     let first = first.strip_prefix('\n').filter(|_| is_long);
     let start = first.map_or(quotes, |first| raw.len() - first.len());
-    slots.push(Slot {
+    Some(Slot {
         server,
+        section,
         name: name.to_owned(),
         value: string.to_owned(),
         at: at.start + start..at.end - quotes,
@@ -585,8 +605,7 @@ fn toml_slot(
             true => Spelling::Plain,
             false => Spelling::Escapes,
         },
-    });
-    !names_in(string).is_empty()
+    })
 }
 
 #[cfg(test)]

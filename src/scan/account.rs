@@ -1,8 +1,7 @@
 //! The variables Windows gives to every program of this user.
 
-use std::ffi::OsStr;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
@@ -23,6 +22,7 @@ use windows_sys::core::BOOL;
 
 use super::slots::{Reading, Slot, Spelling};
 use crate::vault::Fail;
+use crate::who::wide;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -42,6 +42,7 @@ impl Variable {
         Reading {
             slots: vec![Slot {
                 server: None,
+                section: "",
                 name: self.name.clone(),
                 value: value.to_owned(),
                 at: 0..value.len(),
@@ -262,10 +263,6 @@ fn check(result: u32) -> io::Result<()> {
     } else {
         Err(io::Error::from_raw_os_error(result as i32))
     }
-}
-
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-    text.as_ref().encode_wide().chain([0]).collect()
 }
 
 #[cfg(test)]

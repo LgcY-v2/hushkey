@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::swap::REFERENCE;
+use crate::swap::{REFERENCE, references};
 use crate::vault::{self, Fail, Rule};
 pub use judge::{Kind, SIGNS_IN, is_open_key};
 pub use moving::{Moved, move_keys};
@@ -449,9 +449,15 @@ fn project_files(
 }
 
 /// The `.env` files of a folder and of the folders in it, and what stands in them. Also
-/// whether it looked into all of them, and not only into the first `most`. A folder
-/// that cannot be opened holds nothing that a program could read either.
-pub(crate) fn env_files_below(folder: &Path, most: usize) -> (Vec<EnvFile>, bool) {
+/// false if there are more than `most` folders, because then it looked into no others.
+/// It follows no link to a folder, and it passes over a folder that it cannot open.
+pub(crate) fn env_files_below(
+    folder: &Path,
+    most: usize,
+) -> (
+    impl Iterator<Item = (PathBuf, Result<Reading, Fail>)> + use<>,
+    bool,
+) {
     let (files, is_all) = project_files(folder, most, &mut Vec::new());
     let files = files
         .into_iter()
@@ -460,10 +466,8 @@ pub(crate) fn env_files_below(folder: &Path, most: usize) -> (Vec<EnvFile>, bool
         let reading = read_file(&path, format).map(|(reading, _)| reading);
         (path, reading)
     };
-    (files.map(read).collect(), is_all)
+    (files.map(read), is_all)
 }
-
-pub(crate) type EnvFile = (PathBuf, Result<Reading, Fail>);
 
 fn read_file(path: &Path, format: Format) -> Result<(Reading, String), Fail> {
     let text = std::fs::read_to_string(path)?;
@@ -479,6 +483,7 @@ fn read(format: Format, text: &str) -> Result<Reading, Fail> {
         Format::Copy => Ok(Reading {
             slots: vec![Slot {
                 server: None,
+                section: "",
                 name: String::new(),
                 value: text.to_owned(),
                 at: 0..text.len(),
@@ -667,16 +672,13 @@ fn whole<'a>(text: &'a str, secret: &'a str) -> impl Iterator<Item = Range<usize
 /// that ends in `?password=`, and there a short one counts too.
 fn all_places(value: &str, key: Range<usize>) -> Vec<Range<usize>> {
     let secret = &value[key.clone()];
-    let low = value.to_ascii_lowercase();
-    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    let named = low
-        .match_indices("password=")
-        .filter(|(at, _)| !low[..*at].ends_with(part))
-        .map(|(at, name)| at + name.len());
-    let named = named.filter(|at| value[*at..].split(['&', '#']).next() == Some(secret));
-    let named = named.map(|at| at..at + secret.len());
+    let named = judge::secrets_in_query(value).into_iter();
+    let named = named.filter(|at| &value[at.clone()] == secret);
     let mut all: Vec<_> = whole(value, secret).chain(named).collect();
-    all.retain(|at| at.start >= key.end || at.end <= key.start);
+    // The name of a key in the vault can be the word that is the secret here.
+    let taken = references(value).into_iter().map(|(_, at)| at);
+    let taken: Vec<_> = taken.chain([key.clone()]).collect();
+    all.retain(|at| taken.iter().all(|t| t.end <= at.start || at.end <= t.start));
     all.push(key);
     all.sort_by_key(|at| at.start);
     all.dedup();

@@ -2,6 +2,7 @@
 use super::model::*;
 use crate::ask::Stop;
 use crate::harden;
+use crate::vault::Fail;
 use std::{
     fs::File,
     io::{Read, Write},
@@ -132,31 +133,44 @@ fn answer(sheet: Sheet, stop: &Stop) -> Answer {
     a
 }
 pub fn show(question: Question, stop: &Stop) -> Answer {
-    answer(Sheet::Ask(question), stop)
+    answer(Sheet::ask(question), stop)
 }
-pub fn recovery(code: &str, stop: &Stop) -> bool {
+
+/// The text for `Answer::NotShown`.
+pub const NOT_SHOWN: &str = "Hushkey could not show its window, so nobody was asked. Try again.";
+
+/// A yes or a no, or why nobody was asked.
+type Confirmed = std::result::Result<bool, Fail>;
+
+fn confirmed(sheet: Sheet, stop: &Stop) -> Confirmed {
+    match answer(sheet, stop) {
+        Answer::NotShown => Err(NOT_SHOWN.into()),
+        answer => Ok(answer == Answer::Once),
+    }
+}
+pub fn recovery(code: &str, stop: &Stop) -> Confirmed {
     let recovery = code.into();
-    answer(Sheet::Recovery { recovery }, stop) == Answer::Once
+    confirmed(Sheet::Recovery { recovery }, stop)
 }
-pub fn account_only(stop: &Stop) -> bool {
-    answer(Sheet::Account { account_only: true }, stop) == Answer::Once
+pub fn account_only(stop: &Stop) -> Confirmed {
+    confirmed(Sheet::Account { account_only: true }, stop)
 }
-pub fn undo(files: &[String], stop: &Stop) -> bool {
-    answer(Sheet::undo(files), stop) == Answer::Once
+pub fn undo(files: &[String], stop: &Stop) -> Confirmed {
+    confirmed(Sheet::undo(files), stop)
 }
-pub fn export(name: &str, then_hello: bool, stop: &Stop) -> bool {
+pub fn export(name: &str, then_hello: bool, stop: &Stop) -> Confirmed {
     let sheet = Sheet::Export {
         export: name.into(),
         then_hello,
     };
-    answer(sheet, stop) == Answer::Once
+    confirmed(sheet, stop)
 }
-pub fn delete(name: &str, by_new: bool, stop: &Stop) -> bool {
+pub fn delete(name: &str, by_new: bool, stop: &Stop) -> Confirmed {
     let sheet = Sheet::Delete {
         delete: name.into(),
         by_new,
     };
-    answer(sheet, stop) == Answer::Once
+    confirmed(sheet, stop)
 }
 pub fn add(name: &str, stop: &Stop) -> Option<Zeroizing<String>> {
     typed(&Sheet::Add { add: name.into() }, stop)

@@ -372,15 +372,18 @@ impl Bitmap {
             let mut data = std::ptr::null_mut();
             let image = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut data, None, 0)?;
             let dc = CreateCompatibleDC(None);
+            // Cleaning up can change the error that Windows keeps.
             if dc.is_invalid() {
+                let error = Error::from_thread();
                 let _ = DeleteObject(HGDIOBJ(image.0));
-                return Err(Error::from_thread());
+                return Err(error);
             }
             let original = SelectObject(dc, HGDIOBJ(image.0));
             if original.is_invalid() {
+                let error = Error::from_thread();
                 let _ = DeleteDC(dc);
                 let _ = DeleteObject(HGDIOBJ(image.0));
-                return Err(Error::from_thread());
+                return Err(error);
             }
             Ok(Self {
                 dc,

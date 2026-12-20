@@ -37,14 +37,15 @@ pub trait Person: Send + Sync {
     fn unwrap(&self, _name: &str, _wrapped: &[u8], _why: &str) -> Result<Root, Fail> {
         Err("Windows Hello is not available.".into())
     }
-    /// Shows the recovery code once. True when the person says it is saved.
-    fn keeps_recovery_code(&self, _code: &str) -> bool {
-        false
+    /// Shows the recovery code once. True when the person says it is saved. Here and
+    /// below, an error says why nobody was asked.
+    fn keeps_recovery_code(&self, _code: &str) -> Result<bool, Fail> {
+        Ok(false)
     }
     /// True when the person accepts a vault that any of their programs can open,
     /// because this PC has no Windows Hello.
-    fn account_only(&self) -> bool {
-        false
+    fn account_only(&self) -> Result<bool, Fail> {
+        Ok(false)
     }
     /// The person types or pastes a secret, such as a new key.
     fn type_in(&self, _name: &str) -> Option<Zeroizing<String>> {
@@ -54,16 +55,16 @@ pub trait Person: Send + Sync {
         None
     }
     /// `then_hello` when Windows Hello asks next.
-    fn may_export(&self, _name: &str, _then_hello: bool) -> bool {
-        false
+    fn may_export(&self, _name: &str, _then_hello: bool) -> Result<bool, Fail> {
+        Ok(false)
     }
     /// Whether a key may go for good, or give way to a new value.
-    fn may_delete(&self, _name: &str, _by_new: bool) -> bool {
-        false
+    fn may_delete(&self, _name: &str, _by_new: bool) -> Result<bool, Fail> {
+        Ok(false)
     }
     /// Whether real keys may go back into the files of this change.
-    fn may_put_back(&self, _change: &Change) -> bool {
-        false
+    fn may_put_back(&self, _change: &Change) -> Result<bool, Fail> {
+        Ok(false)
     }
     /// The same person, for one command. When `stop` is set, its windows close. None
     /// if this person has no windows.
@@ -90,10 +91,10 @@ impl Person for AtThisPc {
     fn unwrap(&self, name: &str, wrapped: &[u8], why: &str) -> Result<Root, Fail> {
         hello::unwrap(name, wrapped, why, Front::new().window())
     }
-    fn keeps_recovery_code(&self, code: &str) -> bool {
+    fn keeps_recovery_code(&self, code: &str) -> Result<bool, Fail> {
         window::recovery(code, &self.0)
     }
-    fn account_only(&self) -> bool {
+    fn account_only(&self) -> Result<bool, Fail> {
         window::account_only(&self.0)
     }
     fn type_in(&self, name: &str) -> Option<Zeroizing<String>> {
@@ -102,13 +103,13 @@ impl Person for AtThisPc {
     fn type_code(&self) -> Option<Zeroizing<String>> {
         window::code(&self.0)
     }
-    fn may_export(&self, name: &str, then_hello: bool) -> bool {
+    fn may_export(&self, name: &str, then_hello: bool) -> Result<bool, Fail> {
         window::export(name, then_hello, &self.0)
     }
-    fn may_delete(&self, name: &str, by_new: bool) -> bool {
+    fn may_delete(&self, name: &str, by_new: bool) -> Result<bool, Fail> {
         window::delete(name, by_new, &self.0)
     }
-    fn may_put_back(&self, change: &Change) -> bool {
+    fn may_put_back(&self, change: &Change) -> Result<bool, Fail> {
         window::undo(&change.files, &self.0)
     }
     fn until(&self, stop: &Arc<Stop>) -> Option<Arc<dyn Person>> {
@@ -404,8 +405,7 @@ impl Desk {
         }
         if answer == Answer::NotShown {
             self.note("not shown", question);
-            let text = "Hushkey could not show its window, so nobody was asked. Try again.";
-            return Err(Refusal::Failed(text.into()));
+            return Err(Refusal::Failed(window::NOT_SHOWN.into()));
         }
         let mut vault = lock(&self.vault);
         let mut open = || -> Result<_, Fail> {

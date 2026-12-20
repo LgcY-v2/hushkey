@@ -45,8 +45,8 @@ impl Person for Careful {
     fn ask(&self, _question: &Question, _stop: &Stop) -> Answer {
         Answer::Once
     }
-    fn account_only(&self) -> bool {
-        true
+    fn account_only(&self) -> Result<bool, Fail> {
+        Ok(true)
     }
 }
 
@@ -298,7 +298,7 @@ fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
             strong("hushkey hello")
         ),
         Some(false) => println!("  Your own vault did not open for it. Windows Hello guards it."),
-        None => {}
+        None => println!("  It did not try your own vault: there is none, or nobody can read it."),
     }
     let mut limits = LIMITS.to_vec();
     if is_administrator() {
@@ -607,10 +607,14 @@ impl Person for Nobody {
     }
 }
 
+/// None without a vault, and if something other than Windows Hello was in the way.
 fn opens_real_vault(home: &Path) -> Option<bool> {
     let mut vault = Vault::at(home);
-    vault.file().ok()?;
-    Some(vault.unlock(&Nobody).is_ok())
+    let has_hello = vault.file().ok()?.has_hello();
+    match vault.unlock(&Nobody) {
+        Ok(()) => Some(true),
+        Err(_) => has_hello.then_some(false),
+    }
 }
 
 #[cfg(test)]
