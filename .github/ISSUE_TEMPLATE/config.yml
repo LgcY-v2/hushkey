@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: I found a way to get a key
+    url: https://github.com/LgcY-v2/hushkey/security/advisories/new
+    about: Please report it here, where only the maintainer can read it.

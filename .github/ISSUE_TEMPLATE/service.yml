@@ -1,0 +1,27 @@
+name: Add a service
+description: Hushkey does not know where the keys of a service may go
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Until it is added, name the site yourself: `hushkey add MY_KEY --site api.example.com`.
+        You can also add it in a pull request, with [one block in `providers.toml`](https://github.com/LgcY-v2/hushkey/blob/main/CONTRIBUTING.md).
+  - type: input
+    id: service
+    attributes:
+      label: Service
+      placeholder: Exa
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: The page of its documentation that shows a request with the key
+      placeholder: https://docs.exa.ai/reference/search
+    validations:
+      required: true
+  - type: input
+    id: variable
+    attributes:
+      label: The variable that its tools read
+      placeholder: EXA_API_KEY
