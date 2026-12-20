@@ -34,6 +34,7 @@ use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
 use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::harden;
 use crate::vault::Fail;
@@ -118,6 +119,9 @@ pub fn check_server(pipe: &File) -> Result<(), Fail> {
                 .into(),
         );
     }
+    // SAFETY: the call takes a number. If this command may bring a window to the
+    // front, the helper may too, so that a Windows Hello prompt is not hidden.
+    unsafe { AllowSetForegroundWindow(id) };
     Ok(())
 }
 

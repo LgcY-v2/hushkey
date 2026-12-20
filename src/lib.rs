@@ -3,6 +3,7 @@
 pub mod ask;
 mod cert;
 mod decode;
+mod front;
 mod gate;
 pub mod harden;
 pub mod hello;

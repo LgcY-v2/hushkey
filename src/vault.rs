@@ -19,6 +19,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::ask::Person;
+use crate::hello;
 use crate::providers::known_start;
 use crate::swap::Place;
 use crate::words::{HIDDEN, mask};
@@ -256,15 +257,19 @@ impl File {
 
     /// Names the value that a run may use, if it still has the run's rule.
     pub fn generation(&self, name: &str, rule: &Rule) -> Result<String, Fail> {
-        let entry = self.keys.get(name).ok_or_else(|| missing(name))?;
+        let entry = self.entry(name)?;
         match entry.rule == *rule {
             true => Ok(entry.generation().to_owned()),
             false => Err(was_changed(name)),
         }
     }
 
+    pub fn entry(&self, name: &str) -> Result<&Entry, Fail> {
+        self.keys.get(name).ok_or_else(|| missing(name))
+    }
+
     fn check(&self, ask: &Allowed) -> Result<(), Fail> {
-        let entry = self.keys.get(&ask.key).ok_or_else(|| missing(&ask.key))?;
+        let entry = self.entry(&ask.key)?;
         match entry.generation() == ask.generation {
             true => Ok(()),
             false => Err(was_changed(&ask.key)),
@@ -363,25 +368,23 @@ impl Vault {
         if self.root.as_ref().is_some_and(|(id, _)| *id == file.id) {
             return Ok(());
         }
-        let hello = file.unlock.iter().find_map(|u| match u {
-            Unlock::WindowsHello(w) => Some(w),
-            _ => None,
-        });
-        let account = file.unlock.iter().find_map(|u| match u {
-            Unlock::WindowsAccount { sealed } => Some(sealed),
-            _ => None,
-        });
-        let root = match (hello, account) {
-            (Some(w), _) => person.unwrap(
-                &w.name,
-                &B64.decode(&w.wrapped)?,
-                "Unlock Hushkey until you sign out",
-            )?,
-            (None, Some(sealed)) => root_from(&unprotect(&B64.decode(sealed)?, V2_ENTROPY)?)?,
-            (None, None) => return Err("This PC cannot open the vault.".into()),
-        };
+        let root = ask_for_root(&file, "Unlock Hushkey until you sign out", person)?;
         self.root = Some((file.id, root));
         Ok(())
+    }
+
+    /// The real key for the clipboard. Windows Hello asks each time, also when the
+    /// vault is open.
+    pub fn export(&mut self, name: &str, person: &dyn Person) -> Result<Zeroizing<String>, Fail> {
+        let file = self.file()?;
+        let why = format!("Copy {name}");
+        if file.entry(name)?.own_lock.is_some() {
+            self.unlock(person)?;
+        } else {
+            let root = ask_for_root(&file, &why, person)?;
+            self.root = Some((file.id.clone(), root));
+        }
+        self.open_in(&file, name, &why, person)
     }
 
     /// Opens the vault with the recovery code and makes a new Windows Hello key
@@ -522,7 +525,7 @@ impl Vault {
     }
 
     fn value(&self, file: &File, name: &str) -> Result<Zeroizing<Vec<u8>>, Fail> {
-        let entry = file.keys.get(name).ok_or_else(|| missing(name))?;
+        let entry = file.entry(name)?;
         let about = file.about(&(name, &entry.rule));
         open(self.root(file)?, &entry.value, &about).map_err(|_| {
             format!(
@@ -564,7 +567,8 @@ impl Vault {
     ) -> Result<Zeroizing<String>, Fail> {
         let mut value = self.value(file, name)?;
         if let Some(own) = &file.keys[name].own_lock {
-            let key = person.unwrap(&own.name, &B64.decode(&own.wrapped)?, why)?;
+            let way_out = format!("Add the key again: hushkey add {name} --every-time");
+            let key = unwrap(own, why, &way_out, person)?;
             value = open(
                 &key,
                 &serde_json::from_slice(&value)?,
@@ -695,6 +699,34 @@ impl Vault {
 
 /// Makes Windows Hello and a recovery code the only ways in, and saves that. An
 /// older code works until then.
+fn ask_for_root(file: &File, why: &str, person: &dyn Person) -> Result<Root, Fail> {
+    let hello = file.unlock.iter().find_map(|u| match u {
+        Unlock::WindowsHello(w) => Some(w),
+        _ => None,
+    });
+    let account = file.unlock.iter().find_map(|u| match u {
+        Unlock::WindowsAccount { sealed } => Some(sealed),
+        _ => None,
+    });
+    match (hello, account) {
+        (Some(w), _) => {
+            let way_out = "Open the vault with your recovery code: hushkey recover";
+            unwrap(w, why, way_out, person)
+        }
+        (None, Some(sealed)) => root_from(&unprotect(&B64.decode(sealed)?, V2_ENTROPY)?),
+        (None, None) => Err("This PC cannot open the vault.".into()),
+    }
+}
+
+/// Asks Windows Hello. `way_out` is for a key that Windows no longer has.
+fn unwrap(lock: &Wrapped, why: &str, way_out: &str, person: &dyn Person) -> Result<Root, Fail> {
+    let root = person.unwrap(&lock.name, &B64.decode(&lock.wrapped)?, why);
+    root.map_err(|error| match error.downcast_ref::<hello::Gone>() {
+        Some(gone) => format!("{gone} {way_out}").into(),
+        None => error,
+    })
+}
+
 fn lock_with_hello(
     file: &mut File,
     root: &Root,
@@ -925,9 +957,7 @@ mod tests {
             assert_eq!(name.as_bytes(), wrapped);
             *self.touches.lock().unwrap() += 1;
             let kept = self.kept.lock().unwrap();
-            kept.get(name)
-                .cloned()
-                .ok_or_else(|| "the key is gone".into())
+            kept.get(name).cloned().ok_or_else(|| hello::Gone.into())
         }
         fn keeps_recovery_code(&self, code: &str) -> bool {
             self.codes.lock().unwrap().push(code.into());
@@ -1019,6 +1049,26 @@ mod tests {
         let text = home.text();
         assert!(!text.contains("FAKEFAKE") && !text.contains("windows-account"));
         assert!(text.contains("sk-proj-...1234"));
+    }
+
+    /// An open vault answers until sign-out. The clipboard is for a person only.
+    #[test]
+    fn each_copy_of_a_key_needs_windows_hello() {
+        let (home, hello) = (Home::new(), FakeHello::default());
+        let mut vault = Vault::at(&home.0);
+        vault.create(&hello).unwrap();
+        vault.add(NAME, KEY, rule(), None, &hello).unwrap();
+        for touches in 1..=2 {
+            assert_eq!(*vault.export(NAME, &hello).unwrap(), KEY);
+            assert_eq!(*hello.touches.lock().unwrap(), touches);
+        }
+        let error = vault.export("OTHER", &hello).unwrap_err();
+        assert!(error.to_string().contains("not in the vault"));
+
+        hello.kept.lock().unwrap().clear();
+        let error = vault.export(NAME, &hello).unwrap_err().to_string();
+        assert!(error.contains("PIN was reset") && error.contains("hushkey recover"));
+        assert_eq!(*vault.open(NAME, "", &hello).unwrap(), KEY);
     }
 
     #[test]

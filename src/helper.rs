@@ -394,11 +394,12 @@ impl Office {
                 Reply::Done
             }
             Order::Export { name } => {
-                vault.unlock(person)?;
-                if !person.may_export(&name) {
+                let file = vault.file()?;
+                file.entry(&name)?;
+                if !person.may_export(&name, file.has_hello()) {
                     return Ok(Reply::No(format!("{name} was not exported.")));
                 }
-                Reply::Secret(vault.open(&name, &format!("Copy {name}"), person)?)
+                Reply::Secret(vault.export(&name, person)?)
             }
             Order::Remember { change } => {
                 vault.create(person)?;

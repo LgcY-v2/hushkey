@@ -158,9 +158,10 @@ pub fn undo(files: &[String]) -> bool {
         undo: files.to_vec(),
     }) == Answer::Once
 }
-pub fn export(name: &str) -> bool {
+pub fn export(name: &str, then_hello: bool) -> bool {
     answer(Sheet::Export {
         export: name.into(),
+        then_hello,
     }) == Answer::Once
 }
 pub fn delete(name: &str, by_new: bool) -> bool {
@@ -309,7 +310,7 @@ mod tests {
         let mut child = Child::start().unwrap();
         child
             .send
-            .write_all(b"{\"export\":\"FAKE_KEY\"}\n")
+            .write_all(b"{\"export\":\"FAKE_KEY\",\"then_hello\":true}\n")
             .unwrap();
         let mut text = String::new();
         let status = unsafe { WaitForSingleObject(handle(&child.process), 50_000) };

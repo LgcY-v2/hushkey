@@ -183,18 +183,37 @@ pub fn while_births_are_closed<T>(work: impl FnOnce() -> T) -> io::Result<T> {
 /// it starts. Without User Account Control that is every program of one. Windows
 /// keeps such programs on a higher level, which others cannot read.
 pub fn is_administrator() -> bool {
+    own_level().is_some_and(|level| level >= 0x3000)
+}
+
+pub fn own_level() -> Option<u32> {
+    level_of(OWN_TOKEN)
+}
+
+/// The level of another program, if Windows lets this one see it.
+pub fn level(process: &Process) -> Option<u32> {
+    let mut token = null_mut();
+    // SAFETY: the handle is checked and then owned.
+    unsafe {
+        let ok = OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token);
+        let token = (ok != 0).then(|| OwnedHandle::from_raw_handle(token))?;
+        level_of(token.as_raw_handle())
+    }
+}
+
+fn level_of(token: HANDLE) -> Option<u32> {
     let mut data = [0usize; 16];
     // SAFETY: the aligned buffer holds the structure and the level it points to.
     unsafe {
         let ok = GetTokenInformation(
-            OWN_TOKEN,
+            token,
             TokenIntegrityLevel,
             data.as_mut_ptr().cast(),
             size_of_val(&data) as u32,
             &mut 0,
         );
         let label = &*data.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
-        ok != 0 && (*label.Label.Sid.cast::<SID>()).SubAuthority[0] >= 0x3000
+        (ok != 0).then(|| (*label.Label.Sid.cast::<SID>()).SubAuthority[0])
     }
 }
 

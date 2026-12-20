@@ -183,7 +183,7 @@ fn paint(
             )?;
             (y, "Hold Restore keys to continue.")
         }
-        Sheet::Export { export } => {
+        Sheet::Export { export, .. } => {
             let y = field(
                 s,
                 t,

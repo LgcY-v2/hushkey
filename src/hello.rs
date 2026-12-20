@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, LocalFree, NTE_BAD_KEYSET, NTE_NO_KEY, NTE_SILENT_CONTEXT,
+            CloseHandle, LocalFree, NTE_BAD_KEYSET, NTE_NO_KEY, NTE_NOT_FOUND, NTE_SILENT_CONTEXT,
             NTE_USER_CANCELLED,
         },
         Networking::WindowsWebServices::WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable,
@@ -64,6 +64,20 @@ fn failure(step: &str, code: i32) -> Fail {
     }
     format!("{UNAVAILABLE} Windows could not {step} (0x{code:08X}).").into()
 }
+
+/// Windows has no such key any more. It deletes them all when a PIN is reset.
+#[derive(Debug)]
+pub struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(
+            "The Windows Hello key for this is gone, for example because the PIN was reset.",
+        )
+    }
+}
+
+impl std::error::Error for Gone {}
 
 fn status(step: &str, code: i32) -> Result<()> {
     if code == 0 {
@@ -387,9 +401,10 @@ pub fn wrap(key: &PublicKey, secret: &[u8; 32]) -> Result<Vec<u8>> {
 }
 
 fn reopen(name: &[u16]) -> Result<Handle> {
-    let key = Handle::passport()?
-        .open(name)
-        .map_err(|code| failure("find the Windows Hello key", code))?;
+    let key = Handle::passport()?.open(name).map_err(|code| match code {
+        NTE_NO_KEY | NTE_BAD_KEYSET | NTE_NOT_FOUND => Gone.into(),
+        code => failure("find the Windows Hello key", code),
+    })?;
     key.validate()?;
     Ok(key)
 }

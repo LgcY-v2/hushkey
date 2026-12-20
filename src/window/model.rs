@@ -57,6 +57,7 @@ pub enum Sheet {
     },
     Export {
         export: String,
+        then_hello: bool,
     },
     /// `by_new` when another value takes its place.
     Delete {
@@ -137,7 +138,7 @@ impl Sheet {
             Self::Recovery { recovery } => name(recovery),
             Self::Add { add } => name(add),
             Self::Code { enter_code } => *enter_code,
-            Self::Export { export } => name(export),
+            Self::Export { export, .. } => name(export),
             Self::Delete { delete, .. } => name(delete),
             Self::Undo { undo } => !undo.is_empty() && undo.iter().all(|s| name(s)),
             Self::Account { account_only } => *account_only,
@@ -198,9 +199,14 @@ impl Sheet {
                 "Restore real keys to {}? Hold Restore keys to continue.",
                 undo.join(", ")
             ),
-            Self::Export { export } => {
-                format!("Hold Copy to clipboard to export {export}, then use Windows Hello.")
-            }
+            Self::Export { export, then_hello } => format!(
+                "Hold Copy to clipboard to export {export}{}.",
+                if *then_hello {
+                    ", then use Windows Hello"
+                } else {
+                    ""
+                }
+            ),
             Self::Delete { delete, by_new } => match by_new {
                 true => format!("Replace {delete}? Hold Replace key to continue."),
                 false => format!("Delete {delete}? Hold Delete key to continue."),
@@ -320,9 +326,12 @@ impl Frame {
                 (Paste, "Paste", String::new()),
                 (Add, "Open vault", String::new()),
             ],
-            Sheet::Export { .. } => vec![
+            Sheet::Export { then_hello, .. } => vec![
                 cancel,
-                (Export, "Copy to clipboard", "then Windows Hello".into()),
+                match then_hello {
+                    true => (Export, "Copy to clipboard", "then Windows Hello".into()),
+                    false => (Export, "Copy to clipboard", String::new()),
+                },
             ],
             Sheet::Delete { by_new, .. } => vec![
                 cancel,

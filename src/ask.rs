@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{broadcast, watch};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetForegroundWindow};
 use zeroize::Zeroizing;
 
+use crate::front::Front;
 use crate::hello;
 use crate::vault::{self, Allowed, Change, Fail, Root, Rule, Vault};
 use crate::window::{self, Answer, Question, Standing};
@@ -53,7 +53,8 @@ pub trait Person: Send + Sync {
     fn type_code(&self) -> Option<Zeroizing<String>> {
         None
     }
-    fn may_export(&self, _name: &str) -> bool {
+    /// `then_hello` when Windows Hello asks next.
+    fn may_export(&self, _name: &str, _then_hello: bool) -> bool {
         false
     }
     /// Whether a key may go for good, or give way to a new value.
@@ -66,23 +67,9 @@ pub trait Person: Send + Sync {
     }
 }
 
-/// The person in front of this PC.
+/// The person in front of this PC. The window under a Windows Hello prompt stays
+/// for as long as the prompt does.
 pub struct AtThisPc;
-
-impl AtThisPc {
-    /// Windows Hello appears over the window the person is looking at. The
-    /// helper has none of its own.
-    fn in_front() -> isize {
-        // SAFETY: both calls only read a number.
-        unsafe {
-            let window = GetForegroundWindow();
-            match window.is_null() {
-                true => GetDesktopWindow() as isize,
-                false => window as isize,
-            }
-        }
-    }
-}
 
 impl Person for AtThisPc {
     fn ask(&self, question: &Question, stop: &Stop) -> Answer {
@@ -92,10 +79,10 @@ impl Person for AtThisPc {
         hello::ready()
     }
     fn wrap(&self, name: &str, secret: &Root) -> Result<Vec<u8>, Fail> {
-        hello::wrap(&hello::create(name, Self::in_front())?, secret)
+        hello::wrap(&hello::create(name, Front::new().window())?, secret)
     }
     fn unwrap(&self, name: &str, wrapped: &[u8], why: &str) -> Result<Root, Fail> {
-        hello::unwrap(name, wrapped, why, Self::in_front())
+        hello::unwrap(name, wrapped, why, Front::new().window())
     }
     fn keeps_recovery_code(&self, code: &str) -> bool {
         window::recovery(code)
@@ -109,8 +96,8 @@ impl Person for AtThisPc {
     fn type_code(&self) -> Option<Zeroizing<String>> {
         window::code()
     }
-    fn may_export(&self, name: &str) -> bool {
-        window::export(name)
+    fn may_export(&self, name: &str, then_hello: bool) -> bool {
+        window::export(name, then_hello)
     }
     fn may_delete(&self, name: &str, by_new: bool) -> bool {
         window::delete(name, by_new)

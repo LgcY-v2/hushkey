@@ -380,6 +380,7 @@ pub(super) mod tests {
             let reply = ask(
                 &Sheet::Export {
                     export: "FAKE_KEY".into(),
+                    then_hello: true,
                 },
                 HANDLE(r.as_raw_handle()),
             )

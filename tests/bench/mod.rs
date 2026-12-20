@@ -179,7 +179,7 @@ impl Person for Someone {
             false => Ok(self.kept.lock().unwrap()[name].clone()),
         }
     }
-    fn may_export(&self, _: &str) -> bool {
+    fn may_export(&self, _: &str, _: bool) -> bool {
         self.export
     }
     fn may_delete(&self, _: &str, _: bool) -> bool {

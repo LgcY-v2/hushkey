@@ -120,7 +120,16 @@ fn fixture(name: &str) -> (Sheet, Frame) {
             f.code = "FAKE0-T7DK9-XK46X-Q332B-P9TG2".to_owned().into();
             return (Sheet::Code { enter_code: true }, f);
         }
-        "export" => return (Sheet::Export { export: q.key }, f),
+        "export" | "export-account" => {
+            let then_hello = name == "export";
+            return (
+                Sheet::Export {
+                    export: q.key,
+                    then_hello,
+                },
+                f,
+            );
+        }
         "delete" | "replace" => {
             let by_new = name == "replace";
             return (
@@ -197,6 +206,7 @@ fn run(folder: &Path) -> Result<usize> {
         "code",
         "code-typed",
         "export",
+        "export-account",
         "delete",
         "replace",
     ] {
