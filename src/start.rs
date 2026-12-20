@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 use crate::harden;
 use crate::vault::Fail;
-use crate::who::{Process, last_error};
+use crate::who::{self, Process, last_error};
 
 /// Where this user's helper listens.
 pub fn pipe() -> Result<String, Fail> {
@@ -261,8 +261,8 @@ fn create(line: &str) -> windows::core::Result<u32> {
         let line = VARIANT::from(BSTR::from(line));
         input.Put(w!("CommandLine"), 0, &line, 0)?;
         // A running helper must not keep the folder it was started from in use.
-        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let folder = VARIANT::from(BSTR::from(format!(r"{system}\System32")));
+        let folder = who::system_folder().display().to_string();
+        let folder = VARIANT::from(BSTR::from(folder));
         input.Put(w!("CurrentDirectory"), 0, &folder, 0)?;
         let (class, method) = (BSTR::from("Win32_Process"), BSTR::from("Create"));
         let mut output = None;

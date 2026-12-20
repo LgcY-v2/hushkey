@@ -100,6 +100,8 @@ pub enum Reply {
     Secret(Zeroizing<String>),
     Secrets(Vec<(String, Zeroizing<String>)>),
     Change(Option<Change>),
+    /// Keys that the recovery code did not bring back.
+    Lost(Vec<String>),
     Imported(Imported),
     Done,
     /// The person said no.
@@ -160,8 +162,7 @@ pub fn send(pipe: &str, order: Order) -> Result<(Reply, Lines<File>), Fail> {
 
 /// Runs the real helper until it is locked or the person signs out.
 pub fn main(parts: impl FnOnce() -> Result<Parts, Fail>, pipe: &str) -> Result<(), Fail> {
-    harden::write_no_memory_to_disk();
-    if !harden::is_closed() {
+    if !harden::may_hold_keys() {
         return Err(start::BY_ITSELF.into());
     }
     Helper::start(parts()?, pipe)?.wait();
@@ -354,7 +355,8 @@ impl Office {
                 vault.create(person)?;
                 // Whoever types the new value into the window sees the name there.
                 let typed = value.is_none() && !random;
-                let replaces = vault.file()?.keys.contains_key(&name);
+                let file = vault.file()?;
+                let replaces = file.keys.contains_key(&name);
                 if replaces && !typed && !person.may_delete(&name, true) {
                     return Ok(Reply::No(format!("{name} stays as it is.")));
                 }
@@ -369,17 +371,17 @@ impl Office {
                     standing: Standing::NoSite,
                     ..Rule::default()
                 });
-                vault.add(&name, &value, rule, provider, person)?;
+                vault.add_to(file, &name, &value, rule, provider, person)?;
                 desk.close(&name);
                 Reply::Done
             }
             Order::Forget { name } => {
                 vault.unlock(person)?;
-                let known = vault.file()?.keys.contains_key(&name);
-                if known && !person.may_delete(&name, false) {
+                let file = vault.file()?;
+                if file.keys.contains_key(&name) && !person.may_delete(&name, false) {
                     return Ok(Reply::No(format!("{name} was not deleted.")));
                 }
-                vault.forget(&name)?;
+                vault.forget(file, &name)?;
                 desk.close(&name);
                 Reply::Done
             }
@@ -439,8 +441,7 @@ impl Office {
             }
             Order::Recover => {
                 let code = person.type_in("Recovery code").ok_or_else(closed)?;
-                vault.recover(&code, person)?;
-                Reply::Done
+                Reply::Lost(vault.recover(&code, person)?)
             }
         })
     }

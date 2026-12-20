@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 use crate::ask::{Person, Stop};
 use crate::harden::{as_ordinary, is_administrator};
 use crate::helper::{self, Helper, Order, Parts};
-use crate::run::run;
+use crate::run::{OWN_PROXY, run};
 use crate::site::{Site, say};
 use crate::start;
 use crate::vault::{Change, Fail, Root, Rule, Vault, random_text};
@@ -80,6 +80,9 @@ type Log = Arc<Mutex<BTreeMap<String, String>>>;
 /// `helper` is the pipe of this account's real helper, and `vault` the folder
 /// with its vault.
 pub fn prove(helper: &str, vault: &Path) -> Result<i32, Fail> {
+    // No proxy leads to the two sites on this PC.
+    // SAFETY: on Windows this is always safe.
+    unsafe { std::env::set_var(OWN_PROXY, "") };
     let place = Place::new(helper, vault)?;
     let was_running = start::is_running(helper);
     let real = Zeroizing::new(format!("sk-proj-{}", random_text(40)?));

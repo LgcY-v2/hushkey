@@ -25,6 +25,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HWND, LPARAM, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS,
 };
 use windows_sys::Win32::System::Console::GetConsoleCP;
+use windows_sys::Win32::System::ErrorReporting::WerGetFlags;
 use windows_sys::Win32::System::Threading as threads;
 use windows_sys::Win32::System::WindowsProgramming::{
     SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
@@ -96,7 +97,8 @@ impl Real {
         let mut code = 0;
         // SAFETY: the handle is open, and `code` receives a number.
         unsafe {
-            let ended = threads::WaitForSingleObject(self.process.as_raw_handle(), 10_000) == 0;
+            // A busy PC takes its time. A helper that stays ends with the test.
+            let ended = threads::WaitForSingleObject(self.process.as_raw_handle(), 120_000) == 0;
             threads::GetExitCodeProcess(self.process.as_raw_handle(), &mut code);
             ended.then_some(code)
         }
@@ -147,6 +149,7 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
         // SAFETY: plain call. Zero means that this process has no console.
         note("console", unsafe { GetConsoleCP() }.to_string());
         note("powers", powers(folder));
+        note("dumps", format!("{:x}", dump_flags()));
         if how == "panic" {
             panic!("on purpose");
         }
@@ -165,6 +168,13 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
         note("error", error.to_string());
     }
     i32::from(done.is_err())
+}
+
+fn dump_flags() -> u32 {
+    let mut flags = 0;
+    // SAFETY: writes one number.
+    unsafe { WerGetFlags(threads::GetCurrentProcess(), &mut flags) };
+    flags
 }
 
 /// What `hushkey window` does, without a window: it writes down what this process

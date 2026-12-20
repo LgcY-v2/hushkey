@@ -18,7 +18,9 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::ask::{Refusal, lock};
@@ -46,7 +48,7 @@ pub struct Gate {
 
 /// Serves until the returned future is dropped. Dropping it closes the port
 /// and cuts every open request, which is what makes a stand-in die.
-pub async fn serve(listener: TcpListener, mut socket: Option<LocalSocket>, gate: Arc<Gate>) {
+pub async fn serve(listener: TcpListener, socket: Option<LocalSocket>, gate: Arc<Gate>) {
     let mut open = JoinSet::new();
     loop {
         // A failed connection ends only itself. The program sees it close.
@@ -55,7 +57,7 @@ pub async fn serve(listener: TcpListener, mut socket: Option<LocalSocket>, gate:
                 let gate = gate.clone();
                 open.spawn(async move { gate.connection(stream).await.ok() });
             }
-            Ok(stream) = accept(&mut socket) => {
+            Ok(stream) = accept(&socket) => {
                 let gate = gate.clone();
                 open.spawn(async move {
                     let asking = behind_socket(&stream);
@@ -70,7 +72,7 @@ pub async fn serve(listener: TcpListener, mut socket: Option<LocalSocket>, gate:
     }
 }
 
-async fn accept(socket: &mut Option<LocalSocket>) -> io::Result<TcpStream> {
+async fn accept(socket: &Option<LocalSocket>) -> io::Result<TcpStream> {
     match socket {
         Some(socket) => socket.accept().await,
         None => std::future::pending().await,
@@ -178,7 +180,8 @@ impl Gate {
     ) -> Result<Reply, Refuse> {
         let to = self.destination(way, &request)?;
         let host = &to.host;
-        let near = is_websocket(request.headers()).then(|| hyper::upgrade::on(&mut request));
+        let near = is_websocket(request.headers())
+            .then(|| (hyper::upgrade::on(&mut request), self.run.changes()));
         let (mut parts, body) = request.into_parts();
         remove_hop_headers(&mut parts.headers);
 
@@ -188,6 +191,8 @@ impl Gate {
             let text = "The request has no stand-in from this run.";
             return Err((StatusCode::UNAUTHORIZED, text.into()));
         }
+        let used = found.iter().map(|f| self.run.grants[f.grant].name.clone());
+        let used: Vec<String> = used.collect();
         let mut pairs = Pairs::new();
         for found in found {
             self.put(found, host, asking, &mut parts.headers, &mut pairs)
@@ -212,8 +217,23 @@ impl Gate {
             .map_err(|_| bad("address"))?;
 
         let is_head = parts.method == Method::HEAD;
-        let reply = self.upstream.request(Request::from_parts(parts, body));
-        let mut reply = reply.await.map_err(|error| {
+        let moved = Arc::new(Mutex::new(Instant::now()));
+        let moves = moved.clone();
+        let body = body.map_err(Fail::from).map_frame(move |frame| {
+            *lock(&moves) = Instant::now();
+            frame
+        });
+        let reply = self
+            .upstream
+            .request(Request::from_parts(parts, body.boxed()));
+        let reply = tokio::select! {
+            reply = reply => reply,
+            () = silence(&moved, self.roads.answering) => {
+                let text = format!("{host} has not answered for too long. Try again.");
+                return Err((StatusCode::GATEWAY_TIMEOUT, text));
+            }
+        };
+        let mut reply = reply.map_err(|error| {
             let cause = std::error::Error::source(&error);
             let cause = cause.map(|c| format!(" ({c})")).unwrap_or_default();
             let text = format!("{host} could not be reached{cause}.");
@@ -221,11 +241,17 @@ impl Gate {
         })?;
         if reply.status() == StatusCode::SWITCHING_PROTOCOLS {
             let far = hyper::upgrade::on(&mut reply);
-            let near = near.ok_or((
+            let (near, changes) = near.ok_or((
                 StatusCode::BAD_GATEWAY,
                 format!("{host} changed the protocol without being asked."),
             ))?;
-            *lock(next) = Some(Box::pin(relay(near, far, HiddenMessages::new(&pairs))));
+            let relay = relay(near, far, HiddenMessages::new(&pairs));
+            *lock(next) = Some(Box::pin(async {
+                tokio::select! {
+                    done = relay => done,
+                    () = change_of(used, changes) => Ok(()),
+                }
+            }));
         }
         hide(reply, pairs, host, to.prefix, is_head)
     }
@@ -400,6 +426,23 @@ fn path_at<'a>(host: &str, to: &'a str) -> Option<&'a str> {
     };
     let (at, path) = address.split_at(address.find('/')?);
     (canonical(at) == host).then_some(path)
+}
+
+/// Returns when nothing has moved for so long.
+async fn silence(moved: &Mutex<Instant>, limit: Duration) {
+    loop {
+        let end = *lock(moved) + limit;
+        if end <= Instant::now() {
+            return;
+        }
+        tokio::time::sleep_until(end).await;
+    }
+}
+
+/// Returns when one of these keys was replaced or forgotten.
+async fn change_of(keys: Vec<String>, mut changes: broadcast::Receiver<String>) {
+    // An error means that more keys changed than were kept for later.
+    while changes.recv().await.is_ok_and(|key| !keys.contains(&key)) {}
 }
 
 /// Carries a WebSocket. What the host says is read for the key, frame by frame.

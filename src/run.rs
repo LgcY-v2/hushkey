@@ -86,6 +86,8 @@ pub fn run(
         arguments: args.join(" "),
         folder: project(&folder).display().to_string(),
         job: together.name.clone(),
+        proxy: own_proxy(),
+        no_proxy: std::env::var("NO_PROXY").unwrap_or_default(),
     };
     let (reply, mut helper) = send(pipe, Order::Run(order))?;
     let opened = match reply {
@@ -131,6 +133,18 @@ pub fn run(
     Ok(ended)
 }
 
+/// A run puts its own address into `HTTPS_PROXY`. There it keeps the person's proxy
+/// for a run inside the run, also when there is none.
+pub const OWN_PROXY: &str = "HUSHKEY_PROXY";
+
+fn own_proxy() -> String {
+    std::env::var(OWN_PROXY).unwrap_or_else(|_| {
+        let names = ["HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"];
+        let mut set = names.iter().filter_map(|name| std::env::var(name).ok());
+        set.find(|proxy| !proxy.is_empty()).unwrap_or_default()
+    })
+}
+
 /// The variables for the program.
 fn settings(
     opened: &Opened,
@@ -146,6 +160,9 @@ fn settings(
             "NO_PROXY" if !own.is_empty() => set(name, format!("{value},{own}")),
             _ => set(name, value.clone()),
         };
+        if name == "HTTPS_PROXY" {
+            set(OWN_PROXY, own_proxy());
+        }
     }
     let first: usize = std::env::var("GIT_CONFIG_COUNT")
         .ok()

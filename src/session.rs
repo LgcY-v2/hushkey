@@ -6,15 +6,16 @@ use std::sync::{Arc, OnceLock};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
 use crate::ask::{Desk, Refusal, Slot, file_name, lock};
 use crate::cert::SessionCa;
 use crate::gate::Gate;
 use crate::helper::Office;
-use crate::socket::LocalSocket;
+use crate::socket::{self, LocalSocket};
 use crate::swap::{Grant, Place, make_stand_in};
-use crate::vault::{Allowed, Entry, Fail, Rule, Standing, random_text};
+use crate::vault::{Allowed, Entry, Fail, Standing, random_text};
 use crate::who::{self, Job, Process};
 use crate::window::{self, Question};
 
@@ -31,6 +32,9 @@ pub struct RunOrder {
     pub folder: String,
     /// Name of the job that holds everything the run starts.
     pub job: String,
+    /// The person's own proxy, and the hosts they reach without it.
+    pub proxy: String,
+    pub no_proxy: String,
 }
 
 /// What `hushkey run` gives to the program.
@@ -100,7 +104,7 @@ impl Session {
         }
         entries.retain(|(_, entry)| entry.rule.standing == Standing::StandIn);
         let session = Self::make(office, &order, id, &entries).await;
-        let session = session.map_err(failed)?;
+        let mut session = session.map_err(failed)?;
 
         let gate = &session.gate;
         for (grant, (name, entry)) in gate.run.grants.iter().zip(&entries) {
@@ -139,17 +143,14 @@ impl Session {
                 places: places.collect(),
                 read_only: rule.read_only,
             });
-            let slot = Slot::new(name, standing(rule));
-            office.desk.watch(&slot);
-            slots.push(slot);
+            let one = |host: &String| office.desk.slot(name, host, rule);
+            slots.extend(rule.hosts.iter().map(one));
         }
         let hosts = grants.iter().flat_map(|g| &g.hosts);
         let ca = SessionCa::new(hosts.clone().map(String::as_str))?;
         let folder = Folder(office.runs.join(random_text(8)?));
         std::fs::create_dir_all(&folder.0)?;
-        // `gh` accepts no certificate from a variable, so it gets a socket.
-        let for_gh = hosts.clone().any(|host| host.contains("github"));
-        let socket = for_gh.then(|| LocalSocket::bind(&folder.0.join("gh.sock")));
+
         let signs_in = order.signs_in.iter();
         let signs_in = signs_in.filter_map(|name| grants.iter().position(|g| g.name == *name));
         let run = Run {
@@ -163,24 +164,27 @@ impl Session {
             slots: slots.clone(),
             started: OnceLock::new(),
         };
+        // Without keys the program does not come this way.
+        let proxy = if entries.is_empty() { "" } else { &order.proxy };
+        let roads = office.roads.through(proxy, &order.no_proxy)?;
         let gate = Arc::new(Gate {
             run,
             ca,
-            upstream: office.roads.upstream(),
-            roads: office.roads.clone(),
+            upstream: roads.upstream(),
+            roads,
             port,
         });
         Ok(Self {
             gate,
             listener,
-            socket: socket.transpose()?,
+            socket: None,
             slots: Slots(slots),
             folder,
         })
     }
 
     /// Settings that make only this run trust its certificate.
-    fn write_trust(&self, reply: &mut Opened) -> Result<(), Fail> {
+    fn write_trust(&mut self, reply: &mut Opened) -> Result<(), Fail> {
         let (folder, gate) = (&self.folder.0, &self.gate);
         let grants = &gate.run.grants;
         if grants.is_empty() {
@@ -203,11 +207,16 @@ impl Session {
         set("REQUESTS_CA_BUNDLE", &all);
         set("CURL_CA_BUNDLE", &all);
         set("CURL_HOME", &text(folder));
-        if self.socket.is_some() {
-            let socket = folder.join("gh.sock");
-            let config = format!("http_unix_socket: '{}'\n", socket.display());
+        let mut hosts = grants.iter().flat_map(|grant| &grant.hosts);
+        if hosts.any(|host| host.contains("github")) {
+            // `gh` accepts no certificate from a variable, so it gets a socket.
+            // If Windows cannot make one here, only `gh` fails.
+            let path = socket::path_in(folder);
+            let quoted = path.display().to_string().replace('\'', "''");
+            let config = format!("http_unix_socket: '{quoted}'\n");
             std::fs::write(folder.join("config.yml"), config)?;
             set("GH_CONFIG_DIR", &folder.display().to_string());
+            self.socket = LocalSocket::bind(&path).ok();
         }
         for grant in grants.iter().filter(|g| g.places.contains(&Place::Basic)) {
             let login = B64.encode(format!("x-access-token:{}", grant.stand_in));
@@ -233,40 +242,29 @@ async fn hand_over(
     entry: &Entry,
     order: &RunOrder,
 ) -> Result<Zeroizing<String>, Refusal> {
-    let slot = Slot::new(name, standing(&entry.rule));
+    let slot = desk.slot(name, "", &entry.rule);
     let _ends_with_the_command = Slots(vec![slot.clone()]);
-    let (key, program) = (name.to_owned(), order.program.clone());
-    let (folder, arguments) = (order.folder.clone(), order.arguments.clone());
-    let standing = slot.standing;
+    let (own_desk, own_slot) = (desk.clone(), slot.clone());
+    let (program, folder) = (order.program.clone(), order.folder.clone());
+    let arguments = order.arguments.clone();
     let question = move || {
         let signer = who::signer(&program);
-        let scope = Allowed {
-            key: key.clone(),
-            folder: folder.clone(),
-            program: identity(&program, signer.as_deref()),
-        };
+        let identity = identity(&program, signer.as_deref());
+        let scope = own_desk.scope(&own_slot, &folder, identity)?;
         let question = Question {
             asker: who::agent(&program).map(Into::into),
             signer,
             program: program.display().to_string(),
             args: who::shown_arguments(&arguments),
-            key,
+            key: own_slot.key.clone(),
             host: String::new(),
             folder,
-            standing,
+            standing: own_slot.standing,
             waiting: 0,
         };
         Ok((question, scope))
     };
     desk.key(&slot, question).await
-}
-
-fn standing(rule: &Rule) -> window::Standing {
-    match rule.standing {
-        Standing::HandedOver => window::Standing::HandedOver,
-        _ if rule.every_time => window::Standing::EveryTime,
-        _ => window::Standing::StandIn,
-    }
 }
 
 /// How a remembered yes knows a program again.
@@ -323,26 +321,31 @@ impl Run {
         host: &str,
         asking: &Process,
     ) -> Result<Zeroizing<String>, Refusal> {
-        let question = self.question(grant, host, asking);
-        let slot = &self.slots[grant];
+        let key = &self.grants[grant].name;
+        let mut slots = self.slots.iter();
+        let slot = slots.find(|slot| slot.key == *key && slot.host == host);
+        let slot = slot.expect("one for each site of each key");
         if slot.standing != window::Standing::EveryTime {
-            return self.desk.key(slot, question).await;
+            return self.desk.key(slot, self.question(slot, asking)).await;
         }
         // Each request of such a key has a question of its own, which ends with it.
-        let slot = Slot::new(&self.grants[grant].name, slot.standing);
+        let slot = self.desk.slot(key, host, &slot.rule);
         let _ends_with_the_request = Slots(vec![slot.clone()]);
-        self.desk.key(&slot, question).await
+        self.desk.key(&slot, self.question(&slot, asking)).await
+    }
+
+    /// Names every key that is replaced or forgotten from now on.
+    pub fn changes(&self) -> broadcast::Receiver<String> {
+        self.desk.changes()
     }
 
     fn question(
         &self,
-        grant: usize,
-        host: &str,
+        slot: &Arc<Slot>,
         asking: &Process,
     ) -> impl FnOnce() -> Result<(Question, Allowed), Fail> + Send + 'static {
         let (asking, started) = (asking.id, self.started());
-        let (key, host) = (self.grants[grant].name.clone(), host.to_owned());
-        let (folder, standing) = (self.folder.clone(), self.slots[grant].standing);
+        let (desk, slot, folder) = (self.desk.clone(), slot.clone(), self.folder.clone());
         move || {
             let ended = "The program that asked has ended.";
             let asking = Process::open(asking).ok_or(ended)?;
@@ -350,6 +353,7 @@ impl Run {
             let shown = program.display().to_string();
             let line = asking.command_line().unwrap_or_default();
             let started = started?;
+            let scope = desk.scope(&slot, &folder, started.identity)?;
             let question = Question {
                 // "This project" remembers the program of the run, so the
                 // window names that one and not some other program in between.
@@ -358,23 +362,18 @@ impl Run {
                 signer: who::signer(&program),
                 program: shown,
                 args: who::shown_arguments(who::without_program(&line)),
-                key: key.clone(),
-                host,
-                folder: folder.clone(),
-                standing,
-                waiting: 0,
-            };
-            let scope = Allowed {
-                key,
+                key: slot.key.clone(),
+                host: slot.host.clone(),
                 folder,
-                program: started.identity,
+                standing: slot.standing,
+                waiting: 0,
             };
             Ok((question, scope))
         }
     }
 
-    /// The program that `hushkey run` was given, read from Windows. For a script
-    /// Windows only knows `cmd.exe`, so the script counts, if it is really there.
+    /// The program that `hushkey run` was given, read from Windows. For a .cmd or
+    /// .bat file Windows only knows `cmd.exe`, so the file counts, if it is there.
     fn started(&self) -> Result<Started, Fail> {
         if let Some(started) = self.started.get() {
             return Ok(started.clone());
@@ -383,8 +382,11 @@ impl Run {
         let process = who::started_by(self.id).ok_or(ended)?;
         let image = process.path().ok_or(ended)?;
         let given = self.program.display().to_string();
-        let is_cmd = image.ends_with(r"System32\cmd.exe");
-        let is_script = is_cmd && process.command_line().is_some_and(|l| l.contains(&given));
+        let kind = self.program.extension().unwrap_or_default();
+        let is_script = (kind.eq_ignore_ascii_case("cmd") || kind.eq_ignore_ascii_case("bat"))
+            && image.ends_with("cmd.exe")
+            && who::is_in_system_folder(&image)
+            && process.command_line().is_some_and(|l| l.contains(&given));
         let program = if is_script { &self.program } else { &image };
         let started = Started {
             identity: identity(program, who::signer(program).as_deref()),

@@ -126,6 +126,11 @@ impl Entry {
     pub fn start(&self) -> &str {
         known_start(&self.hint)
     }
+
+    /// Random, and new each time a key is added.
+    fn generation(&self) -> &str {
+        &self.value.nonce
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -143,10 +148,15 @@ enum Unlock {
     RecoveryCode(Sealed),
 }
 
-/// What "This project" remembers. A new key value or site ends it.
+/// What "This project" remembers.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Allowed {
     pub key: String,
+    /// Which value and rule of the key. Both end a yes when they change.
+    #[serde(default)]
+    pub generation: String,
+    #[serde(default)]
+    pub host: String,
     pub folder: String,
     /// The program that `hushkey run` was given, by path and signer.
     pub program: String,
@@ -188,6 +198,9 @@ pub struct File {
     allowed: Option<Sealed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     changes: Option<Sealed>,
+    /// What the file held when it was read. Nothing for a new one.
+    #[serde(skip)]
+    was: Option<Vec<u8>>,
 }
 
 impl File {
@@ -230,7 +243,26 @@ impl File {
             )
             .into());
         }
-        Ok(Some(serde_json::from_slice(&bytes).map_err(damaged)?))
+        let mut file: Self = serde_json::from_slice(&bytes).map_err(damaged)?;
+        file.was = Some(bytes);
+        Ok(Some(file))
+    }
+
+    /// Names the value that a run may use, if it still has the run's rule.
+    pub fn generation(&self, name: &str, rule: &Rule) -> Result<String, Fail> {
+        let entry = self.keys.get(name).ok_or_else(|| missing(name))?;
+        match entry.rule == *rule {
+            true => Ok(entry.generation().to_owned()),
+            false => Err(was_changed(name)),
+        }
+    }
+
+    fn check(&self, ask: &Allowed) -> Result<(), Fail> {
+        let entry = self.keys.get(&ask.key).ok_or_else(|| missing(&ask.key))?;
+        match entry.generation() == ask.generation {
+            true => Ok(()),
+            false => Err(was_changed(&ask.key)),
+        }
     }
 
     pub fn has_hello(&self) -> bool {
@@ -247,6 +279,9 @@ impl File {
                 path.display()
             ))
         };
+        if std::fs::read(&path).ok() != self.was {
+            return Err(not_the_same());
+        }
         let next = path.with_extension("new");
         let file = std::fs::File::create(&next).map_err(fail)?;
         serde_json::to_writer_pretty(&file, self)?;
@@ -294,14 +329,17 @@ impl Vault {
             keys: BTreeMap::new(),
             allowed: None,
             changes: None,
+            was: None,
         };
         let mut root = Root::default();
         random(&mut *root)?;
+        std::fs::create_dir_all(&self.home)?;
         if person.has_hello() {
-            lock_with_hello(&mut file, &root, person)?;
+            lock_with_hello(&mut file, &root, &self.home, person)?;
         } else if person.account_only() {
             let sealed = B64.encode(protect(&*root, V2_ENTROPY)?);
             file.unlock = vec![Unlock::WindowsAccount { sealed }];
+            file.save(&self.home)?;
         } else {
             return Err(
                 "No vault was made. Set up Windows Hello in Settings, under Sign-in options, \
@@ -309,8 +347,6 @@ impl Vault {
                     .into(),
             );
         }
-        std::fs::create_dir_all(&self.home)?;
-        file.save(&self.home)?;
         self.root = Some((file.id, root));
         Ok(())
     }
@@ -343,8 +379,9 @@ impl Vault {
     }
 
     /// Opens the vault with the recovery code and makes a new Windows Hello key
-    /// and a new code, because a used code counts as seen.
-    pub fn recover(&mut self, code: &str, person: &dyn Person) -> Result<(), Fail> {
+    /// and a new code, because a used code counts as seen. Returns the keys that
+    /// only a Windows Hello key of their own can open.
+    pub fn recover(&mut self, code: &str, person: &dyn Person) -> Result<Vec<String>, Fail> {
         let mut file = self.file()?;
         let key = code_key(code, &file.id);
         let about = file.about(&"recovery-code");
@@ -353,10 +390,11 @@ impl Vault {
             _ => None,
         });
         let root = root_from(&root.ok_or("This recovery code does not open this vault.")?)?;
-        lock_with_hello(&mut file, &root, person)?;
-        file.save(&self.home)?;
+        lock_with_hello(&mut file, &root, &self.home, person)?;
+        let every_time = file.keys.iter().filter(|(_, key)| key.own_lock.is_some());
+        let every_time = every_time.map(|(name, _)| name.clone()).collect();
         self.root = Some((file.id, root));
-        Ok(())
+        Ok(every_time)
     }
 
     /// Adds Windows Hello to a vault that only the Windows account protects.
@@ -364,17 +402,18 @@ impl Vault {
         self.unlock(person)?;
         let mut file = self.file()?;
         if !file.has_hello() {
-            lock_with_hello(&mut file, self.root()?, person)?;
-            file.save(&self.home)?;
+            let root = self.root(&file)?.clone();
+            lock_with_hello(&mut file, &root, &self.home, person)?;
         }
         Ok(())
     }
 
-    fn root(&self) -> Result<&Root, Fail> {
-        self.root
-            .as_ref()
-            .map(|(_, root)| root)
-            .ok_or_else(|| "The vault is locked.".into())
+    fn root(&self, file: &File) -> Result<&Root, Fail> {
+        match &self.root {
+            None => Err("The vault is locked.".into()),
+            Some((id, _)) if *id != file.id => Err(not_the_same()),
+            Some((_, root)) => Ok(root),
+        }
     }
 
     /// Stores a key and returns its name. A value that is already there keeps
@@ -389,10 +428,11 @@ impl Vault {
     ) -> Result<String, Fail> {
         let file = self.file()?;
         for (known, entry) in &file.keys {
-            if entry.rule == rule
-                && entry.own_lock.is_none()
-                && *self.value(&file, known)? == secret.as_bytes()
-            {
+            // Any program may ask this, so it must not tell a password's name.
+            let compare = entry.rule == rule
+                && rule.standing == Standing::StandIn
+                && entry.own_lock.is_none();
+            if compare && *self.value(&file, known)? == secret.as_bytes() {
                 return Ok(known.clone());
             }
         }
@@ -403,13 +443,26 @@ impl Vault {
             true => free.expect("numbers do not run out"),
             false => name.to_owned(),
         };
-        self.add(&name, secret, rule, provider, person)?;
+        self.add_to(file, &name, secret, rule, provider, person)?;
         Ok(name)
     }
 
     /// Stores a key under exactly this name and replaces what was there.
     pub fn add(
         &mut self,
+        name: &str,
+        secret: &str,
+        rule: Rule,
+        provider: Option<String>,
+        person: &dyn Person,
+    ) -> Result<(), Fail> {
+        self.add_to(self.file()?, name, secret, rule, provider, person)
+    }
+
+    /// `file` is the vault as it was before the person said yes.
+    pub fn add_to(
+        &self,
+        mut file: File,
         name: &str,
         secret: &str,
         rule: Rule,
@@ -426,7 +479,10 @@ impl Vault {
             )
             .into());
         }
-        let mut file = self.file()?;
+        // A shorter text would be found everywhere in a reply.
+        if rule.standing == Standing::StandIn && secret.len() < 8 {
+            return Err(format!("{name} needs at least 8 characters to get a stand-in.").into());
+        }
         let mut value = Zeroizing::new(secret.as_bytes().to_vec());
         let mut own_lock = None;
         if rule.every_time {
@@ -448,7 +504,7 @@ impl Vault {
             });
         }
         let entry = Entry {
-            value: seal(self.root()?, &value, &file.about(&(name, &rule)))?,
+            value: seal(self.root(&file)?, &value, &file.about(&(name, &rule)))?,
             hint: hint(secret, rule.standing),
             length: secret.len(),
             rule,
@@ -456,8 +512,6 @@ impl Vault {
             own_lock,
         };
         file.keys.insert(name.to_owned(), entry);
-        // A yes was given for the old key, not for its replacement.
-        self.forget_yes(&mut file, name)?;
         file.save(&self.home)?;
         self.value(&self.file()?, name).map(|_| ())
     }
@@ -465,7 +519,7 @@ impl Vault {
     fn value(&self, file: &File, name: &str) -> Result<Zeroizing<Vec<u8>>, Fail> {
         let entry = file.keys.get(name).ok_or_else(|| missing(name))?;
         let about = file.about(&(name, &entry.rule));
-        open(self.root()?, &entry.value, &about).map_err(|_| {
+        open(self.root(file)?, &entry.value, &about).map_err(|_| {
             format!(
                 "{name} or its site was changed outside Hushkey, so it stays locked. \
                  Add it again: hushkey add {name}"
@@ -481,8 +535,29 @@ impl Vault {
         why: &str,
         person: &dyn Person,
     ) -> Result<Zeroizing<String>, Fail> {
+        self.open_in(&self.file()?, name, why, person)
+    }
+
+    /// The real key, if it is still the one that was asked for.
+    pub fn open_for(
+        &self,
+        ask: &Allowed,
+        why: &str,
+        person: &dyn Person,
+    ) -> Result<Zeroizing<String>, Fail> {
         let file = self.file()?;
-        let mut value = self.value(&file, name)?;
+        file.check(ask)?;
+        self.open_in(&file, &ask.key, why, person)
+    }
+
+    fn open_in(
+        &self,
+        file: &File,
+        name: &str,
+        why: &str,
+        person: &dyn Person,
+    ) -> Result<Zeroizing<String>, Fail> {
+        let mut value = self.value(file, name)?;
         if let Some(own) = &file.keys[name].own_lock {
             let key = person.unwrap(&own.name, &B64.decode(&own.wrapped)?, why)?;
             value = open(
@@ -494,10 +569,9 @@ impl Vault {
         Ok(Zeroizing::new(std::str::from_utf8(&value)?.to_owned()))
     }
 
-    pub fn forget(&mut self, name: &str) -> Result<(), Fail> {
-        let mut file = self.file()?;
+    /// `file` is the vault as it was before the person said yes.
+    pub fn forget(&self, mut file: File, name: &str) -> Result<(), Fail> {
         file.keys.remove(name).ok_or_else(|| missing(name))?;
-        self.forget_yes(&mut file, name)?;
         file.save(&self.home)
     }
 
@@ -509,19 +583,13 @@ impl Vault {
 
     pub fn allow(&mut self, new: Allowed) -> Result<(), Fail> {
         let mut file = self.file()?;
+        file.check(&new)?;
         let mut allowed: Vec<Allowed> = self.list(&file, "allowed")?;
-        if !allowed.contains(&new) {
-            allowed.push(new);
-        }
+        // Nothing asks for an older key again.
+        allowed.retain(|old| *old != new && file.check(old).is_ok());
+        allowed.push(new);
         file.allowed = Some(self.seal_list(&file, "allowed", &allowed)?);
         file.save(&self.home)
-    }
-
-    fn forget_yes(&self, file: &mut File, name: &str) -> Result<(), Fail> {
-        let mut allowed: Vec<Allowed> = self.list(file, "allowed")?;
-        allowed.retain(|a| a.key != name);
-        file.allowed = Some(self.seal_list(file, "allowed", &allowed)?);
-        Ok(())
     }
 
     pub fn remember(&mut self, change: Change) -> Result<(), Fail> {
@@ -557,14 +625,15 @@ impl Vault {
         let Some(sealed) = sealed else {
             return Ok(Vec::new());
         };
-        let list = open(self.root()?, sealed, &file.about(&what)).map_err(|_| {
+        let list = open(self.root(file)?, sealed, &file.about(&what)).map_err(|_| {
             format!("The list '{what}' in the vault was changed outside Hushkey, so nothing in it counts. Restore the vault from a backup.")
         })?;
         Ok(serde_json::from_slice(&list)?)
     }
 
     fn seal_list(&self, file: &File, what: &str, list: &impl Serialize) -> Result<Sealed, Fail> {
-        seal(self.root()?, &serde_json::to_vec(list)?, &file.about(&what))
+        let list = serde_json::to_vec(list)?;
+        seal(self.root(file)?, &list, &file.about(&what))
     }
 
     /// Copies a version 1 vault and leaves the old file as it is. Returns the
@@ -619,8 +688,14 @@ impl Vault {
     }
 }
 
-/// Makes Windows Hello and a recovery code the only ways in.
-fn lock_with_hello(file: &mut File, root: &Root, person: &dyn Person) -> Result<(), Fail> {
+/// Makes Windows Hello and a recovery code the only ways in, and saves that. An
+/// older code works until then.
+fn lock_with_hello(
+    file: &mut File,
+    root: &Root,
+    home: &Path,
+    person: &dyn Person,
+) -> Result<(), Fail> {
     if !person.has_hello() {
         return Err(
             "Windows Hello is not set up on this PC. Set it up in Settings, under Sign-in options."
@@ -641,7 +716,13 @@ fn lock_with_hello(file: &mut File, root: &Root, person: &dyn Person) -> Result<
         Unlock::WindowsHello(Wrapped { name, wrapped }),
         Unlock::RecoveryCode(recovery),
     ];
-    Ok(())
+    file.save(home).map_err(|error| {
+        format!(
+            "{error} The recovery code you just saw does not work. If you had one before, \
+             it still does."
+        )
+        .into()
+    })
 }
 
 /// 125 random bits need no slow key derivation. Letters people mix up read alike.
@@ -660,6 +741,16 @@ fn code_key(code: &str, id: &str) -> Root {
 
 fn missing(name: &str) -> Fail {
     format!("{name} is not in the vault. Add it: hushkey add {name}").into()
+}
+
+fn was_changed(name: &str) -> Fail {
+    format!("{name} was changed. Start the command again.").into()
+}
+
+fn not_the_same() -> Fail {
+    "Another program changed the vault file in the meantime. Nothing was changed by Hushkey. \
+     Try again."
+        .into()
 }
 
 pub fn is_name_byte(b: u8) -> bool {
@@ -896,9 +987,12 @@ mod tests {
         }
     }
 
-    fn yes() -> Allowed {
+    /// A yes for the key as it is now.
+    fn yes(vault: &Vault) -> Allowed {
         Allowed {
             key: NAME.into(),
+            generation: vault.file().unwrap().keys[NAME].generation().into(),
+            host: "api.openai.com".into(),
             folder: "C:\\work".into(),
             program: "C:\\claude.exe".into(),
         }
@@ -957,7 +1051,14 @@ mod tests {
         let wrong = "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA";
         assert!(later.recover(wrong, &hello).is_err());
         let typed = code.to_lowercase().replace('0', "o").replace('1', "l");
-        later.recover(&typed.replace('-', " "), &hello).unwrap();
+        let every = Rule {
+            every_time: true,
+            ..rule()
+        };
+        vault.add("STRIPE", KEY, every, None, &hello).unwrap();
+        // Nothing but its own Windows Hello key opens that one.
+        let lost = later.recover(&typed.replace('-', " "), &hello).unwrap();
+        assert_eq!(lost, ["STRIPE"]);
         assert_eq!(*later.open(NAME, "", &hello).unwrap(), KEY);
         assert!(later.recover(&code, &hello).is_err(), "a used code is dead");
     }
@@ -982,7 +1083,8 @@ mod tests {
     #[test]
     fn an_edited_site_or_list_locks() {
         let (home, mut vault) = Home::with_vault();
-        vault.allow(yes()).unwrap();
+        let yes = yes(&vault);
+        vault.allow(yes.clone()).unwrap();
         let good = home.text();
 
         std::fs::write(home.file(), good.replace("api.openai.com", "evil.example")).unwrap();
@@ -995,30 +1097,104 @@ mod tests {
         let mut edited: serde_json::Value = serde_json::from_str(&good).unwrap();
         edited["allowed"] = edited["keys"][NAME]["value"].clone();
         std::fs::write(home.file(), edited.to_string()).unwrap();
-        assert!(vault.is_allowed(&yes()).is_err());
+        assert!(vault.is_allowed(&yes).is_err());
     }
 
     #[test]
     fn a_yes_ends_with_the_key_it_was_given_for() {
-        let (_home, mut vault) = Home::with_vault();
+        let (home, mut vault) = Home::with_vault();
         let person = NoHello(true);
-        for change in ["new value", "new site", "forgotten"] {
-            vault.allow(yes()).unwrap();
-            assert!(vault.is_allowed(&yes()).unwrap());
-            let mut other = yes();
-            other.program = "C:\\other.exe".into();
-            assert!(!vault.is_allowed(&other).unwrap());
-            let mut moved = rule();
-            moved.hosts = vec!["api.example.com".into()];
-            match change {
-                "new value" => vault.add(NAME, OTHER, rule(), None, &person).unwrap(),
-                "new site" => vault.add(NAME, OTHER, moved, None, &person).unwrap(),
-                _ => vault.forget(NAME).unwrap(),
+        let json = || serde_json::from_str::<serde_json::Value>(&home.text()).unwrap();
+        let mut moved = rule();
+        moved.hosts = vec!["api.example.com".into()];
+        for rule in [rule(), moved] {
+            let old = yes(&vault);
+            vault.allow(old.clone()).unwrap();
+            assert!(vault.is_allowed(&old).unwrap());
+            assert_eq!(*vault.open_for(&old, "", &person).unwrap(), KEY);
+            for n in 0..3 {
+                let mut other = old.clone();
+                *[&mut other.program, &mut other.folder, &mut other.host][n] = "x".into();
+                assert!(!vault.is_allowed(&other).unwrap());
             }
-            assert!(!vault.is_allowed(&yes()).unwrap(), "{change}");
+            let old_list = json()["allowed"].clone();
+            vault.add(NAME, KEY, rule, None, &person).unwrap();
+            // Someone puts the old list back.
+            let mut file = json();
+            file["allowed"] = old_list;
+            std::fs::write(home.file(), file.to_string()).unwrap();
+            assert!(!vault.is_allowed(&yes(&vault)).unwrap());
+            let late = [
+                vault.open_for(&old, "", &person).err(),
+                vault.allow(old).err(),
+            ];
+            for error in late {
+                assert!(error.unwrap().to_string().contains("was changed"));
+            }
         }
+        vault.forget(vault.file().unwrap(), NAME).unwrap();
         let error = vault.open(NAME, "", &person).unwrap_err().to_string();
         assert!(error.contains("hushkey add"), "{error}");
+    }
+
+    #[test]
+    fn a_new_key_stays_in_the_vault_it_was_meant_for() {
+        let ((home, mut vault), (other, _)) = (Home::with_vault(), Home::with_vault());
+        let mut empty: serde_json::Value = serde_json::from_str(&other.text()).unwrap();
+        empty["keys"] = serde_json::json!({});
+        empty.as_object_mut().unwrap().remove("allowed");
+        std::fs::write(home.file(), empty.to_string()).unwrap();
+        let added = vault.add("NEW", OTHER, rule(), None, &NoHello(true));
+        assert!(added.unwrap_err().to_string().contains("Try again"));
+        assert_eq!(home.text(), empty.to_string());
+    }
+
+    #[test]
+    fn a_handed_over_value_is_never_told_by_its_name() {
+        let (_home, mut vault) = Home::with_vault();
+        let person = NoHello(true);
+        let handed_over = Rule {
+            standing: Standing::HandedOver,
+            ..Rule::default()
+        };
+        vault
+            .add("DB_PASSWORD", OTHER, handed_over, None, &person)
+            .unwrap();
+        let name = vault.put("GUESS", OTHER, rule(), None, &person).unwrap();
+        assert_eq!(name, "GUESS");
+    }
+
+    #[test]
+    fn a_stand_in_key_is_not_too_short_to_hide() {
+        let (_home, mut vault) = Home::with_vault();
+        let mut add = |value: &str, rule: Rule| vault.add("A", value, rule, None, &NoHello(true));
+        let error = add("1234567", rule()).unwrap_err().to_string();
+        assert!(error.contains("at least 8 characters"), "{error}");
+        add("12345678", rule()).unwrap();
+        let handed_over = Rule {
+            standing: Standing::HandedOver,
+            ..Rule::default()
+        };
+        add("1234", handed_over).unwrap();
+    }
+
+    #[test]
+    fn a_recovery_code_that_was_not_saved_changes_nothing() {
+        let (home, hello) = (Home::new(), FakeHello::default());
+        let mut vault = Vault::at(&home.0);
+        vault.create(&hello).unwrap();
+        vault.add(NAME, KEY, rule(), None, &hello).unwrap();
+        let code = |n: usize| hello.codes.lock().unwrap()[n].clone();
+        let in_the_way = home.0.join("vault.new");
+        std::fs::create_dir(&in_the_way).unwrap();
+        let error = vault.recover(&code(0), &hello).err().unwrap().to_string();
+        assert!(
+            error.contains("The recovery code you just saw does not work"),
+            "{error}"
+        );
+        std::fs::remove_dir(&in_the_way).unwrap();
+        assert!(vault.recover(&code(1), &hello).is_err());
+        vault.recover(&code(0), &hello).unwrap();
     }
 
     #[test]

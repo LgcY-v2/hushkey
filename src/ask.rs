@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetForegroundWindow};
 use zeroize::Zeroizing;
 
 use crate::hello;
-use crate::vault::{Allowed, Change, Fail, Root, Vault};
+use crate::vault::{self, Allowed, Change, Fail, Root, Rule, Vault};
 use crate::window::{self, Answer, Question, Standing};
 
 /// How long a request waits for an answer.
@@ -151,9 +151,13 @@ impl Refusal {
 
 type Outcome = Result<Zeroizing<String>, Refusal>;
 
-/// One key in one run.
+/// One key in one run, for one of its sites.
 pub struct Slot {
-    key: String,
+    pub key: String,
+    /// Empty for a key that is handed over.
+    pub host: String,
+    /// What the run began with.
+    pub rule: Rule,
     pub standing: Standing,
     now: Mutex<Now>,
 }
@@ -173,14 +177,6 @@ struct Asked {
 }
 
 impl Slot {
-    pub fn new(key: &str, standing: Standing) -> Arc<Self> {
-        Arc::new(Self {
-            key: key.to_owned(),
-            standing,
-            now: Mutex::new(Now::Closed),
-        })
-    }
-
     /// The run has ended. A question that still had a request waiting goes away.
     /// An expired one stays, so a person who comes back can say "This project".
     pub fn end(&self) {
@@ -192,14 +188,20 @@ impl Slot {
         }
     }
 
-    fn is_over(&self) -> bool {
-        matches!(*lock(&self.now), Now::Over)
+    fn check_run(&self) -> Result<(), Fail> {
+        match *lock(&self.now) {
+            Now::Over => Err("This run has ended.".into()),
+            _ => Ok(()),
+        }
     }
 
-    /// Forgets a yes, because the key was replaced or forgotten.
+    /// Ends a question or a yes, because the key was replaced or forgotten.
     fn close(&self) {
         let mut now = lock(&self.now);
-        if matches!(*now, Now::Open(_)) {
+        if let Now::Asking(asked) = &*now {
+            asked.stop.set();
+        }
+        if !matches!(*now, Now::Over) {
             *now = Now::Closed;
         }
     }
@@ -215,6 +217,7 @@ pub struct Desk {
     waiting: AtomicUsize,
     noes: Mutex<HashMap<Allowed, Vec<Instant>>>,
     slots: Mutex<Vec<Weak<Slot>>>,
+    changes: broadcast::Sender<String>,
     log: Mutex<()>,
 }
 
@@ -228,24 +231,56 @@ impl Desk {
             waiting: AtomicUsize::new(0),
             noes: Mutex::default(),
             slots: Mutex::default(),
+            changes: broadcast::Sender::new(16),
             log: Mutex::default(),
         })
     }
 
-    pub fn watch(&self, slot: &Arc<Slot>) {
+    pub fn slot(&self, key: &str, host: &str, rule: &Rule) -> Arc<Slot> {
+        let slot = Arc::new(Slot {
+            key: key.to_owned(),
+            host: host.to_owned(),
+            rule: rule.clone(),
+            standing: match rule.standing {
+                vault::Standing::HandedOver => Standing::HandedOver,
+                _ if rule.every_time => Standing::EveryTime,
+                _ => Standing::StandIn,
+            },
+            now: Mutex::new(Now::Closed),
+        });
         let mut slots = lock(&self.slots);
         slots.retain(|s| s.strong_count() > 0);
-        slots.push(Arc::downgrade(slot));
+        slots.push(Arc::downgrade(&slot));
+        slot
     }
 
-    /// Ends every yes for a key that was replaced or forgotten.
+    /// Ends every question and every yes for a key that was replaced or forgotten.
     pub fn close(&self, key: &str) {
-        let slots = lock(&self.slots);
-        for slot in slots.iter().filter_map(Weak::upgrade) {
+        for slot in lock(&self.slots).iter().filter_map(Weak::upgrade) {
             if slot.key == key {
                 slot.close();
             }
         }
+        // Fails only while no WebSocket is open.
+        self.changes.send(key.to_owned()).ok();
+    }
+
+    /// Names every key that is replaced or forgotten from now on.
+    pub fn changes(&self) -> broadcast::Receiver<String> {
+        self.changes.subscribe()
+    }
+
+    /// What "This project" would remember. Fails if the key no longer has the
+    /// rule that the run began with.
+    pub fn scope(&self, slot: &Slot, folder: &str, program: String) -> Result<Allowed, Fail> {
+        let file = lock(&self.vault).file()?;
+        Ok(Allowed {
+            key: slot.key.clone(),
+            generation: file.generation(&slot.key, &slot.rule)?,
+            host: slot.host.clone(),
+            folder: folder.to_owned(),
+            program,
+        })
     }
 
     /// The real key, after a yes. Requests that arrive while a question is open
@@ -356,16 +391,16 @@ impl Desk {
             return Err(said_no(question));
         }
         let mut vault = lock(&self.vault);
-        let open = || -> Result<_, Fail> {
+        let mut open = || -> Result<_, Fail> {
             if project {
-                vault.allow(scope)?;
+                vault.allow(scope.clone())?;
                 self.note("yes, this project", question);
             }
-            if slot.is_over() {
-                return Err("This run has ended.".into());
-            }
+            slot.check_run()?;
             let why = format!("Let {} use {}", file_name(&question.program), slot.key);
-            let real = vault.open(&slot.key, &why, &*self.person)?;
+            let real = vault.open_for(&scope, &why, &*self.person);
+            // Canceling Windows Hello is a No, so a program cannot ask forever.
+            let real = real.inspect_err(|_| self.add_no(&scope))?;
             if !project {
                 self.note("yes, once", question);
             }
@@ -385,14 +420,15 @@ impl Desk {
         let (scope, question) = (scope.clone(), question.clone());
         blocking(move || -> Result<_, Fail> {
             let mut vault = lock(&desk.vault);
-            // Canceling Windows Hello is a No, so a program cannot ask forever.
-            vault
-                .unlock(&*desk.person)
-                .inspect_err(|_| desk.add_no(&scope))?;
+            slot.check_run()?;
+            let unlocked = vault.unlock(&*desk.person);
+            unlocked.inspect_err(|_| desk.add_no(&scope))?;
+            // The touch may have come after the end of the run.
+            slot.check_run()?;
             if slot.standing != Standing::StandIn || !vault.is_allowed(&scope)? {
                 return Ok(None);
             }
-            let real = vault.open(&slot.key, "", &*desk.person)?;
+            let real = vault.open_for(&scope, "", &*desk.person)?;
             desk.note("used, this project", &question);
             Ok(Some(real))
         })

@@ -33,6 +33,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -103,12 +104,18 @@ impl Process {
         (ok != 0 && code != STILL_ACTIVE).then_some(code)
     }
 
-    fn born(&self) -> u64 {
+    fn born(&self) -> Option<u64> {
         let mut times = [FILETIME::default(); 4];
         let [born, ended, kernel, user] = &mut times;
-        // SAFETY: four valid places for four times. A failure leaves zeros.
-        unsafe { GetProcessTimes(self.raw(), born, ended, kernel, user) };
-        u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime)
+        // SAFETY: four valid places for four times.
+        let ok = unsafe { GetProcessTimes(self.raw(), born, ended, kernel, user) };
+        (ok != 0).then(|| u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime))
+    }
+
+    /// False when Windows does not say when both began.
+    fn is_older_than(&self, other: &Self) -> bool {
+        let both = self.born().zip(other.born());
+        both.is_some_and(|(own, others)| own <= others)
     }
 }
 
@@ -211,24 +218,25 @@ fn lineage(id: u32) -> impl Iterator<Item = Process> {
     let one = move || {
         let process = next.take()?;
         let parent = parents.get(&process.id).copied().unwrap_or_default();
-        let born = process.born();
         // An older process with this number was the parent. A newer one is not.
-        next = Process::open(parent).filter(|p| p.born() <= born);
+        next = Process::open(parent).filter(|parent| parent.is_older_than(&process));
         Some(process)
     };
     std::iter::from_fn(one).take(64)
 }
 
-/// The one program that `hushkey run` started itself.
+/// The program that `hushkey run` started itself: its first child.
 pub fn started_by(run: u32) -> Option<Process> {
-    let born = Process::open(run)?.born();
+    let run = Process::open(run)?;
     let mut children = parents();
-    children.retain(|_, parent| *parent == run);
+    children.retain(|_, parent| *parent == run.id);
     let children = children.into_keys().filter_map(Process::open);
-    children.filter(|p| p.born() >= born).find(|p| {
+    let children = children.filter(|child| {
         // A console program has a console host of its own beside it.
-        p.path().is_some_and(|path| !path.ends_with("conhost.exe"))
-    })
+        let path = child.path();
+        run.is_older_than(child) && path.is_some_and(|path| !path.ends_with("conhost.exe"))
+    });
+    children.min_by_key(Process::born)
 }
 
 fn parents() -> HashMap<u32, u32> {
@@ -257,11 +265,21 @@ fn parents() -> HashMap<u32, u32> {
 /// Windows are often signed in a catalog instead. Only an administrator can
 /// write where they live, so they are named by their place.
 pub fn signer(path: &Path) -> Option<String> {
-    let system = std::env::var_os("SystemRoot").map(PathBuf::from)?;
-    embedded_signer(path).or_else(|| {
-        let inside = path.starts_with(system.join("System32"));
-        inside.then(|| "Windows".to_owned())
-    })
+    embedded_signer(path).or_else(|| is_in_system_folder(path).then(|| "Windows".to_owned()))
+}
+
+pub fn is_in_system_folder(path: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let both = real(path).zip(real(&system_folder()));
+    both.is_some_and(|(path, system)| path.starts_with(system))
+}
+
+/// `C:\Windows\System32`, from Windows itself. A variable could say anything.
+pub fn system_folder() -> PathBuf {
+    let mut text = [0u16; 260];
+    // SAFETY: the buffer and its length belong together.
+    let length = unsafe { GetSystemDirectoryW(text.as_mut_ptr(), text.len() as u32) };
+    OsString::from_wide(&text[..length as usize]).into()
 }
 
 fn embedded_signer(path: &Path) -> Option<String> {
@@ -315,19 +333,20 @@ fn embedded_signer(path: &Path) -> Option<String> {
 
 /// The name people know an agent by, for a file its maker signed.
 pub fn agent(path: &Path) -> Option<&'static str> {
+    agent_by(path.file_name()?.to_str()?, &embedded_signer(path)?)
+}
+
+fn agent_by(file: &str, signer: &str) -> Option<&'static str> {
     const KNOWN: [(&str, &str, &str); 6] = [
-        ("claude.exe", "Anthropic", "Claude Code"),
-        ("codex.exe", "OpenAI", "Codex"),
-        ("cursor.exe", "Anysphere", "Cursor"),
+        ("claude.exe", "Anthropic, PBC", "Claude Code"),
+        ("codex.exe", "OpenAI OpCo, LLC", "Codex"),
+        ("cursor.exe", "Anysphere, Inc.", "Cursor"),
         ("code.exe", "Microsoft Corporation", "VS Code"),
-        ("windsurf.exe", "Exafunction", "Windsurf"),
-        ("zed.exe", "Zed Industries", "Zed"),
+        ("windsurf.exe", "Exafunction, Inc.", "Windsurf"),
+        ("zed.exe", "Zed Industries, Inc.", "Zed"),
     ];
-    let file = path.file_name()?.to_str()?;
-    let known = KNOWN.iter().find(|k| file.eq_ignore_ascii_case(k.0))?;
-    embedded_signer(path)?
-        .starts_with(known.1)
-        .then_some(known.2)
+    let is_it = |known: &&(&str, &str, _)| file.eq_ignore_ascii_case(known.0) && signer == known.1;
+    KNOWN.iter().find(is_it).map(|known| known.2)
 }
 
 /// The arguments in a command line.
@@ -413,7 +432,39 @@ mod tests {
         let me = Process::open(std::process::id()).unwrap();
         assert_eq!(me.path().unwrap(), std::env::current_exe().unwrap());
         assert!(me.command_line().unwrap().contains("hushkey"));
-        assert!(me.born() > 0);
+        assert!(me.is_older_than(&me));
+    }
+
+    #[test]
+    fn a_process_of_unknown_age_is_nobodys_parent_or_child() {
+        use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+        let id = std::process::id();
+        let known = Process::open(id).unwrap();
+        // This handle may wait for the process and learn nothing about it.
+        // SAFETY: the handle is checked and owned.
+        let handle = unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            assert!(!handle.is_null());
+            OwnedHandle::from_raw_handle(handle)
+        };
+        let unknown = Process { id, handle };
+        assert!(!unknown.is_older_than(&known));
+        assert!(!known.is_older_than(&unknown));
+    }
+
+    #[test]
+    fn an_agent_is_known_by_its_whole_signer() {
+        assert_eq!(
+            agent_by("Claude.exe", "Anthropic, PBC"),
+            Some("Claude Code")
+        );
+        for signer in [
+            "Anthropic",
+            "Anthropic, PBC and Friends",
+            "OpenAI OpCo, LLC",
+        ] {
+            assert_eq!(agent_by("claude.exe", signer), None);
+        }
     }
 
     #[test]
@@ -468,9 +519,14 @@ mod tests {
     #[test]
     fn names_a_signer_only_when_windows_trusts_it() {
         assert_eq!(signer(&std::env::current_exe().unwrap()), None);
-        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        let notepad = system.join("System32").join("notepad.exe");
+        let notepad = system_folder().join("notepad.exe");
         assert!(signer(&notepad).unwrap().contains("Windows"));
+        let here = std::env::current_exe().unwrap();
+        let around = here.strip_prefix(r"C:\").map(|here| {
+            let up = system_folder().join(r"..\..");
+            up.join(here)
+        });
+        assert!(around.is_ok_and(|around| around.exists() && signer(&around).is_none()));
         // The name alone makes nobody an agent.
         let folder = std::env::temp_dir().join(format!("hushkey-who-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();

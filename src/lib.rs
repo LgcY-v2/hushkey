@@ -12,7 +12,7 @@ pub mod providers;
 pub mod roads;
 pub mod run;
 pub mod scan;
-mod session;
+pub mod session;
 pub mod site;
 mod socket;
 pub mod start;

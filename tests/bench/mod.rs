@@ -1,13 +1,14 @@
 //! A helper in memory, a fake site, and a person who answers as told. This exe
 //! also plays `hushkey run`, the program an agent starts, and hostile programs.
 
+pub mod proxy;
 pub mod real;
 
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
 use hushkey::ask::{Person, Stop};
 use hushkey::helper::{Helper, Order, Parts, Reply, ask};
+use hushkey::roads::Roads;
 use hushkey::site::{Answer as Said, Site, say};
 use hushkey::vault::{Fail, Root, Rule, Standing, random_text};
 use hushkey::window::{Answer, Question};
@@ -37,7 +39,8 @@ pub const OPENAI: &str = "sk-proj-REALREALREALREALREALREALREALREAL0001";
 pub const ANTHROPIC: &str = "sk-ant-api03-REALREALREALREALREALREALREALREAL0002";
 pub const GITHUB: &str = "ghp_REALREALREALREALREALREALREALREAL0003";
 pub const PASSWORD: &str = "real pass/word 0004";
-const REAL: [&str; 4] = [OPENAI, ANTHROPIC, GITHUB, PASSWORD];
+pub const NEWER: &str = "sk-proj-REALREALREALREALREALREALREALREAL0005";
+const REAL: [&str; 5] = [OPENAI, ANTHROPIC, GITHUB, PASSWORD, NEWER];
 
 pub fn rule(hosts: &[&str], places: &[&str], env: &str) -> Rule {
     let texts = |list: &[&str]| list.iter().map(|text| (*text).to_owned()).collect();
@@ -99,6 +102,7 @@ pub fn until(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
 }
 
 /// A person who says what the test tells them, as soon as it does.
+#[derive(Default)]
 pub struct Someone {
     answer: Mutex<Option<Answer>>,
     pub asked: Mutex<Vec<Question>>,
@@ -107,6 +111,16 @@ pub struct Someone {
     pub hello: bool,
     kept: Mutex<HashMap<String, Root>>,
     pub export: bool,
+    /// Answers also when nobody needs the answer any more.
+    pub is_late: AtomicBool,
+    /// Takes the finger away when Windows Hello asks.
+    pub cancels: AtomicBool,
+    /// Lets Windows Hello wait.
+    pub is_slow: AtomicBool,
+    /// Says yes to every change of a key.
+    pub lets_change: AtomicBool,
+    /// What someone else writes to a file while a question is open.
+    pub meanwhile: Mutex<Option<(PathBuf, Vec<u8>)>>,
 }
 
 impl Someone {
@@ -119,13 +133,20 @@ impl Someone {
     pub fn last(&self) -> Question {
         self.asked.lock().unwrap().last().expect("asked").clone()
     }
+    fn lets_change(&self) -> bool {
+        if let Some((file, bytes)) = self.meanwhile.lock().unwrap().take() {
+            std::fs::write(file, bytes).unwrap();
+        }
+        let always = self.lets_change.load(Ordering::SeqCst);
+        always || *self.answer.lock().unwrap() == Some(Answer::Once)
+    }
 }
 
 impl Person for Someone {
     fn ask(&self, question: &Question, stop: &Stop) -> Answer {
         self.asked.lock().unwrap().push(question.clone());
         loop {
-            if stop.is_set() {
+            if stop.is_set() && !self.is_late.load(Ordering::SeqCst) {
                 self.closed.fetch_add(1, Ordering::SeqCst);
                 return Answer::No;
             }
@@ -151,13 +172,18 @@ impl Person for Someone {
     }
     fn unwrap(&self, name: &str, _: &[u8], _: &str) -> Result<Root, Fail> {
         self.touches.fetch_add(1, Ordering::SeqCst);
-        Ok(self.kept.lock().unwrap()[name].clone())
+        let waits = || self.is_slow.load(Ordering::SeqCst);
+        until(Duration::from_secs(30), || !waits());
+        match self.cancels.load(Ordering::SeqCst) {
+            true => Err("Windows Hello was canceled.".into()),
+            false => Ok(self.kept.lock().unwrap()[name].clone()),
+        }
     }
     fn may_export(&self, _: &str) -> bool {
         self.export
     }
     fn may_delete(&self, _: &str, _: bool) -> bool {
-        *self.answer.lock().unwrap() == Some(Answer::Once)
+        self.lets_change()
     }
     fn may_put_back(&self, _: &hushkey::vault::Change) -> bool {
         *self.answer.lock().unwrap() == Some(Answer::Once)
@@ -168,6 +194,7 @@ pub struct Bench {
     pub temp: Temp,
     pub home: PathBuf,
     pub site: Site,
+    pub roads: Roads,
     pub person: Arc<Someone>,
     pub pipe: String,
     pub helper: Option<Helper>,
@@ -200,19 +227,16 @@ impl Bench {
         );
         let site = site.unwrap();
         let person = Arc::new(Someone {
-            answer: Mutex::default(),
-            asked: Mutex::default(),
-            closed: AtomicUsize::default(),
-            touches: AtomicUsize::default(),
             hello,
-            kept: Mutex::default(),
             export: hello,
+            ..Someone::default()
         });
         let mut bench = Self {
             pipe: format!(r"\\.\pipe\hushkey-test-{}", random_text(16).unwrap()),
             helper: None,
             temp,
             home,
+            roads: site.roads().unwrap(),
             site,
             person,
             log,
@@ -224,7 +248,7 @@ impl Bench {
     pub fn parts(&self) -> Parts {
         Parts {
             home: self.home.clone(),
-            roads: self.site.roads().unwrap(),
+            roads: self.roads.clone(),
             person: self.person.clone(),
             rule: |_, value| value.starts_with("sk-proj-").then(openai),
         }
@@ -246,14 +270,14 @@ impl Bench {
     }
 
     pub fn add(&self, name: &str, value: &str, rule: Rule) {
-        self.order(Order::Add {
+        let added = self.order(Order::Add {
             name: name.into(),
             value: Some(value.to_owned().into()),
             random: false,
             rule: Some(rule),
             provider: None,
-        })
-        .unwrap();
+        });
+        assert!(matches!(added.unwrap(), Reply::Done));
     }
 
     pub fn add_password(&self) {
@@ -383,7 +407,12 @@ async fn site(mut request: Request<Incoming>, log: Arc<Mutex<Vec<Value>>>) -> Sa
     });
     let method = request.method().to_string();
     let note = |event: Value| log.lock().unwrap().push(event);
-    note(json!({ "host": host, "path": path, "method": method, "key": key, "outside": outside }));
+    let end = sent
+        .as_deref()
+        .and_then(|s| s.get(s.len().checked_sub(4)?..));
+    note(json!({
+        "host": host, "path": path, "method": method, "key": key, "end": end, "outside": outside,
+    }));
     if path.ends_with("/info/refs") {
         return git(key);
     }
@@ -464,6 +493,11 @@ async fn site(mut request: Request<Incoming>, log: Arc<Mutex<Vec<Value>>>) -> Sa
         "/v1/to-path" => go("/v1/json?a=1#b"),
         "/v1/to-this-host" => go("//API.openai.com:443/v1/json"),
         "/v1/events" => events(log, 10, 60),
+        "/v1/long-events" => events(log, 50, 60),
+        "/v1/silent" => {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            say(200, "too late")
+        }
         "/v1/endless" => events(log, usize::MAX, 10),
         "/v1/socket-extension" => with(
             socket(&mut request, sent),
@@ -784,6 +818,11 @@ async fn request(step: &Value) -> Result<Value, Fail> {
             .write_all(&frame(0x81, &filled(message), true))
             .await?;
         let second = read_message(&mut stream).await?;
+        if let Some(open) = step["until_end"].as_str() {
+            std::fs::write(open, "")?;
+            let ended = read_message(&mut stream).await.is_err();
+            return Ok(json!({ "ended": ended }));
+        }
         return Ok(json!({ "status": status, "messages": [first, second] }));
     }
 
@@ -803,6 +842,9 @@ async fn request(step: &Value) -> Result<Value, Fail> {
     }
     let marker = step["headers"]["x-marker"].as_str().map(PathBuf::from);
     let body = match marker {
+        None if step["pause_between"].is_u64() => {
+            slow_body(chunks, step["pause_between"].as_u64().unwrap())
+        }
         None => body(chunks),
         Some(marker) => body_in_two(chunks, marker),
     };
@@ -840,6 +882,18 @@ type Body = http_body_util::combinators::BoxBody<Bytes, Fail>;
 fn body(chunks: Vec<Bytes>) -> Body {
     let frames = chunks.into_iter().map(|c| Ok::<_, Fail>(Frame::data(c)));
     BodyExt::boxed(StreamBody::new(futures_util::stream::iter(frames)))
+}
+
+/// One piece after the other, with a pause after each.
+fn slow_body(chunks: Vec<Bytes>, ms: u64) -> Body {
+    use futures_util::StreamExt;
+    let stream = futures_util::stream::iter(chunks).then(move |chunk| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        Ok::<_, Fail>(Frame::data(chunk))
+    });
+    BodyExt::boxed(StreamBody::new(SyncStream(std::sync::Mutex::new(
+        Box::pin(stream),
+    ))))
 }
 
 /// The second half is sent only when the site has seen the first.

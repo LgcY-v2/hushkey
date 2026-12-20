@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::System::Threading::ProcessAccessToken;
 use windows_sys::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, S_OK, SetHandleInformation,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -28,6 +28,10 @@ use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetCon
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
 };
+use windows_sys::Win32::System::ErrorReporting::{
+    WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH, WER_FAULT_REPORTING_DISABLE_SNAPSHOT_HANG,
+    WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI, WerSetFlags,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -36,9 +40,10 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, InitializeProcThreadAttributeList, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    GetCurrentProcess, GetProcessMitigationPolicy, InitializeProcThreadAttributeList,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
+    ProcessExtensionPointDisablePolicy, ProcessSignaturePolicy, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
 
@@ -533,13 +538,38 @@ pub fn user() -> io::Result<String> {
 const NO_EXTENSION_POINTS: u64 = 1 << 32;
 const ONLY_MICROSOFT_LIBRARIES: u64 = 1 << 44;
 
-/// A crash would let Windows save this process's memory in a report.
-pub fn write_no_memory_to_disk() {
+/// For a process that will hold keys. True when it was closed at birth, takes
+/// only Microsoft's libraries, and leaves no memory in the report of a crash.
+pub fn may_hold_keys() -> bool {
+    const IN_REPORTS: u32 = WER_FAULT_REPORTING_FLAG_NOHEAP
+        | WER_FAULT_REPORTING_NO_UI
+        | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH
+        | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_HANG;
     // SAFETY: plain calls. Ending at once is what the hook is for.
-    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-    std::panic::set_hook(Box::new(|_| unsafe {
-        TerminateProcess(GetCurrentProcess(), PANICKED);
-    }));
+    let is_set = unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        std::panic::set_hook(Box::new(|_| {
+            TerminateProcess(GetCurrentProcess(), PANICKED);
+        }));
+        WerSetFlags(IN_REPORTS) == S_OK
+    };
+    let policies = [ProcessExtensionPointDisablePolicy, ProcessSignaturePolicy];
+    is_set && is_closed() && policies.into_iter().all(has_policy)
+}
+
+/// Whether Windows enforces this one for the process. Its first bit says so.
+fn has_policy(policy: PROCESS_MITIGATION_POLICY) -> bool {
+    let mut flags = 0u32;
+    // SAFETY: each of these policies is one 32-bit set of flags.
+    let ok = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            policy,
+            (&raw mut flags).cast(),
+            size_of_val(&flags),
+        )
+    };
+    ok != 0 && flags & 1 != 0
 }
 
 /// The right to see who is in a job.
@@ -618,6 +648,13 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+
+    #[test]
+    fn an_ordinary_process_may_not_hold_keys() {
+        assert!(!has_policy(ProcessExtensionPointDisablePolicy));
+        assert!(!has_policy(ProcessSignaturePolicy));
+        assert!(!is_closed());
+    }
 
     #[test]
     fn others_may_look_into_a_run_and_not_join_it() {

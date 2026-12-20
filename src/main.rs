@@ -124,11 +124,19 @@ fn command(args: &[String]) -> Result<i32, Fail> {
             println!("{} Windows Hello opens your vault now.", good("Done."));
         }
         ["recover"] => {
-            tell(Order::Recover)?;
+            let reply = tell(Order::Recover)?;
             println!(
                 "{} Save the new recovery code from the window.",
                 good("The vault is open again.")
             );
+            if let Reply::Lost(names) = reply
+                && !names.is_empty()
+            {
+                println!("Keys that ask every time do not come back with a code. Add them again:");
+                for name in names {
+                    println!("  hushkey add {name} --every-time");
+                }
+            }
         }
         // Hushkey starts this from an administrator's terminal, and Windows the rest.
         ["start", "helper"] => start::start_for_administrator(&args[1..]),

@@ -1,4 +1,5 @@
-//! The way to real hosts: a verified TLS connection, and nothing else.
+//! The way to real hosts: a verified TLS connection, through the person's own proxy
+//! if they have one.
 
 use std::collections::HashMap;
 use std::io;
@@ -9,16 +10,22 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
 use hyper::Uri;
-use hyper::body::Incoming;
 use hyper_util::client::legacy::{
     Client,
-    connect::{Connected, Connection},
+    connect::{
+        Connected, Connection, HttpConnector,
+        proxy::{SocksV5, Tunnel},
+    },
 };
+use hyper_util::client::proxy::matcher::Matcher;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use tower_service::Service;
 use windows_sys::Win32::Security::Cryptography::{
     CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
     CERT_SYSTEM_STORE_LOCAL_MACHINE, CertCloseStore, CertEnumCertificatesInStore, CertOpenStore,
@@ -28,7 +35,7 @@ use windows_sys::core::w;
 use crate::cert::tls_provider;
 use crate::vault::Fail;
 
-pub type Upstream = Client<Roads, Incoming>;
+pub type Upstream = Client<Roads, BoxBody<Bytes, Fail>>;
 
 /// Where hosts are and which certificates prove that they are the right ones.
 #[derive(Clone)]
@@ -37,6 +44,11 @@ pub struct Roads {
     /// The roots as PEM, for tools whose setting replaces their own list.
     pub pem: Arc<str>,
     only: Option<Arc<HashMap<String, SocketAddr>>>,
+    proxies: Arc<Matcher>,
+    /// How long it may take to open a connection.
+    pub connecting: Duration,
+    /// How long a host may think before its answer begins. Slow models need minutes.
+    pub answering: Duration,
 }
 
 impl Roads {
@@ -77,6 +89,9 @@ impl Roads {
             tls: Arc::new(config).into(),
             pem: pem.into(),
             only,
+            proxies: Arc::new(Matcher::builder().build()),
+            connecting: Duration::from_secs(30),
+            answering: Duration::from_secs(20 * 60),
         })
     }
 
@@ -88,19 +103,87 @@ impl Roads {
             .build(self.clone())
     }
 
+    /// The same roads, but through `proxy`, except to the hosts in `without`. Both
+    /// are written as in the variables that curl reads.
+    pub fn through(&self, proxy: &str, without: &str) -> Result<Self, Fail> {
+        if proxy.is_empty() {
+            return Ok(self.clone());
+        }
+        let all = Matcher::builder().https(proxy).build();
+        let known = all.intercept(&Uri::from_static("https://any.example"));
+        let known = known.and_then(|p| p.uri().scheme_str().map(str::to_owned));
+        if !matches!(known.as_deref(), Some("http" | "socks5" | "socks5h")) {
+            let text = "Hushkey cannot use the proxy in your HTTPS_PROXY, ALL_PROXY, or \
+                        HTTP_PROXY variable. Write it as http://host:port or \
+                        socks5://host:port.";
+            return Err(text.into());
+        }
+        let without = format!("127.0.0.1,localhost,{without}");
+        let proxies = Matcher::builder().https(proxy).no(without).build();
+        Ok(Self {
+            proxies: Arc::new(proxies),
+            ..self.clone()
+        })
+    }
+
     /// `target` always names a port.
     pub async fn connect(&self, target: &str) -> io::Result<TcpStream> {
-        let stream = match &self.only {
-            None => TcpStream::connect(target).await?,
-            Some(only) => {
-                let known = target.strip_suffix(":443").unwrap_or(target);
-                let at = only.get(known).ok_or(io::ErrorKind::HostUnreachable)?;
-                TcpStream::connect(at).await?
-            }
+        let mut tcp = HttpConnector::new();
+        tcp.enforce_http(false);
+        tcp.set_nodelay(true);
+        // Finds connections that died while the PC slept.
+        tcp.set_keepalive(Some(Duration::from_secs(30)));
+        let to = address(target)?;
+        let Some(proxy) = self.proxies.intercept(&to) else {
+            let to = match &self.only {
+                None => to,
+                Some(only) => {
+                    let known = target.strip_suffix(":443").unwrap_or(target);
+                    let at = only.get(known).ok_or(io::ErrorKind::HostUnreachable)?;
+                    address(&at.to_string())?
+                }
+            };
+            return self.in_time(tcp.call(to)).await.map(TokioIo::into_inner);
         };
-        stream.set_nodelay(true)?;
-        Ok(stream)
+        let at = proxy.uri().clone();
+        let name = at.authority().map(ToString::to_string).unwrap_or_default();
+        let stream = if at.scheme_str() == Some("http") {
+            let mut tunnel = Tunnel::new(at, tcp);
+            if let Some(login) = proxy.basic_auth() {
+                tunnel = tunnel.with_auth(login.clone());
+            }
+            self.in_time(tunnel.call(to)).await
+        } else {
+            let mut socks = SocksV5::new(at, tcp);
+            if let Some((user, password)) = proxy.raw_auth() {
+                socks = socks.with_auth(user.to_owned(), password.to_owned());
+            }
+            self.in_time(socks.call(to)).await
+        };
+        let failed = |error| io::Error::other(format!("the proxy {name} did not help: {error}"));
+        stream.map(TokioIo::into_inner).map_err(failed)
     }
+
+    async fn in_time<T, E: std::error::Error>(
+        &self,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> io::Result<T> {
+        let done = tokio::time::timeout(self.connecting, work).await;
+        let done = done.map_err(|_| io::Error::other("it took too long"))?;
+        done.map_err(|error| {
+            // The last cause is the one that says what happened.
+            let mut cause: &dyn std::error::Error = &error;
+            while let Some(next) = cause.source() {
+                cause = next;
+            }
+            io::Error::other(cause.to_string())
+        })
+    }
+}
+
+fn address(target: &str) -> io::Result<Uri> {
+    let uri = Uri::builder().scheme("https").authority(target);
+    uri.path_and_query("/").build().map_err(io::Error::other)
 }
 
 /// Virus scanners and company networks put their own root there, which takes an
@@ -132,7 +215,7 @@ fn machine_roots() -> Vec<CertificateDer<'static>> {
     roots
 }
 
-impl tower_service::Service<Uri> for Roads {
+impl Service<Uri> for Roads {
     type Response = Far;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<Far>> + Send>>;
@@ -148,7 +231,8 @@ impl tower_service::Service<Uri> for Roads {
             let port = uri.port_u16().unwrap_or(443);
             let stream = roads.connect(&format!("{host}:{port}")).await?;
             let name = ServerName::try_from(host).map_err(io::Error::other)?;
-            Ok(Far(TokioIo::new(roads.tls.connect(name, stream).await?)))
+            let stream = roads.in_time(roads.tls.connect(name, stream)).await?;
+            Ok(Far(TokioIo::new(stream)))
         })
     }
 }
