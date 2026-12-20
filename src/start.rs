@@ -5,10 +5,16 @@
 //! token whose new processes are closed at birth. Explorer, the Task Scheduler,
 //! and a COM server for one user all left it open for a moment, and a program
 //! that watched for new processes got in every time.
+//!
+//! The helper never has the rights of an administrator. It works with files in
+//! the user's own folder, where any program could lead it astray, and a normal
+//! terminal must be able to talk to it too. So a command in an administrator's
+//! terminal has an ordinary copy of itself do the asking.
 
 use std::env::current_exe;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -51,10 +57,10 @@ pub fn home() -> Result<PathBuf, Fail> {
     Ok(Path::new(&profile).join(".hushkey"))
 }
 
-/// Whether the user's helper runs. Asking does not start it.
-pub fn is_running() -> Result<bool, Fail> {
-    let door = OpenOptions::new().read(true).write(true).open(pipe()?);
-    Ok(!door.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+/// Whether a helper runs behind `pipe`. Asking does not start it.
+pub fn is_running(pipe: &str) -> bool {
+    let door = OpenOptions::new().read(true).write(true).open(pipe);
+    !door.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Connects to the helper behind `pipe`. Only the user's own helper is started
@@ -62,6 +68,7 @@ pub fn is_running() -> Result<bool, Fail> {
 pub fn connect(pipe: &str) -> Result<File, Fail> {
     const PATIENCE: Duration = Duration::from_secs(20);
     let begin = Instant::now();
+    harden::let_helper_look()?;
     let is_own = pipe == self::pipe()?;
     let mut started = false;
     loop {
@@ -91,14 +98,19 @@ pub fn connect(pipe: &str) -> Result<File, Fail> {
 
 /// A program that took the helper's place would be told new keys. The helper is
 /// this same exe, and unlike anything else this user runs, it cannot be opened.
+/// An administrator can open everything, so the question is whether a program
+/// with ordinary rights could.
 pub fn check_server(pipe: &File) -> Result<(), Fail> {
     let mut id = 0;
-    // SAFETY: the pipe is open, and a handle that should not exist is closed.
-    let readable = unsafe {
-        GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut id);
-        let process = OpenProcess(PROCESS_VM_READ, 0, id);
-        !process.is_null() && CloseHandle(process) != 0
-    };
+    // SAFETY: the pipe is open, and the call writes one number.
+    unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut id) };
+    let readable = harden::as_ordinary(|| {
+        // SAFETY: a handle that should not exist is closed.
+        unsafe {
+            let process = OpenProcess(PROCESS_VM_READ, 0, id);
+            !process.is_null() && CloseHandle(process) != 0
+        }
+    })?;
     if readable || !is_this_program(id) {
         return Err(
             "Another program answers in the place of the Hushkey helper. Nothing was \
@@ -125,9 +137,49 @@ pub fn session() -> u32 {
 pub const BY_ITSELF: &str = "Windows starts the helper by itself when a command needs it.";
 
 /// Has Windows start this program with `arguments`, so that no other program of
-/// this user can open it. It happens in two steps: Windows starts `hatch`, and
-/// that starts the rest.
+/// this user can open it.
 pub fn start(arguments: &str) -> Result<(), Fail> {
+    if !harden::is_administrator() {
+        return ask_windows(arguments);
+    }
+    let nothing = OpenOptions::new().read(true).open("NUL")?;
+    let (mut said, end) = harden::pipe()?;
+    let ends = [nothing.as_raw_handle(), end.as_raw_handle()];
+    harden::start_ordinary(&format!("start {arguments}"), ends)?;
+    drop(end);
+    let mut text = String::new();
+    said.read_to_string(&mut text)?;
+    match text.as_str() {
+        STARTED => Ok(()),
+        "" => Err(
+            "Windows did not start Hushkey with ordinary rights. Try again in a \
+                   terminal that does not run as administrator."
+                .into(),
+        ),
+        error => Err(error.into()),
+    }
+}
+
+const STARTED: &str = "started";
+
+/// The ordinary copy that `start` uses in an administrator's terminal. It says
+/// how it went on its standard output.
+pub fn start_for_administrator(arguments: &[String]) {
+    match ask_windows(&quoted(arguments)) {
+        Ok(()) => print!("{STARTED}"),
+        Err(error) => print!("{error}"),
+    }
+}
+
+fn quoted(arguments: &[String]) -> String {
+    let arguments: Vec<_> = arguments.iter().map(|a| format!("\"{a}\"")).collect();
+    arguments.join(" ")
+}
+
+/// It happens in two steps: Windows starts `hatch`, and that starts the rest.
+/// This process must live until then, because `hatch` copies its token.
+fn ask_windows(arguments: &str) -> Result<(), Fail> {
+    const PATIENCE: Duration = Duration::from_secs(20);
     let exe = current_exe()?;
     let own = std::process::id();
     let line = format!("\"{}\" hatch {own} {arguments}", exe.display());
@@ -136,13 +188,26 @@ pub fn start(arguments: &str) -> Result<(), Fail> {
         std::thread::scope(|scope| scope.spawn(|| create(&line)).join())
     })?;
     let result = started.map_err(|_| "Windows Management failed.")?;
-    result.map_err(|error| {
+    let hatch = result.map_err(|error| {
         format!(
             "Windows did not start the Hushkey helper ({error}). A company rule that blocks \
              programs started through Windows Management (WMI) can cause this."
         )
-        .into()
-    })
+    })?;
+    let Some(hatch) = Process::open(hatch).filter(|p| p.path() == Some(exe)) else {
+        return Ok(()); // It is done already.
+    };
+    let begin = Instant::now();
+    while begin.elapsed() < PATIENCE {
+        match hatch.exit_code() {
+            None => std::thread::sleep(Duration::from_millis(2)),
+            Some(0) => return Ok(()),
+            Some(code) => {
+                return Err(format!("The Hushkey helper could not start (code {code}).").into());
+            }
+        }
+    }
+    Err("Windows did not start the Hushkey helper in time. Try again.".into())
 }
 
 /// The first step. `waiting` is the process of the command that needs a helper.
@@ -152,12 +217,13 @@ pub fn hatch(waiting: &str, arguments: &[String]) -> Result<(), Fail> {
     }
     let waiting = Process::open(waiting.parse()?).filter(|p| p.path() == current_exe().ok());
     let waiting = waiting.ok_or("The command that needed the helper has ended.")?;
-    let arguments: Vec<_> = arguments.iter().map(|a| format!("\"{a}\"")).collect();
-    harden::start_closed(&arguments.join(" "), &harden::token_of(&waiting)?, None)?;
+    let token = harden::token_of(&waiting)?;
+    harden::start_closed(&quoted(arguments), &token, None)?;
     Ok(())
 }
 
-fn create(line: &str) -> windows::core::Result<()> {
+/// Returns the number of the new process.
+fn create(line: &str) -> windows::core::Result<u32> {
     let any = WBEM_GENERIC_FLAG_TYPE(0);
     let none = BSTR::new();
     // SAFETY: plain COM calls on this thread with values that outlive them.
@@ -201,16 +267,14 @@ fn create(line: &str) -> windows::core::Result<()> {
         let (class, method) = (BSTR::from("Win32_Process"), BSTR::from("Create"));
         let mut output = None;
         service.ExecMethod(&class, &method, any, None, &input, Some(&mut output), None)?;
-        let mut code = VARIANT::default();
-        output.ok_or_else(windows::core::Error::empty)?.Get(
-            w!("ReturnValue"),
-            0,
-            &mut code,
-            None,
-            None,
-        )?;
-        match i32::try_from(&code)? {
-            0 => Ok(()),
+        let output = output.ok_or_else(windows::core::Error::empty)?;
+        let number = |name| {
+            let mut value = VARIANT::default();
+            output.Get(name, 0, &mut value, None, None)?;
+            i32::try_from(&value)
+        };
+        match number(w!("ReturnValue"))? {
+            0 => Ok(number(w!("ProcessId"))? as u32),
             code => Err(windows::core::Error::new(
                 windows::core::HRESULT(code),
                 format!("Win32_Process.Create returned {code}"),

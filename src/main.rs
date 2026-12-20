@@ -6,6 +6,7 @@ use std::process::exit;
 use std::sync::Arc;
 
 use hushkey::ask::AtThisPc;
+use hushkey::harden::is_administrator;
 use hushkey::helper::{self, Order, Parts, Reply};
 use hushkey::providers;
 use hushkey::roads::Roads;
@@ -101,7 +102,7 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         ["run" | "exec", ..] => return run_command(&args[1..]),
         ["add" | "set", name, options @ ..] => return add(name, options),
         ["list"] => list()?,
-        ["prove"] => return prove::prove(),
+        ["prove"] => return prove::prove(&start::pipe()?, &start::home()?),
         ["prove", "agent", ..] => return prove::agent(&args[2..]),
         ["undo"] => return report::undo_command(&mut InVault(start::pipe()?)),
         ["log"] => report::log(&start::home()?)?,
@@ -113,7 +114,7 @@ fn command(args: &[String]) -> Result<i32, Fail> {
         }
         ["export", name] => return export(name),
         ["lock"] => {
-            if start::is_running()? {
+            if start::is_running(&start::pipe()?) {
                 tell(Order::Lock)?;
             }
             println!("Locked.");
@@ -129,7 +130,8 @@ fn command(args: &[String]) -> Result<i32, Fail> {
                 good("The vault is open again.")
             );
         }
-        // Windows starts these.
+        // Hushkey starts this from an administrator's terminal, and Windows the rest.
+        ["start", "helper"] => start::start_for_administrator(&args[1..]),
         ["hatch", waiting, ..] => start::hatch(waiting, &args[2..])?,
         ["helper"] => helper::main(parts, &start::pipe()?)?,
         ["window"] => return Ok(window::serve()),
@@ -212,6 +214,12 @@ fn import_old_vault() -> Result<(), Fail> {
 }
 
 fn run_command(mut command: &[String]) -> Result<i32, Fail> {
+    if is_administrator() {
+        eprintln!(
+            "hushkey: this terminal has administrator rights, so programs started here can read \
+             every key. A normal terminal is safer."
+        );
+    }
     let mut with = Vec::new();
     while let [option, name, rest @ ..] = command
         && option == "--with"

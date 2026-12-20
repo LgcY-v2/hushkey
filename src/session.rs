@@ -29,8 +29,8 @@ pub struct RunOrder {
     /// For the window, when a key is handed over before the program begins.
     pub arguments: String,
     pub folder: String,
-    /// Handle, in `hushkey run`, of the job that holds everything the run starts.
-    pub job: u64,
+    /// Name of the job that holds everything the run starts.
+    pub job: String,
 }
 
 /// What `hushkey run` gives to the program.
@@ -124,7 +124,8 @@ impl Session {
         id: u32,
         entries: &[(String, Entry)],
     ) -> Result<Self, Fail> {
-        let job = Job::of(id, order.job).ok_or("The run has ended.")?;
+        let job = Job::named(&order.job)
+            .map_err(|error| format!("The helper could not look into this run ({error})."))?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let (mut grants, mut slots) = (Vec::new(), Vec::new());

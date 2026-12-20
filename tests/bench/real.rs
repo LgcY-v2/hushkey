@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hushkey::ask::{AtThisPc, Person, Stop};
+use hushkey::harden::{as_ordinary, is_administrator, start_ordinary};
 use hushkey::helper::{self, Parts};
 use hushkey::roads::Roads;
 use hushkey::vault::{Vault, random_text};
@@ -52,13 +52,10 @@ impl Real {
         let arguments = format!("helper \"{}\" {pipe} {how}", folder.display());
         // Like a command, this is a process of its own: for a moment everything
         // it starts is closed, also to itself.
-        let mut start = quiet(me());
-        let start = start.args(["start", &arguments]).stdin(Stdio::piped());
-        let mut start = start.spawn().unwrap();
+        let begin = quiet(me()).args(["begin", &arguments]).output().unwrap();
+        assert!(begin.status.success(), "{begin:?}");
         let id = folder.join("id");
         assert!(until(Duration::from_secs(20), || id.exists()), "no helper");
-        drop(start.stdin.take());
-        assert!(start.wait().unwrap().success());
         let id = std::fs::read_to_string(id).unwrap().parse().unwrap();
         let rights = threads::PROCESS_QUERY_LIMITED_INFORMATION
             | threads::PROCESS_SYNCHRONIZE
@@ -75,6 +72,15 @@ impl Real {
             process,
             id,
         }
+    }
+
+    pub fn listens(&self) {
+        let listens = || hushkey::start::is_running(&self.pipe);
+        assert!(
+            until(Duration::from_secs(20), listens),
+            "{}",
+            self.note("error")
+        );
     }
 
     /// What the helper wrote down about itself from inside.
@@ -128,6 +134,7 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
     };
     note("id", std::process::id().to_string());
     let parts = || {
+        note("administrator", is_administrator().to_string());
         note("library", load(&folder.join("unsigned.dll")).to_string());
         note(
             "extension-points",
@@ -224,8 +231,26 @@ fn policy(which: threads::PROCESS_MITIGATION_POLICY) -> String {
     flags.to_string()
 }
 
-/// A program of the same user that waits for new processes and opens each one
-/// the moment it appears.
+/// Starts this program again with the rest of its arguments, as a normal
+/// terminal would, also when an administrator runs the tests.
+pub fn run_ordinary() -> i32 {
+    let own = who::Process::open(std::process::id()).unwrap();
+    let line = own.command_line().unwrap();
+    let (_, arguments) = line.split_once(" ordinary ").unwrap();
+    let (input, output) = (std::io::stdin(), std::io::stdout());
+    let ends = [input.as_raw_handle(), output.as_raw_handle()];
+    let process = start_ordinary(arguments, ends).unwrap();
+    let mut code = 0;
+    // SAFETY: the handle is open, and `code` receives a number.
+    unsafe {
+        threads::WaitForSingleObject(process.as_raw_handle(), threads::INFINITE);
+        threads::GetExitCodeProcess(process.as_raw_handle(), &mut code);
+    }
+    code as i32
+}
+
+/// A program of the same user with ordinary rights that waits for new processes
+/// and opens each one the moment it appears.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<HashMap<u32, Seen>>>,
@@ -245,7 +270,7 @@ impl Watcher {
         let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = {
             let (stop, seen) = (stop.clone(), seen.clone());
-            std::thread::spawn(move || {
+            let watch = move || {
                 let old: HashSet<u32> = processes().into_keys().collect();
                 ready.send(()).unwrap();
                 while !stop.load(Ordering::SeqCst) {
@@ -259,7 +284,8 @@ impl Watcher {
                         }
                     }
                 }
-            })
+            };
+            std::thread::spawn(move || as_ordinary(watch).unwrap())
         };
         is_ready.recv().unwrap();
         Self { stop, seen, thread }

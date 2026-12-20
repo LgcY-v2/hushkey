@@ -75,7 +75,7 @@ pub fn run(
         program: program.clone(),
         arguments: args.join(" "),
         folder: project(&folder).display().to_string(),
-        job: together.number(),
+        job: together.name.clone(),
     };
     let (reply, mut helper) = send(pipe, Order::Run(order))?;
     let opened = match reply {

@@ -311,6 +311,18 @@ impl Bench {
     }
 }
 
+/// The same command with the rights of a normal terminal.
+pub fn ordinary(command: &Command) -> Command {
+    let mut ordinary = quiet(me());
+    ordinary.arg("ordinary").args(command.get_args());
+    ordinary.current_dir(command.get_current_dir().unwrap());
+    for (name, _) in command.get_envs().filter(|(_, value)| value.is_none()) {
+        ordinary.env_remove(name);
+    }
+    ordinary.stdin(Stdio::null());
+    ordinary
+}
+
 pub fn me() -> PathBuf {
     std::env::current_exe().unwrap()
 }

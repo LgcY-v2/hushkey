@@ -14,8 +14,7 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-    UNICODE_STRING,
+    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
@@ -33,13 +32,14 @@ use windows_sys::Win32::Security::WinTrust::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_DUP_HANDLE,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 
 use crate::ask::file_name;
+use crate::harden::JOB_OBJECT_QUERY;
 use crate::providers::known_start;
 
 /// A process that cannot be mistaken for a later one, because the open handle
@@ -94,12 +94,13 @@ impl Process {
         }
     }
 
-    pub fn has_ended(&self) -> bool {
+    /// None while it runs.
+    pub fn exit_code(&self) -> Option<u32> {
         const STILL_ACTIVE: u32 = 259;
         let mut code = 0;
         // SAFETY: writes one number.
         let ok = unsafe { GetExitCodeProcess(self.raw(), &mut code) };
-        ok != 0 && code != STILL_ACTIVE
+        (ok != 0 && code != STILL_ACTIVE).then_some(code)
     }
 
     fn born(&self) -> u64 {
@@ -115,26 +116,14 @@ impl Process {
 pub struct Job(OwnedHandle);
 
 impl Job {
-    /// Copies the handle that `owner` holds under this number. The helper is so
-    /// closed that Windows lets it open no job by name.
-    pub fn of(owner: u32, number: u64) -> Option<Self> {
-        const JOB_OBJECT_QUERY: u32 = 4;
-        let mut copy = null_mut();
-        // SAFETY: both handles are checked and then owned. A number that is no
-        // job gives a handle that `has` finds nobody in.
+    pub fn named(name: &str) -> io::Result<Self> {
+        // SAFETY: the handle is checked and then owned.
         unsafe {
-            let owner = OpenProcess(PROCESS_DUP_HANDLE, 0, owner);
-            let owner = (!owner.is_null()).then(|| OwnedHandle::from_raw_handle(owner))?;
-            let copied = DuplicateHandle(
-                owner.as_raw_handle(),
-                number as usize as HANDLE,
-                GetCurrentProcess(),
-                &mut copy,
-                JOB_OBJECT_QUERY,
-                0,
-                0,
-            );
-            (copied != 0).then(|| Self(OwnedHandle::from_raw_handle(copy)))
+            let job = OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name.as_ref()).as_ptr());
+            match job.is_null() {
+                true => Err(io::Error::last_os_error()),
+                false => Ok(Self(OwnedHandle::from_raw_handle(job))),
+            }
         }
     }
 

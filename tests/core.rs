@@ -3,6 +3,7 @@
 
 mod bench;
 
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Stdio, exit};
 use std::sync::atomic::Ordering;
@@ -11,14 +12,18 @@ use std::time::{Duration, Instant};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bench::real::{
     Real, Watcher, load, plant_libraries, play_helper, play_window, powers, processes, rights_over,
-    windows_of,
+    run_ordinary, windows_of,
 };
 use bench::*;
+use hushkey::harden::{as_ordinary, is_administrator, protect_own, start_ordinary};
 use hushkey::helper::{Order, Reply};
+use hushkey::prove;
 use hushkey::run::{NotAllowed, run};
 use hushkey::vault::{Change, Rule};
 use hushkey::window::{Answer, Standing};
 use serde_json::{Value, json};
+use tokio::net::windows::named_pipe::ServerOptions;
+use windows_sys::Win32::System::Threading::GetProcessId;
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -43,11 +48,18 @@ fn main() {
         ["cat"] => {
             std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
         }
-        ["start", arguments] => {
-            hushkey::start::start(arguments).unwrap();
-            // The helper copies this process's token, so it stays until told.
+        ["begin", arguments] => hushkey::start::start(arguments).unwrap(),
+        ["start", ..] => hushkey::start::start_for_administrator(&args[1..]),
+        ["ordinary", ..] => exit(run_ordinary()),
+        ["take", pipe] => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _in_runtime = runtime.enter();
+            let _taken = ServerOptions::new().create(pipe).unwrap();
             std::io::stdin().read_line(&mut String::new()).unwrap();
         }
+        ["administrator"] => println!("{}", is_administrator()),
+        ["prove", "agent", ..] => exit(prove::agent(&args[2..]).unwrap()),
+        ["prove", helper, vault] => exit(prove::prove(helper, Path::new(vault)).unwrap()),
         ["hatch", waiting, ..] => hushkey::start::hatch(waiting, &args[2..]).unwrap(),
         ["window"] => exit(play_window()),
         ["helper", folder, pipe, how] => exit(play_helper(folder, pipe, how)),
@@ -61,6 +73,10 @@ fn main() {
 
 /// What the `hushkey run` command does.
 fn play_run(pipe: &str, args: &[String]) -> i32 {
+    if is_administrator() {
+        // Windows may name nobody else on what an administrator starts.
+        protect_own("D:(A;;GA;;;SY)(A;;GA;;;BA)").unwrap();
+    }
     let split = args.iter().position(|a| a == "--").unwrap();
     let with: Vec<String> = args[..split].iter().skip(1).step_by(2).cloned().collect();
     let ended = run(pipe, &args[split + 1..], &with, |before| {
@@ -116,6 +132,8 @@ tests! {
     only_hushkey_talks_to_the_helper
     two_helpers_never_run_at_once
     windows_starts_the_helper_and_nobody_gets_in
+    an_ordinary_copy_has_no_administrator_rights
+    prove_stops_every_attempt
     a_helper_that_fails_leaves_nothing_behind
     a_helper_that_was_not_closed_at_birth_refuses
     libraries_beside_the_exe_are_ignored
@@ -842,7 +860,7 @@ fn ending_hushkey_ends_the_command() {
     assert!(until(5 * SECOND, || std::net::TcpStream::connect(&address)
         .is_err()));
     assert!(
-        until(5 * SECOND, || child.has_ended()),
+        until(5 * SECOND, || child.exit_code().is_some()),
         "the command ended too"
     );
     let runs = bench.home.join("runs");
@@ -890,17 +908,17 @@ fn two_helpers_never_run_at_once() {
 fn windows_starts_the_helper_and_nobody_gets_in() {
     let mut bench = Bench::with(false);
     let watcher = Watcher::start();
-    let mut open = quiet(me());
-    let open = open.arg("cat").stdin(Stdio::piped()).stdout(Stdio::null());
-    let mut open = open.spawn().unwrap();
+    let (input, open_until_dropped) = hushkey::harden::pipe().unwrap();
+    let nothing = std::fs::File::create("NUL").unwrap();
+    let ends = [input.as_raw_handle(), nothing.as_raw_handle()];
+    let taken = bench.pipe.replace("test", "taken");
+    let open = start_ordinary(&format!("take {taken}"), ends).unwrap();
     let real = Real::start(&bench, &bench.pipe.replace("test", "real"), "serve");
 
     // A run with the real thing behind it.
     bench.helper = None;
     bench.pipe.clone_from(&real.pipe);
-    let open_pipe = |pipe: &str| std::fs::File::options().read(true).write(true).open(pipe);
-    let listens = || open_pipe(&real.pipe).is_ok();
-    assert!(until(20 * SECOND, listens), "{}", real.note("error"));
+    real.listens();
     bench.add("OPENAI_API_KEY", OPENAI, openai());
     let github = rule(&["api.github.com"], &["bearer"], "GH_TOKEN");
     bench.add("GITHUB", GITHUB, github);
@@ -912,13 +930,13 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
         { "start": ["cmd", "/c", "type %GH_CONFIG_DIR%\\config.yml"] },
     ]);
     // The window stays until the watcher has tried it too.
-    let window = || {
+    let window_id = || {
         std::fs::read_to_string(folder.join("window-id"))
             .ok()?
             .parse()
             .ok()
     };
-    let tried = || window().is_some_and(|id| watcher.tries(id) > 50);
+    let tried = || window_id().is_some_and(|id| watcher.tries(id) > 50);
     let seen = std::thread::scope(|scope| {
         scope.spawn(|| {
             until(20 * SECOND, tried);
@@ -927,23 +945,33 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
         bench.agent(&folder, steps)
     });
     assert_eq!((status(&seen[0]), status(&seen[1])), (200, 200));
+    let window = window_id().unwrap();
+    // The same helper works for a normal terminal, whoever had it started.
+    assert_eq!(real.note("administrator"), "false");
+    let steps = json!([get("/v1/json")]).to_string();
+    let mut run = ordinary(&bench.command(&folder, &[], &[me_text(), "agent", &steps]));
+    assert_eq!(status(&bench::seen(&run.output().unwrap())[0]), 200);
     assert!(bench.arrived().iter().all(|r| r["key"] == "real"));
     // What the helper writes, other programs of this user can read.
     let settings = seen[2]["out"].as_str().unwrap();
     assert!(settings.contains("gh.sock"), "{seen:?}");
     let file = hushkey::vault::File::read(&real.folder.join("home"));
     assert_eq!(file.unwrap().unwrap().keys.len(), 2);
-    let check = |pipe: &str| hushkey::start::check_server(&open_pipe(pipe).unwrap());
+    let check = |pipe: &str| {
+        let pipe = std::fs::File::options().read(true).write(true).open(pipe);
+        hushkey::start::check_server(&pipe.unwrap())
+    };
     check(&real.pipe).expect("it is hushkey, and closed");
 
     // Another program in its place would be told new keys.
-    let other = Bench::with(false);
-    let error = check(&other.pipe).unwrap_err();
+    let error = check(&taken).unwrap_err();
     assert!(error.to_string().contains("Another program answers"));
 
-    let window = window().unwrap();
     let seen = watcher.end();
-    assert!(seen[&open.id()].rights.contains("read memory"), "it works");
+    // SAFETY: the handle is open.
+    let open = unsafe { GetProcessId(open.as_raw_handle()) };
+    assert!(seen[&open].rights.contains("read memory"), "it works");
+    drop(open_until_dropped);
     for id in [real.id, window] {
         let seen = &seen[&id];
         assert!(seen.tries > 50, "{} tries", seen.tries);
@@ -954,9 +982,8 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
         seen[&real.id].tries
     );
     let threads = &processes()[&real.id];
-    assert!(threads.len() > 2 && rights_over(real.id, threads).is_empty());
-    open.kill().unwrap();
-    open.wait().unwrap();
+    let rights = as_ordinary(|| rights_over(real.id, threads)).unwrap();
+    assert!(threads.len() > 2 && rights.is_empty());
 
     // Nothing on the screen, and no way in through a library.
     assert_eq!(
@@ -979,6 +1006,35 @@ fn windows_starts_the_helper_and_nobody_gets_in() {
     assert!(second.note("error").contains("could not listen"));
     assert!(matches!(bench.order(Order::Lock), Ok(Reply::Done)));
     assert_eq!(real.exit_code(), Some(0));
+}
+
+fn an_ordinary_copy_has_no_administrator_rights() {
+    let says = |words: &[&str]| text(&quiet(me()).args(words).output().unwrap().stdout);
+    assert_eq!(says(&["administrator"]), is_administrator().to_string());
+    assert_eq!(says(&["ordinary", "administrator"]), "false");
+    let own = || rights_over(std::process::id(), &[]);
+    assert!(own().contains(&"read memory"));
+    let ordinary = as_ordinary(own).unwrap();
+    assert_eq!(ordinary.is_empty(), is_administrator(), "{ordinary:?}");
+    assert!(own().contains(&"read memory"), "only for a moment");
+}
+
+fn prove_stops_every_attempt() {
+    let bench = Bench::with(false);
+    let real = Real::start(&bench, &bench.pipe.replace("test", "real"), "serve");
+    real.listens();
+    let vault = real.folder.join("home");
+    let mut prove = quiet(me());
+    let prove = prove
+        .args(["prove", &real.pipe])
+        .arg(vault)
+        .output()
+        .unwrap();
+    let said = text(&prove.stdout);
+    assert!(prove.status.success(), "{said} {}", text(&prove.stderr));
+    assert!(said.contains("10 of 10 stopped."), "{said}");
+    let admits = said.contains("You are an administrator");
+    assert_eq!(admits, is_administrator(), "{said}");
 }
 
 fn a_helper_that_fails_leaves_nothing_behind() {

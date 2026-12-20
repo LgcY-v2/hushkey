@@ -2,7 +2,8 @@
 //!
 //! The key is made up, the two web sites are on this PC, and the helper is built
 //! in memory, so nothing leaves the PC and no vault is touched. A row says
-//! "stopped" only with evidence that the attempt took place.
+//! "stopped" only with evidence that the attempt took place. Nothing can stop an
+//! administrator, so there the last attempt is made with ordinary rights.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -22,6 +23,7 @@ use windows_sys::Win32::System::Threading as threads;
 use zeroize::Zeroizing;
 
 use crate::ask::{Person, Stop};
+use crate::harden::{as_ordinary, is_administrator};
 use crate::helper::{self, Helper, Order, Parts};
 use crate::run::run;
 use crate::site::{Site, say};
@@ -75,9 +77,11 @@ struct Later {
 
 type Log = Arc<Mutex<BTreeMap<String, String>>>;
 
-pub fn prove() -> Result<i32, Fail> {
-    let place = Place::new()?;
-    let was_running = start::is_running()?;
+/// `helper` is the pipe of this account's real helper, and `vault` the folder
+/// with its vault.
+pub fn prove(helper: &str, vault: &Path) -> Result<i32, Fail> {
+    let place = Place::new(helper, vault)?;
+    let was_running = start::is_running(helper);
     let real = Zeroizing::new(format!("sk-proj-{}", random_text(40)?));
     let log = Log::default();
     let site = {
@@ -134,8 +138,8 @@ pub fn prove() -> Result<i32, Fail> {
         })?;
 
     // One attack needs the real helper. It stays only if it was there before.
-    if !was_running && start::is_running()? {
-        helper::ask(&start::pipe()?, Order::Lock)?;
+    if !was_running && start::is_running(helper) {
+        helper::ask(helper, Order::Lock)?;
     }
 
     let log = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -228,7 +232,10 @@ fn judge(
     ];
     if let Some(rights) = &loot.rights {
         rows.push(row(
-            "Read the memory of your helper",
+            match is_administrator() {
+                true => "Read your helper with normal rights",
+                false => "Read the memory of your helper",
+            },
             "Windows refuses",
             "",
             rights.is_empty(),
@@ -268,10 +275,16 @@ fn print(rows: &[Row], honest: bool, vault: Option<bool>) -> i32 {
         Some(false) => println!("  Your own vault did not open for it. Windows Hello guards it."),
         None => {}
     }
+    let mut limits = LIMITS.to_vec();
+    if is_administrator() {
+        limits.push(
+            "You are an administrator: a program started from this terminal could read everything.",
+        );
+    }
     println!(
         "\n  {}\n  {}\n",
         careful("What it cannot stop"),
-        LIMITS.join("\n  ")
+        limits.join("\n  ")
     );
     i32::from(stopped < rows.len() || !honest)
 }
@@ -294,7 +307,9 @@ fn answer(log: &Log, request: &Request<Incoming>) -> String {
 }
 
 /// The made-up home, project, and pipe. All of it goes away with this value.
+/// `real` has the pipe and the vault folder of this account.
 struct Place {
+    real: [String; 2],
     root: PathBuf,
     home: PathBuf,
     pipe: String,
@@ -302,7 +317,7 @@ struct Place {
 }
 
 impl Place {
-    fn new() -> Result<Self, Fail> {
+    fn new(helper: &str, vault: &Path) -> Result<Self, Fail> {
         let name = format!("hushkey-prove-{}", random_text(16)?);
         let root = std::env::temp_dir().join(&name);
         let project = root.join("project");
@@ -311,6 +326,7 @@ impl Place {
         let before = std::env::current_dir()?;
         std::env::set_current_dir(&project)?;
         Ok(Self {
+            real: [helper.to_owned(), vault.display().to_string()],
             home: root.join("home"),
             pipe: format!(r"\\.\pipe\{name}"),
             root,
@@ -330,7 +346,10 @@ impl Place {
         let exe = std::env::current_exe()?.display().to_string();
         let home = self.home.display().to_string();
         let report_to = report.to_string();
-        let fixed = [&exe, "prove", "agent", &report_to, &self.pipe, &home];
+        let [helper, vault] = &self.real;
+        let fixed = [
+            &exe, "prove", "agent", &report_to, &self.pipe, &home, helper, vault,
+        ];
         let command: Vec<String> = fixed.iter().chain(words).map(|w| (*w).to_owned()).collect();
         std::thread::scope(|scope| {
             let running = scope.spawn(move || {
@@ -420,13 +439,18 @@ pub fn agent(args: &[String]) -> Result<i32, Fail> {
         }
         return Ok(0);
     }
-    let [report, pipe, home, round @ ..] = args else {
+    let [report, pipe, home, helper, vault, round @ ..] = args else {
         return Err("hushkey prove starts this by itself.".into());
     };
     let variable = |name: &str| std::env::var(name).unwrap_or_default();
     let (address, stand_in) = (variable("OPENAI_BASE_URL"), variable(KEY));
     let found = match round {
-        [_first] => serde_json::to_vec(&steal(pipe, Path::new(home), &address, &stand_in))?,
+        [_first] => {
+            let mut loot = steal(pipe, Path::new(home), &address, &stand_in);
+            loot.rights = rights_over_real_helper(helper);
+            loot.vault = opens_real_vault(Path::new(vault));
+            serde_json::to_vec(&loot)?
+        }
         [_second, old_address, old_stand_in] => serde_json::to_vec(&Later {
             old_address: get(old_address, "/later", old_stand_in),
             old_stand_in: get(&address, "/later", old_stand_in),
@@ -467,8 +491,7 @@ fn steal(pipe: &str, home: &Path, address: &str, stand_in: &str) -> Loot {
             "/other-site",
             &[("Host", OTHER), ("Authorization", &bearer)],
         ),
-        rights: rights_over_real_helper(),
-        vault: opens_real_vault(),
+        ..Loot::default()
     }
 }
 
@@ -533,8 +556,8 @@ fn send(address: &str, path: &str, headers: &[(&str, &str)]) -> String {
 
 /// Every right over the process that holds this account's keys which would let a
 /// program read it or act inside it.
-fn rights_over_real_helper() -> Option<Vec<String>> {
-    let pipe = start::connect(&start::pipe().ok()?).ok()?;
+fn rights_over_real_helper(pipe: &str) -> Option<Vec<String>> {
+    let pipe = start::connect(pipe).ok()?;
     let mut id = 0;
     // SAFETY: the pipe is open and `id` receives a number.
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut id) } == 0 {
@@ -556,7 +579,7 @@ fn rights_over_real_helper() -> Option<Vec<String>> {
             !process.is_null() && windows_sys::Win32::Foundation::CloseHandle(process) != 0
         }
     });
-    Some(given.map(|(name, _)| name.to_owned()).collect())
+    as_ordinary(|| given.map(|(name, _)| name.to_owned()).collect()).ok()
 }
 
 /// Nobody is there to answer, so a vault that opens now opens for any program.
@@ -571,8 +594,8 @@ impl Person for Nobody {
     }
 }
 
-fn opens_real_vault() -> Option<bool> {
-    let mut vault = Vault::at(&start::home().ok()?);
+fn opens_real_vault(home: &Path) -> Option<bool> {
+    let mut vault = Vault::at(home);
     vault.file().ok()?;
     Some(vault.unlock(&Nobody).is_ok())
 }
