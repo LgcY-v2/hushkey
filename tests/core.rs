@@ -785,10 +785,33 @@ fn a_program_outside_the_run_gets_nothing() {
         );
         let socket = Path::new(told[4]).join("gh.sock");
         assert!(ask_socket(&socket).contains(words));
+        let port = told[1]
+            .split(['/', ':'])
+            .find_map(|part| part.parse::<u16>().ok());
+        let early = answers_before_and_after_a_request(port.unwrap());
+        assert_eq!(early.0, "", "an answer to no request is thrown away");
+        assert!(early.1.contains(words));
         std::fs::write(&go, "").unwrap();
         assert_eq!(status(&inside.join().unwrap()[0]), 200);
     });
     assert_eq!(bench.arrived().len(), 1, "only the run's own request");
+}
+
+/// What a program that is slow to send its request gets before and after it.
+fn answers_before_and_after_a_request(port: u16) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(SECOND / 3)).unwrap();
+    let mut early = [0; 1024];
+    let length = stream.read(&mut early).unwrap_or(0);
+    let early = String::from_utf8_lossy(&early[..length]).into_owned();
+    let mut answer = String::new();
+    stream.set_read_timeout(Some(10 * SECOND)).unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .ok();
+    stream.read_to_string(&mut answer).ok();
+    (early, answer)
 }
 
 /// curl from Windows speaks to local sockets.

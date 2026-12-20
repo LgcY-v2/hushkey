@@ -79,6 +79,12 @@ async fn accept(socket: &mut Option<LocalSocket>) -> io::Result<TcpStream> {
 async fn refuse_stranger(stream: TcpStream) -> io::Result<()> {
     let text = "This address belongs to one hushkey run, and this program is not part of it. \
                 Start the program with: hushkey run";
+    // A program throws an answer away that comes before its request.
+    let mut first = [0];
+    let begun = stream.peek(&mut first);
+    tokio::time::timeout(Duration::from_secs(5), begun)
+        .await
+        .ok();
     refuse(stream, "403 Forbidden", text).await
 }
 
