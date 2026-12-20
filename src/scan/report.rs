@@ -111,7 +111,12 @@ fn ask(question: &str, note: &str, enter_means_yes: bool) -> Result<bool, Fail> 
 
 pub(super) fn print_found(found: &Scan, took: Duration) {
     let keys = found.keys().len();
-    let time = quiet(format!("{:.2} s", took.as_secs_f64())).to_string();
+    let time = match took.as_millis() {
+        0 => "under 1 ms".to_owned(),
+        short @ 1..1000 => format!("{short} ms"),
+        _ => format!("{:.1} s", took.as_secs_f64()),
+    };
+    let time = quiet(time).to_string();
     println!();
     if keys == 0 && !found.unread.is_empty() {
         println!(

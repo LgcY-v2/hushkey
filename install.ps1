@@ -26,7 +26,8 @@
     # The old version's helper would answer the new version. A running program can
     # be renamed but not overwritten.
     if (Test-Path $exe) {
-        & $exe lock | Out-Null
+        # Behind "Locked." it names the programs that lose their connection.
+        & $exe lock | Select-Object -Skip 1 | ForEach-Object { Write-Host "  $_" }
         Rename-Item $exe "hushkey.old$(Get-Random).exe"
     }
     Rename-Item $new 'hushkey.exe'

@@ -401,6 +401,18 @@ fn move_all(fake: &Fake, safe: &mut Memory) -> Moved {
 }
 
 #[test]
+fn a_file_that_is_in_use_is_named_in_plain_words() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fake = Fake::new();
+    let (path, _) = one_key(&fake);
+    let mut open = std::fs::File::options();
+    let _busy = open.read(true).share_mode(0).open(&path).unwrap();
+    let found = scan(&fake.pc, &fake.pc.home.join("code"));
+    let (_, why) = found.unread.iter().find(|(file, _)| *file == path).unwrap();
+    assert_eq!(why, "another program has it open");
+}
+
+#[test]
 fn staging_leaves_a_neighbours_file_alone() {
     let fake = Fake::new();
     one_key(&fake);

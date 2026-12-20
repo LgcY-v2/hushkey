@@ -229,7 +229,7 @@ impl Pc {
             match path.try_exists() {
                 Ok(true) => paths.push((Some(agent), path, format)),
                 Ok(false) => {}
-                Err(error) => unread.push((path, error.to_string())),
+                Err(error) => unread.push((path, cannot_read(error))),
             }
         }
         // One file can be reached by several names. The agent's entry comes last
@@ -238,13 +238,13 @@ impl Pc {
         for (agent, path, format) in paths {
             match path.canonicalize() {
                 Ok(real) => drop(files.insert(real, (agent, path, format))),
-                Err(error) => unread.push((path, error.to_string())),
+                Err(error) => unread.push((path, cannot_read(error))),
             }
         }
         for (agent, path, format) in files.into_values() {
             match read_file(&path, format) {
                 Ok((reading, text)) => visit(agent, path, format, reading, text),
-                Err(error) => unread.push((path, error.to_string())),
+                Err(error) => unread.push((path, cannot_read(error))),
             }
         }
         unread
@@ -300,7 +300,7 @@ pub fn scan(pc: &Pc, folder: &Path) -> Scan {
         }
         Err(error) => scan
             .unread
-            .push((pc.variables.clone().into(), error.to_string())),
+            .push((pc.variables.clone().into(), cannot_read(error))),
     }
     for folder in [pc.home.clone(), pc.home.join(".claude/backups")] {
         if folder != pc.home && matches!(folder.try_exists(), Ok(false)) {
@@ -345,14 +345,14 @@ fn entries<'a>(
     let dir = match std::fs::read_dir(folder) {
         Ok(dir) => Some(dir),
         Err(error) => {
-            unread.push((folder.into(), error.to_string()));
+            unread.push((folder.into(), cannot_read(error)));
             None
         }
     };
     dir.into_iter().flatten().filter_map(|entry| match entry {
         Ok(entry) => Some(entry),
         Err(error) => {
-            unread.push((folder.into(), error.to_string()));
+            unread.push((folder.into(), cannot_read(error)));
             None
         }
     })
@@ -387,7 +387,7 @@ fn project_files(
             let kind = match entry.file_type() {
                 Ok(kind) => kind,
                 Err(error) => {
-                    unread.push((entry.path(), error.to_string()));
+                    unread.push((entry.path(), cannot_read(error)));
                     continue;
                 }
             };
@@ -542,7 +542,7 @@ impl Scan {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
-                self.unread.push((path, error.to_string()));
+                self.unread.push((path, cannot_read(error)));
                 return;
             }
         };
@@ -650,9 +650,17 @@ fn all_places(value: &str, key: Range<usize>) -> Vec<Range<usize>> {
 
 /// What went wrong, in words for the person.
 fn why(error: &Fail) -> String {
+    in_words(error, "change")
+}
+
+fn cannot_read(error: impl Into<Fail>) -> String {
+    in_words(&error.into(), "read")
+}
+
+fn in_words(error: &Fail, wanted: &str) -> String {
     let system = error.downcast_ref::<std::io::Error>();
     match system.and_then(std::io::Error::raw_os_error) {
-        Some(5) => "Windows does not let you change it".into(),
+        Some(5) => format!("Windows does not let you {wanted} it"),
         Some(32 | 33) => "another program has it open".into(),
         _ => error.to_string(),
     }
