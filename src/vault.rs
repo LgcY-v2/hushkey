@@ -20,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::ask::Person;
 use crate::hello;
-use crate::providers::known_start;
+use crate::providers::{self, known_start};
 use crate::swap::Place;
 use crate::words::{HIDDEN, mask};
 
@@ -96,6 +96,23 @@ impl Rule {
             return Err("A key needs a site and a place, or neither of them.".into());
         }
         Ok(())
+    }
+
+    /// The command that gives an "ask every time" key this rule again.
+    pub fn add_again(&self, name: &str) -> String {
+        let mut line = format!("hushkey add {name} --every-time");
+        if self.read_only {
+            line += " --read-only";
+        }
+        if self.standing == Standing::HandedOver {
+            line += " --as-it-is";
+        }
+        let known = providers::find(name, "").map(|p| p.rule(name));
+        if !known.is_some_and(|known| known.hosts == self.hosts && known.places == self.places) {
+            line.extend(self.hosts.iter().map(|host| format!(" --site {host}")));
+            line.extend(self.places.iter().map(|place| format!(" --place {place}")));
+        }
+        line
     }
 }
 
@@ -566,8 +583,9 @@ impl Vault {
         person: &dyn Person,
     ) -> Result<Zeroizing<String>, Fail> {
         let mut value = self.value(file, name)?;
-        if let Some(own) = &file.keys[name].own_lock {
-            let way_out = format!("Add the key again: hushkey add {name} --every-time");
+        let entry = &file.keys[name];
+        if let Some(own) = &entry.own_lock {
+            let way_out = format!("Add the key again: {}", entry.rule.add_again(name));
             let key = unwrap(own, why, &way_out, person)?;
             value = open(
                 &key,
@@ -1119,6 +1137,24 @@ mod tests {
     }
 
     #[test]
+    fn a_key_without_its_lock_says_how_to_add_it_again() {
+        let (home, hello) = (Home::new(), FakeHello::default());
+        let mut vault = Vault::at(&home.0);
+        vault.create(&hello).unwrap();
+        let every = Rule {
+            every_time: true,
+            read_only: true,
+            hosts: vec!["api.example.com".into()],
+            ..rule()
+        };
+        vault.add(NAME, KEY, every, None, &hello).unwrap();
+        hello.kept.lock().unwrap().clear();
+        let error = vault.open(NAME, "", &hello).unwrap_err().to_string();
+        let line = "--every-time --read-only --site api.example.com --place bearer";
+        assert!(error.contains(line), "{error}");
+    }
+
+    #[test]
     fn the_account_lock_is_a_choice_and_hello_replaces_it() {
         let (home, hello) = (Home::new(), FakeHello::default());
         let mut vault = Vault::at(&home.0);
@@ -1212,11 +1248,14 @@ mod tests {
             standing: Standing::HandedOver,
             ..Rule::default()
         };
+        let known = handed_over.clone();
         vault
-            .add("DB_PASSWORD", OTHER, handed_over, None, &person)
+            .add("DB_PASSWORD", OTHER, known, None, &person)
             .unwrap();
-        let name = vault.put("GUESS", OTHER, rule(), None, &person).unwrap();
-        assert_eq!(name, "GUESS");
+        for (guess, rule) in [("AS_A_KEY", rule()), ("AS_A_PASSWORD", handed_over)] {
+            let name = vault.put(guess, OTHER, rule, None, &person).unwrap();
+            assert_eq!(name, guess);
+        }
     }
 
     #[test]

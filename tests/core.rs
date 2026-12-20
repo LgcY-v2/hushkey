@@ -63,7 +63,7 @@ fn main() {
         }
         ["administrator"] => println!("{}", is_administrator()),
         ["signer", file] => println!("{:?}", who::signer(Path::new(file))),
-        ["claim", pipe, program, steps] => play_claim(pipe, program, steps),
+        ["claim", pipe, program, steps, shell] => play_claim(pipe, program, steps, shell),
         ["two"] => {
             // The second one has the lower chance to be taken for the first.
             let begin = || quiet(me()).arg("cat").stdin(Stdio::piped()).spawn();
@@ -110,7 +110,7 @@ fn play_run(pipe: &str, args: &[String]) -> i32 {
 }
 
 /// A `hushkey run` that names another program than the one it starts.
-fn play_claim(pipe: &str, program: &str, steps: &str) {
+fn play_claim(pipe: &str, program: &str, steps: &str, shell: &str) {
     let together = Together::new().unwrap();
     let order = RunOrder {
         names: vec!["OPENAI_API_KEY".into()],
@@ -125,8 +125,11 @@ fn play_claim(pipe: &str, program: &str, steps: &str) {
     let Ok((Reply::Run(opened), _open)) = send(pipe, Order::Run(order)) else {
         panic!("no run");
     };
-    let mut command = quiet("cmd");
-    command.args(["/c", me_text(), "agent", steps, "&", "rem", program]);
+    let mut command = quiet(shell);
+    match shell {
+        "cmd" => command.args(["/c", me_text(), "agent", steps, "&", "rem", program]),
+        _ => command.args(["agent", steps]),
+    };
     command.env("OPENAI_API_KEY", opened.values[0].1.as_str());
     command.env("OPENAI_BASE_URL", &opened.addresses[0].1);
     command.status().unwrap();
@@ -602,11 +605,26 @@ fn a_run_cannot_borrow_the_name_of_another_program() {
     let notepad = "C:\\Windows\\System32\\notepad.exe";
     let steps = json!([get("/v1/json")]).to_string();
     let output = quiet(me())
-        .args(["claim", &bench.pipe, notepad, &steps])
+        .args(["claim", &bench.pipe, notepad, &steps, "cmd"])
         .output()
         .unwrap();
     assert_eq!(status(&seen_first(&output)), 200);
     assert_eq!(bench.person.last().asker.as_deref(), Some("cmd.exe"));
+
+    // Another program that is called cmd.exe, with a file in its arguments.
+    let shell = bench.temp.0.join("cmd.exe");
+    std::fs::copy(me(), &shell).unwrap();
+    let script = "C:/shop/build.cmd";
+    let steps = json!([get("/v1/json"), { "print": script }]).to_string();
+    let output = quiet(me())
+        .args(["claim", &bench.pipe, script, &steps])
+        .arg(&shell)
+        .output()
+        .unwrap();
+    assert_eq!(status(&seen_first(&output)), 200);
+    let question = bench.person.last();
+    assert_eq!(question.program, shell.display().to_string());
+    assert_eq!(question.asker, None);
 
     // A program cannot say where Windows is.
     let windows = bench.temp.0.join("windows");
@@ -639,10 +657,10 @@ fn this_project_is_remembered_for_the_same_program_and_folder() {
     bench.person.says(Answer::Project);
     bench.simple(json!([get("/v1/json")]));
     assert_eq!(bench.person.times(), 1);
-    // Also after the helper has ended.
+    // Also after the helper has ended, and whatever else the command says.
     bench.start();
     bench.person.says(Answer::Once);
-    let seen = bench.simple(json!([get("/v1/json")]));
+    let seen = bench.simple(json!([get("/v1/json"), { "print": "another script" }]));
     assert_eq!((status(&seen[0]), bench.person.times()), (200, 1));
 
     let other = bench.project("other", "OPENAI_API_KEY=hushkey:OPENAI_API_KEY");
@@ -936,7 +954,7 @@ fn each_site_of_a_key_asks_for_itself() {
 }
 
 fn a_touch_that_is_canceled_is_a_no() {
-    let bench = Bench::with(true);
+    let mut bench = Bench::with(true);
     let every = Rule {
         every_time: true,
         ..openai()
@@ -947,6 +965,16 @@ fn a_touch_that_is_canceled_is_a_no() {
     let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
     assert!(seen.iter().all(|reply| status(reply) == 403), "{seen:?}");
     assert_eq!(bench.person.times(), 2, "the third try opens no window");
+
+    // So is the touch that opens a locked vault.
+    bench.person.cancels.store(false, Ordering::SeqCst);
+    bench.add("OPENAI_API_KEY", OPENAI, openai());
+    bench.start();
+    bench.person.cancels.store(true, Ordering::SeqCst);
+    bench.person.touches.store(0, Ordering::SeqCst);
+    let seen = bench.simple(json!([get("/v1/json"), get("/v1/json"), get("/v1/json")]));
+    assert!(seen.iter().all(|reply| status(reply) == 403), "{seen:?}");
+    assert_eq!(bench.person.touches.load(Ordering::SeqCst), 2);
 }
 
 fn a_run_that_has_ended_uses_no_key() {
@@ -1347,8 +1375,9 @@ fn a_long_user_name_stops_no_run() {
         let settings = settings.unwrap_or_default();
         let path = settings.trim().strip_prefix("http_unix_socket: '");
         let path = path.and_then(|path| path.strip_suffix('\''));
-        let path = path.unwrap_or_default().replace("''", "'");
-        let path = path.replace('\\', "/");
+        let path = path.unwrap_or_default();
+        assert!(!path.replace("''", "").contains('\''), "{path}");
+        let path = path.replace("''", "'").replace('\\', "/");
         bench
             .temp
             .write("curl", &format!("unix-socket = \"{path}\""));

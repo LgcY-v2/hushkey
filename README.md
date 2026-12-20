@@ -69,7 +69,7 @@ gh attestation verify hushkey.exe --repo LgcY-v2/hushkey
 </picture>
 </p>
 
-The first time a key is used, a window shows who asks, which key, and the one site it goes to. Hold a button to allow this run, or this agent in this project from now on. The program and its signer come from Windows, so a program cannot call itself something else. Clicks that a program makes up do not count.
+The first time a key is used, a window shows who asks, which key, and the one site it goes to. Hold a button to allow this run, or this program in this project until you change the key. The program and its signer come from Windows, so a program cannot call itself something else. Clicks that a program makes up do not count.
 
 ## Try to steal a key
 
@@ -92,7 +92,7 @@ It ends with code 1 if anything gets through or could not be tried. It runs on e
 - **A PIN prompt you did not start.** Windows shows the same prompt for every program, with a sentence the program chooses. One that runs as you can ask for Hushkey's key that way. Enter your PIN only right after you allowed something in Hushkey.
 - **Administrators,** and malware that was on your PC first. Start your agent from a normal terminal: one that runs as administrator can read every key.
 - **Keys outside the request headers.** A key that a program sends in the body of a request, or in a WebSocket message, stays a stand-in, and the site refuses it.
-- **Some company networks.** Hushkey uses the proxy in `HTTPS_PROXY`, but not one that wants a Windows sign-in.
+- **Some company networks.** Hushkey uses the proxy in `HTTPS_PROXY`, `ALL_PROXY`, or `HTTP_PROXY`, written as `http://` or `socks5://`. It does not see one that is set only in Windows, and cannot use one that wants a Windows sign-in.
 - **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.
 
 ## Works with
@@ -133,7 +133,7 @@ Read on their own pages on 20 December 2026. Want a password manager that also d
 | `hushkey lock` | Closes the vault now |
 | `hushkey forget NAME` | Deletes a key |
 | `hushkey export NAME` | Copies the real key to the clipboard. Windows Hello asks each time |
-| `hushkey recover` | Opens the vault with your recovery code |
+| `hushkey recover` | Opens the vault with your recovery code, and lists the keys you have to add again |
 
 `hushkey help COMMAND` shows the options. In scripts, the exit code is the one of the command that ran, 77 if you said no, and 75 if nobody answered.
 

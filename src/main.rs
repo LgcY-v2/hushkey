@@ -133,8 +133,11 @@ fn command(args: &[String]) -> Result<i32, Fail> {
                 && !names.is_empty()
             {
                 println!("Keys that ask every time do not come back with a code. Add them again:");
-                for name in names {
-                    println!("  hushkey add {name} --every-time");
+                let file = File::read(&start::home()?)?;
+                for (name, entry) in file.iter().flat_map(|file| &file.keys) {
+                    if names.contains(name) {
+                        println!("  {}", entry.rule.add_again(name));
+                    }
                 }
             }
         }
@@ -269,7 +272,8 @@ fn run_command(mut command: &[String]) -> Result<i32, Fail> {
     Ok(ended.code)
 }
 
-fn add(name: &str, options: &[&str]) -> Result<i32, Fail> {
+/// What the options of `add` ask for: the rule, `--random`, and `--stdin`.
+fn asked(name: &str, options: &[&str]) -> Result<(Rule, bool, bool), Fail> {
     let mut rule = Rule {
         env: name.into(),
         ..Rule::default()
@@ -305,6 +309,12 @@ fn add(name: &str, options: &[&str]) -> Result<i32, Fail> {
     } else {
         rule.standing = Standing::NoSite;
     }
+    Ok((rule, random, stdin))
+}
+
+fn add(name: &str, options: &[&str]) -> Result<i32, Fail> {
+    let (rule, random, stdin) = asked(name, options)?;
+    let as_it_is = rule.standing == Standing::HandedOver;
     // The helper can still tell the site from how the key begins.
     let unsure = rule.standing == Standing::NoSite && !rule.read_only && !rule.every_time;
     let value = stdin.then(|| piped(as_it_is)).transpose()?;
@@ -355,6 +365,31 @@ fn a_piped_password_keeps_its_spaces_and_lines() {
     assert_eq!(without_line_end(" pass word \r\n", true), " pass word ");
     assert_eq!(without_line_end("one\ntwo\n\n", true), "one\ntwo\n");
     assert_eq!(without_line_end(" sk-key \r\n", false), "sk-key");
+}
+
+#[test]
+fn a_key_is_added_again_with_the_rule_it_had() {
+    for (name, options) in [
+        ("OPENAI_API_KEY", ""),
+        ("OPENAI_API_KEY", "--read-only"),
+        ("OPENAI_API_KEY", "--site api.example.com"),
+        (
+            "MY_KEY",
+            "--site api.example.com --site b.example.com:8443 --place header:X-Key --read-only",
+        ),
+        ("DB_PASSWORD", "--as-it-is"),
+    ] {
+        let rule_of = |line: &str| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(words[..3], ["hushkey", "add", name]);
+            asked(name, &words[3..]).unwrap().0
+        };
+        let rule = rule_of(&format!("hushkey add {name} --every-time {options}"));
+        assert_eq!(rule_of(&rule.add_again(name)), rule, "{name} {options}");
+    }
+    let (known, ..) = asked("OPENAI_API_KEY", &["--every-time"]).unwrap();
+    let line = known.add_again("OPENAI_API_KEY");
+    assert_eq!(line, "hushkey add OPENAI_API_KEY --every-time");
 }
 
 fn list() -> Result<(), Fail> {

@@ -37,9 +37,11 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - The agent gets a stand-in, which is worth nothing and dies with the run. Only the helper on this PC and the site you allowed get the real key.
 - "Once" allows the program, and what it starts, to use the key until the run ends. At that site they can do what the key allows, which can include spending money.
 - A yes is for one site. A key with three sites asks for each of them.
-- "This project" remembers the program you started, the folder, the key, and the site. The next run may start other programs in between.
+- "This project" remembers the program you started, by its place and signer, the project folder, the site, and this version of the key. Replace the key, and Hushkey asks again.
+- "This project" does not remember the rest of the command. After a yes for `python`, every script that is started with it in that project can use the key. The next run may also start other programs in between.
 - If you replace or forget a key during a run, its open question and its WebSockets end. The run asks again for the new key, or gets nothing if its rule is another.
-- A proxy in `HTTPS_PROXY` sees the name of the site and encrypted bytes. A company that installed its own root certificate on this PC can read what goes to a site, also the key. Hushkey trusts what an administrator installed for the whole PC, because nothing would work in such a network otherwise. It does not trust a certificate that only your account has, since your agent could add one.
+- Hushkey goes through the first proxy it finds in `HTTPS_PROXY`, `ALL_PROXY`, and `HTTP_PROXY`, also for a program that would ignore it, and leaves out the sites in `NO_PROXY`. The proxy sees the name of the site and encrypted bytes. If it fails, the request fails.
+- A company that installed its own root certificate on this PC can read what goes to a site, also the key. Hushkey trusts what an administrator installed for the whole PC, because nothing would work in such a network otherwise. It does not trust a certificate that only your account has, since your agent could add one.
 - Within a run you allowed, `hushkey:NAME` works like the stand-in. Before you share a file, look for secrets that `scan` did not know.
 - A site can return a secret in a form that Hushkey does not look for. It knows the key as it is and in base64, hex, URL, and JSON form, in replies and in each WebSocket message. A key that a site cuts over two messages gets through. That cannot make an untrusted site safe.
 - A key set to `--as-it-is` goes to the program as the real value, and the program can keep it. Hushkey asks every time. `export` puts a key on the clipboard, and `undo` puts keys back into files, where other programs and backups can copy them.
@@ -47,7 +49,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - The helper has the real key in its memory while it works, and the window has the key you type and the recovery code it shows. Windows keeps other programs of yours out of both. It does not keep out an administrator, or a program that is part of Windows itself.
 - The helper never has administrator rights, also when an administrator starts it. Programs started from an administrator's terminal have them and can read every key.
 - Every program you start has the same rights as you. One that takes control of a program inside a run counts as that program. One that changes `hushkey run` in memory as it starts can name another folder or program for that run. Windows gives an ordinary program no way to tell.
-- A yes for "This project" belongs to one version of a key. A program that puts the whole old `vault.json` back also brings back the old keys and the old yeses.
+- A program that puts the whole old `vault.json` back also brings back the old keys and the old yeses.
 - `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. Check a file you doubt with `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
 - With [Windows account protection alone](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), another program running as you can also open the vault.
 
@@ -58,7 +60,7 @@ An open vault serves every run until it locks. An "ask every time" key needs you
 Windows does not tie these keys to Hushkey. Another program that runs as you can ask Windows for the same approval in its own words. If you enter your PIN there, it can open the vault, and the prompt does not name the program. Without your PIN it gets nothing: on a test PC, silent requests and PINs entered by code were all refused, also while a real approval was open.
 Such a program can also delete the Windows key without asking. Then only the recovery code opens the vault.
 A recovery code is another way to open the vault. Keep it offline and away from the agent.
-It does not open "ask every time" keys. After a [PIN reset that deletes Windows Hello keys](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/pin-reset) or a move to a new PC, you may have to add those keys again.
+It does not bring back "ask every time" keys. They are lost after a [PIN reset that deletes Windows Hello keys](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/pin-reset) or a move to a new PC. `hushkey recover` lists them, each with the command that adds it again. You need the key itself for that: your own copy, or a new one from its site.
 
 The automated tests use temporary keys of ordinary Windows software, so they cannot show that Windows asked a person.
 On a test PC with a PIN, run `hushkey hello-check`. It shows a real prompt, and its last line says that the test key was removed. Anything else is a failure.
