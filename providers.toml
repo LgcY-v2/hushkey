@@ -1,0 +1,265 @@
+# Who a key belongs to: how to recognize it, where it may go, and how it is sent.
+# Every row links to the provider's own page or source. To add one, copy a block.
+#
+#   starts   what the key begins with, longest first
+#   vars     variable names that hold it
+#   hosts    the only places the key is ever sent, the first one is the default
+#   places   bearer | token (Authorization without a scheme) | basic | header:<name>
+#   base     variable the official client reads its address from, and the path it expects
+#   site_var the address differs per account and stands beside the key in this variable
+#   keys     the page where a person replaces the key
+
+[[provider]]
+name = "Anthropic"
+starts = ["sk-ant-"]
+vars = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+hosts = ["api.anthropic.com"]
+places = ["header:x-api-key", "bearer"]
+base = ["ANTHROPIC_BASE_URL", ""]
+keys = "https://console.anthropic.com/settings/keys"
+source = "https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_client.py"
+
+[[provider]]
+name = "OpenRouter"
+starts = ["sk-or-v1-"]
+vars = ["OPENROUTER_API_KEY"]
+hosts = ["openrouter.ai"]
+places = ["bearer", "header:x-api-key"]
+keys = "https://openrouter.ai/settings/keys"
+source = "https://openrouter.ai/docs/api-reference/authentication"
+
+[[provider]]
+name = "OpenAI"
+starts = ["sk-proj-", "sk-svcacct-", "sk-admin-"]
+vars = ["OPENAI_API_KEY", "OPENAI_ADMIN_KEY"]
+hosts = ["api.openai.com"]
+places = ["bearer"]
+base = ["OPENAI_BASE_URL", "/v1"]
+keys = "https://platform.openai.com/api-keys"
+source = "https://github.com/openai/openai-node/blob/main/src/client.ts"
+
+[[provider]]
+name = "Google Gemini"
+starts = []
+vars = ["GEMINI_API_KEY"]
+hosts = ["generativelanguage.googleapis.com"]
+places = ["header:x-goog-api-key", "bearer"]
+keys = "https://aistudio.google.com/apikey"
+source = "https://ai.google.dev/gemini-api/docs/api-key"
+
+[[provider]]
+name = "GitHub"
+starts = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"]
+vars = ["GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_PAT"]
+hosts = ["api.github.com", "github.com", "api.githubcopilot.com"]
+places = ["bearer", "basic"]
+keys = "https://github.com/settings/tokens"
+source = "https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api"
+
+[[provider]]
+name = "Stripe"
+starts = ["sk_live_", "sk_test_", "rk_live_", "rk_test_", "sk_org_"]
+vars = ["STRIPE_SECRET_KEY", "STRIPE_API_KEY"]
+hosts = ["api.stripe.com", "files.stripe.com", "mcp.stripe.com"]
+places = ["bearer", "basic"]
+keys = "https://dashboard.stripe.com/apikeys"
+source = "https://docs.stripe.com/api/authentication"
+
+[[provider]]
+name = "Slack"
+starts = ["xoxb-", "xoxp-", "xapp-", "xoxe."]
+vars = ["SLACK_BOT_TOKEN", "SLACK_USER_TOKEN", "SLACK_APP_TOKEN"]
+hosts = ["slack.com"]
+places = ["bearer"]
+keys = "https://api.slack.com/apps"
+source = "https://docs.slack.dev/authentication/tokens"
+
+[[provider]]
+name = "Linear"
+starts = ["lin_api_"]
+vars = ["LINEAR_API_KEY"]
+hosts = ["api.linear.app"]
+places = ["token", "bearer"]
+keys = "https://linear.app/settings/account/security"
+source = "https://linear.app/developers/graphql"
+
+[[provider]]
+name = "Notion"
+starts = ["ntn_"]
+vars = ["NOTION_TOKEN", "NOTION_API_KEY", "NOTION_ACCESS_TOKEN"]
+hosts = ["api.notion.com"]
+places = ["bearer"]
+keys = "https://app.notion.com/developers/connections"
+source = "https://developers.notion.com/reference/authentication"
+
+[[provider]]
+name = "Resend"
+starts = ["re_"]
+vars = ["RESEND_API_KEY"]
+hosts = ["api.resend.com"]
+places = ["bearer"]
+keys = "https://resend.com/api-keys"
+source = "https://resend.com/docs/api-reference/introduction"
+
+[[provider]]
+name = "Supabase"
+starts = ["sb_secret_"]
+vars = ["SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"]
+hosts = []
+site_var = ["SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL", "VITE_SUPABASE_URL"]
+places = ["header:apikey", "bearer"]
+keys = "https://supabase.com/dashboard/project/_/settings/api-keys"
+source = "https://supabase.com/docs/guides/api/api-keys"
+
+[[provider]]
+name = "Vercel"
+starts = ["vcp_"]
+vars = ["VERCEL_TOKEN"]
+hosts = ["api.vercel.com"]
+places = ["bearer"]
+keys = "https://vercel.com/account/settings/tokens"
+source = "https://vercel.com/docs/rest-api"
+
+[[provider]]
+name = "Cloudflare"
+starts = ["cfut_"]
+vars = ["CLOUDFLARE_API_TOKEN"]
+hosts = ["api.cloudflare.com"]
+places = ["bearer"]
+keys = "https://dash.cloudflare.com/profile/api-tokens"
+source = "https://developers.cloudflare.com/fundamentals/api/get-started/create-token/"
+
+[[provider]]
+name = "Hugging Face"
+starts = ["hf_"]
+vars = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"]
+hosts = ["huggingface.co", "router.huggingface.co"]
+places = ["bearer"]
+keys = "https://huggingface.co/settings/tokens"
+source = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables"
+
+[[provider]]
+name = "Groq"
+starts = []
+vars = ["GROQ_API_KEY"]
+hosts = ["api.groq.com"]
+places = ["bearer"]
+keys = "https://console.groq.com/keys"
+source = "https://console.groq.com/docs/quickstart"
+
+[[provider]]
+name = "Mistral"
+starts = []
+vars = ["MISTRAL_API_KEY"]
+hosts = ["api.mistral.ai"]
+places = ["bearer"]
+keys = "https://console.mistral.ai/api-keys"
+source = "https://docs.mistral.ai/inference/quickstarts/send-your-first-request"
+
+[[provider]]
+name = "DeepSeek"
+starts = []
+vars = ["DEEPSEEK_API_KEY"]
+hosts = ["api.deepseek.com"]
+places = ["bearer", "header:x-api-key"]
+keys = "https://platform.deepseek.com/api_keys"
+source = "https://api-docs.deepseek.com/"
+
+[[provider]]
+name = "Perplexity"
+starts = ["pplx-"]
+vars = ["PERPLEXITY_API_KEY"]
+hosts = ["api.perplexity.ai"]
+places = ["bearer"]
+keys = "https://console.perplexity.ai/project/keys"
+source = "https://docs.perplexity.ai/docs/getting-started/quickstart"
+
+[[provider]]
+name = "Replicate"
+starts = []
+vars = ["REPLICATE_API_TOKEN"]
+hosts = ["api.replicate.com"]
+places = ["bearer"]
+keys = "https://replicate.com/account/api-tokens"
+source = "https://replicate.com/docs/reference/http"
+
+[[provider]]
+name = "GitLab"
+starts = ["glpat-"]
+vars = ["GITLAB_TOKEN", "GITLAB_PERSONAL_ACCESS_TOKEN"]
+hosts = ["gitlab.com"]
+places = ["header:private-token", "bearer", "basic"]
+keys = "https://gitlab.com/-/user_settings/personal_access_tokens"
+source = "https://docs.gitlab.com/api/rest/authentication/"
+
+[[provider]]
+name = "SendGrid"
+starts = ["SG."]
+vars = ["SENDGRID_API_KEY"]
+hosts = ["api.sendgrid.com"]
+places = ["bearer"]
+keys = "https://app.sendgrid.com/settings/api_keys"
+source = "https://www.twilio.com/docs/sendgrid/for-developers/sending-email/authentication"
+
+[[provider]]
+name = "Brave Search"
+starts = []
+vars = ["BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"]
+hosts = ["api.search.brave.com"]
+places = ["header:x-subscription-token"]
+keys = "https://api-dashboard.search.brave.com/app/keys"
+source = "https://api-dashboard.search.brave.com/documentation/quickstart"
+
+[[provider]]
+name = "Context7"
+starts = ["ctx7sk-"]
+vars = ["CONTEXT7_API_KEY"]
+hosts = ["mcp.context7.com", "context7.com"]
+places = ["bearer"]
+keys = "https://context7.com/dashboard"
+source = "https://github.com/upstash/context7/blob/master/packages/mcp/src/lib/constants.ts"
+
+[[provider]]
+name = "Figma"
+starts = []
+vars = ["FIGMA_API_KEY", "FIGMA_TOKEN", "FIGMA_ACCESS_TOKEN"]
+hosts = ["api.figma.com"]
+places = ["header:x-figma-token"]
+keys = "https://www.figma.com/settings"
+source = "https://developers.figma.com/docs/rest-api/authentication/"
+
+[[provider]]
+name = "Sentry"
+starts = ["sntrys_", "sntryu_", "sntrym_"]
+vars = ["SENTRY_AUTH_TOKEN", "SENTRY_ACCESS_TOKEN"]
+hosts = ["sentry.io"]
+places = ["bearer"]
+keys = "https://sentry.io/settings/account/api/auth-tokens/"
+source = "https://docs.sentry.io/api/auth/"
+
+[[provider]]
+name = "Tavily"
+starts = ["tvly-"]
+vars = ["TAVILY_API_KEY"]
+hosts = ["api.tavily.com", "mcp.tavily.com"]
+places = ["bearer"]
+keys = "https://app.tavily.com"
+source = "https://docs.tavily.com/"
+
+[[provider]]
+name = "Exa"
+starts = []
+vars = ["EXA_API_KEY"]
+hosts = ["api.exa.ai", "mcp.exa.ai"]
+places = ["header:x-api-key", "bearer"]
+keys = "https://dashboard.exa.ai/api-keys"
+source = "https://docs.exa.ai"
+
+[[provider]]
+name = "ElevenLabs"
+starts = []
+vars = ["ELEVENLABS_API_KEY"]
+hosts = ["api.elevenlabs.io"]
+places = ["header:xi-api-key"]
+keys = "https://elevenlabs.io/app/developers/api-keys"
+source = "https://elevenlabs.io/docs/api-reference/authentication"

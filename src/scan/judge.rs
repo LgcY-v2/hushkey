@@ -1,0 +1,246 @@
+//! Decides whether a value is a key and what can be done with it.
+
+use std::ops::Range;
+
+use super::REFERENCE;
+use super::slots::Slot;
+use crate::providers::{self, Provider};
+use crate::vault::{Rule, Standing};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    /// Programs get a stand-in. The key is sent only to these hosts.
+    StandIn {
+        provider: &'static Provider,
+        hosts: Vec<String>,
+    },
+    /// The program itself needs the real value.
+    HandedOver(Reason),
+    /// Nobody knows yet which site it belongs to.
+    NoSite,
+    /// An agent signs in with it, so it stays.
+    SignsIn(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reason {
+    InsideAddress,
+    UsedByTheProgram,
+}
+
+impl Kind {
+    pub fn provider(&self) -> Option<&'static Provider> {
+        match self {
+            Self::StandIn { provider, .. } => Some(provider),
+            _ => None,
+        }
+    }
+}
+
+pub enum Verdict {
+    /// Which part of the value is the key.
+    Key(Range<usize>, Kind),
+    Public,
+    Placeholder,
+    Moved,
+    Nothing,
+}
+
+/// `agent` names the agent whose settings these are. It is empty for the
+/// variables of the Windows account, which every agent reads.
+pub fn judge<'a>(
+    slot: &Slot,
+    mut beside: impl Iterator<Item = &'a Slot>,
+    agent: Option<&str>,
+) -> Verdict {
+    let value = slot.value.as_str();
+    if value.contains(REFERENCE) {
+        return Verdict::Moved;
+    }
+    if let Some(at) = password_in_address(value) {
+        return Verdict::Key(at, Kind::HandedOver(Reason::InsideAddress));
+    }
+    let start = key_start(value);
+    let key = &value[start..];
+    let at = start..value.len();
+    let name = slot.name.to_ascii_uppercase();
+
+    let provider = providers::find(&name, key).filter(|_| looks_random(key));
+    if let Some(provider) = provider {
+        if slot.server.is_none()
+            && let Some(agent) = signs_in(&name, agent)
+        {
+            return Verdict::Key(at, Kind::SignsIn(agent));
+        }
+        let mut hosts = provider.hosts.clone();
+        if let Some(site) = beside.find(|s| provider.site_vars.contains(&s.name)) {
+            hosts.extend(host_of(&site.value));
+        }
+        let kind = if hosts.is_empty() {
+            Kind::NoSite
+        } else {
+            Kind::StandIn { provider, hosts }
+        };
+        return Verdict::Key(at, kind);
+    }
+
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if !names_a_secret(&name) {
+        return Verdict::Nothing;
+    }
+    let public = [
+        "NEXT_PUBLIC_",
+        "VITE_",
+        "EXPO_PUBLIC_",
+        "REACT_APP_",
+        "PUBLIC_",
+    ];
+    if public.iter().any(|p| name.starts_with(p)) || has(&["ANON_KEY", "PUBLISHABLE", "PUBLIC_KEY"])
+    {
+        return Verdict::Public;
+    }
+    if is_placeholder(value) {
+        return Verdict::Placeholder;
+    }
+    // Programs sign, decrypt, or log in with these themselves.
+    let local = [
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "ENCRYPTION",
+        "SIGNING",
+        "WEBHOOK",
+        "SECRET_KEY_BASE",
+        "JWT",
+        "SESSION",
+        "COOKIE",
+        "AUTH_SECRET",
+        "AWS_SECRET",
+    ];
+    if has(&local) {
+        return Verdict::Key(0..value.len(), Kind::HandedOver(Reason::UsedByTheProgram));
+    }
+    if looks_random(key) {
+        return Verdict::Key(at, Kind::NoSite);
+    }
+    Verdict::Nothing
+}
+
+/// The name a key gets in the vault.
+pub fn name(slot: &Slot, kind: &Kind) -> String {
+    let variable = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let usable = slot.name.chars().all(variable) && !slot.name.is_empty();
+    match kind.provider() {
+        Some(provider) if !usable || slot.name.eq_ignore_ascii_case("authorization") => {
+            provider.vars[0].clone()
+        }
+        _ if usable => slot.name.clone(),
+        _ => "KEY".to_owned(),
+    }
+}
+
+pub fn rule(name: &str, kind: &Kind) -> Rule {
+    let standing = match kind {
+        Kind::StandIn { .. } => Standing::StandIn,
+        Kind::HandedOver(_) => Standing::HandedOver,
+        Kind::NoSite | Kind::SignsIn(_) => Standing::NoSite,
+    };
+    let (hosts, places, base) = match kind {
+        Kind::StandIn { provider, hosts } => (
+            hosts.clone(),
+            provider.places.clone(),
+            provider.base.clone(),
+        ),
+        _ => Default::default(),
+    };
+    let (base_env, base_path) = base.unzip();
+    Rule {
+        hosts,
+        places,
+        env: name.to_owned(),
+        base_env,
+        base_path: base_path.unwrap_or_default(),
+        standing,
+    }
+}
+
+/// Whole words only: `MONKEY` and `KEYBOARD` hold no key.
+fn names_a_secret(name: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PAT",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTHORIZATION",
+    ];
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| WORDS.contains(&word))
+}
+
+fn signs_in(name: &str, agent: Option<&str>) -> Option<&'static str> {
+    let owner = match name {
+        "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" => "Claude Code",
+        "GEMINI_API_KEY" => "Gemini",
+        _ => return None,
+    };
+    agent
+        .is_some_and(|agent| agent.is_empty() || agent == owner)
+        .then_some(owner)
+}
+
+/// Skips what stands in front of a key in a header or an argument.
+fn key_start(value: &str) -> usize {
+    let after = |mark: &str| value.rfind(mark).map(|at| at + mark.len());
+    after("Bearer ")
+        .or_else(|| value.starts_with("--").then(|| after("=")).flatten())
+        .unwrap_or(0)
+}
+
+/// `scheme://user:password@host`: where the password stands.
+fn password_in_address(value: &str) -> Option<Range<usize>> {
+    let start = value.find("://")? + 3;
+    let end = value[start..]
+        .find(['/', '?', '#'])
+        .map_or(value.len(), |n| start + n);
+    let at = value[start..end].rfind('@')? + start;
+    let colon = value[start..at].find(':')? + start + 1;
+    let password = &value[colon..at];
+    (!password.is_empty() && !is_placeholder(password) && password != "postgres")
+        .then_some(colon..at)
+}
+
+fn host_of(address: &str) -> Option<String> {
+    let rest = address.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#', ':']).next()?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+    (host.contains('.') && host.chars().all(plain)).then(|| host.to_ascii_lowercase())
+}
+
+fn is_placeholder(value: &str) -> bool {
+    let low = value.to_ascii_lowercase();
+    let marks = [
+        "your",
+        "changeme",
+        "change_me",
+        "example",
+        "placeholder",
+        "xxxx",
+        "todo",
+        "dummy",
+    ];
+    marks.iter().any(|m| low.contains(m)) || low.starts_with(['<', '$', '%', '{'])
+}
+
+fn looks_random(key: &str) -> bool {
+    let mut letters: Vec<char> = key.chars().collect();
+    let printable = letters.iter().all(|c| c.is_ascii_graphic());
+    letters.sort_unstable();
+    letters.dedup();
+    let path = key.contains(['\\', ' ']) || key.contains("://") || key.starts_with(['/', '.']);
+    key.len() >= 16 && letters.len() >= 10 && printable && !path && !is_placeholder(key)
+}

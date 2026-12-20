@@ -32,6 +32,18 @@ pub struct Rule {
     pub base_env: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_path: String,
+    #[serde(default)]
+    pub standing: Standing,
+}
+
+/// What a program gets when it asks for the key.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Standing {
+    #[default]
+    StandIn,
+    HandedOver,
+    NoSite,
 }
 
 #[derive(Deserialize, Serialize)]
