@@ -82,3 +82,69 @@ It ends with code 1 if anything gets through. It runs on every change to this re
 - **A site that sends your key back in disguise,** such as written backwards. As it is, Hushkey hides it in replies.
 - **Administrators,** and malware that was on your PC first.
 - **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.
+
+## Works with
+
+Anything you can start from a terminal. Your `.env` files and settings keep naming the same variables.
+
+| Started with `hushkey run` | How its requests get the key |
+|---|---|
+| Claude Code, Codex, and every tool they start | They inherit the stand-ins. Their own sign-in is left alone |
+| Node, Python, curl, git | Nothing to set up |
+| `gh` | Nothing to set up |
+| PowerShell | Through the address in `OPENAI_BASE_URL` and its like. It trusts no certificate that only one program knows |
+| Programs that bring their own certificates | Through that address too, if they let you set one |
+
+`cargo test` runs each of these tools against a made-up site. 28 services are known by name, so their keys need no setup. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`.
+
+## Which one should you use?
+
+| You want | Take |
+|---|---|
+| To keep keys from the agents on your Windows PC, with no account and no server | Hushkey |
+| A password manager that also does this | [Rowel](https://github.com/fwdai/rowel) |
+| The same for a team, on Mac, Linux, or a server | [OneCLI](https://github.com/onecli/onecli) |
+| Keys encrypted on disk, and the program may see them | Windows Credential Manager, or any vault that fills variables |
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `hushkey scan` | Finds keys in plain text and offers to move them |
+| `hushkey run COMMAND` | Starts a command with stand-ins |
+| `hushkey add NAME` | Adds a key. You type it into a window, so it is in no history |
+| `hushkey list` | Keys, what they begin with, and where they may go |
+| `hushkey prove` | Lets a hostile program try to take a key |
+| `hushkey undo` | Puts the keys of the last scan back |
+| `hushkey log` | Who used which key, and when |
+| `hushkey lock` | Closes the vault now |
+| `hushkey forget NAME` | Deletes a key |
+| `hushkey export NAME` | Copies the real key to the clipboard, after you allow it |
+| `hushkey recover` | Opens the vault with your recovery code |
+
+`hushkey help COMMAND` shows the options. In scripts, the exit code is the one of the command that ran, 77 if you said no, and 75 if nobody answered.
+
+## Coming from win-dpapi-agent-vault
+
+Hushkey is the next version of it. The first command moves the keys of your old vault over and leaves the old file where it is. `exec`, `set`, and `delete` still work. The Python version is under the tag [`v0`](https://github.com/LgcY-v2/hushkey/tree/v0).
+
+One thing changed on purpose: `exec` used to give the program the real key. Now it gives a stand-in.
+
+## Build it yourself
+
+```powershell
+git clone https://github.com/LgcY-v2/hushkey
+cd hushkey
+cargo build --release
+cargo test
+```
+
+It needs [Rust](https://rustup.rs) and nothing else. Every release is built by GitHub from this repository, and you can check that: `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
+
+How it works inside is in [DESIGN.md](DESIGN.md). What is protected, what is not, and how to report a problem is in [SECURITY.md](SECURITY.md).
+
+## Credits
+
+Made by [LgcY](https://x.com/raiychuu). [fluffysnaff](https://github.com/fluffysnaff) hardened the first version.
+
+[MIT](LICENSE)
