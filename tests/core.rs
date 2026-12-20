@@ -1310,6 +1310,22 @@ fn a_run_uses_the_proxy_of_the_person() {
         let expected = [&expected[..], &expected[expected.len() - 1..]].concat();
         assert_eq!(proxy.asked(), expected, "{variables:?}");
     }
+    // A proxy that is itself reached with TLS. The site plays it.
+    let port = bench.site.address.port();
+    let safe = format!("https://me:pass%21@localhost:{port}");
+    bench.arrived();
+    let seen = twice_with(&bench, &[("HTTPS_PROXY", &safe)], &steps);
+    let seen: Vec<u64> = seen.iter().map(status).collect();
+    assert_eq!(seen, [200, 401, 200, 401]);
+    let login = format!("Basic {}", B64.encode("me:pass!"));
+    let through = |host: &str| json!({ "through": format!("{host}:443"), "login": login });
+    let arrived = bench.arrived();
+    let carried: Vec<_> = arrived
+        .iter()
+        .filter(|e| e["through"].is_string())
+        .collect();
+    let [openai, evil] = ["api.openai.com", "evil.example"].map(through);
+    assert_eq!(carried, [&openai, &evil, &evil]);
 }
 
 fn a_proxy_is_never_gone_around_and_never_trusted() {
@@ -1329,11 +1345,10 @@ fn a_proxy_is_never_gone_around_and_never_trusted() {
     let proxy = Proxy::to(own.address);
     let seen = bench::seen(&with(&format!("http://{}", proxy.address)));
     assert!(body(&seen[0]).contains("certificate"), "{seen:?}");
-    for odd in [
-        "https://me:secret@127.0.0.1:9",
-        "gopher://secret",
-        "no proxy",
-    ] {
+    // A proxy that cannot prove who it is gets nothing.
+    let seen = bench::seen(&with(&format!("https://me:secret@{}", own.address)));
+    assert!(body(&seen[0]).contains("certificate"), "{seen:?}");
+    for odd in ["ftp://me:secret@127.0.0.1:9", "gopher://secret", "no proxy"] {
         let output = with(odd);
         let error = text(&output.stderr);
         assert!(

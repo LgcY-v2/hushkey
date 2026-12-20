@@ -92,7 +92,7 @@ It ends with code 1 if anything gets through or could not be tried. It runs on e
 - **A PIN prompt you did not start.** Windows shows the same prompt for every program, with a sentence the program chooses. One that runs as you can ask for Hushkey's key that way. Enter your PIN only right after you allowed something in Hushkey.
 - **Administrators,** and malware that was on your PC first. Start your agent from a normal terminal: one that runs as administrator can read every key.
 - **Keys outside the request headers.** A key that a program sends in the body of a request, or in a WebSocket message, stays a stand-in, and the site refuses it.
-- **Some company networks.** Hushkey uses the proxy in `HTTPS_PROXY`, `ALL_PROXY`, or `HTTP_PROXY`, written as `http://` or `socks5://`. It does not see one that is set only in Windows, and cannot use one that wants a Windows sign-in.
+- **Some company networks.** Hushkey uses the proxy in `HTTPS_PROXY`, `ALL_PROXY`, or `HTTP_PROXY`, written as `http://`, `https://`, or `socks5://`. It does not see one that is set only in Windows, and cannot use one that wants a Windows sign-in.
 - **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.
 
 ## Works with

@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use hyper::Uri;
+use hyper::{Uri, http::HeaderValue};
 use hyper_util::client::legacy::{
     Client,
     connect::{
@@ -23,7 +23,7 @@ use hyper_util::client::legacy::{
 use hyper_util::client::proxy::matcher::Matcher;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::{CertificateDer, ServerName};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tower_service::Service;
 use windows_sys::Win32::Security::Cryptography::{
@@ -34,6 +34,11 @@ use windows_sys::core::w;
 
 use crate::cert::tls_provider;
 use crate::vault::Fail;
+
+/// A connection, with TLS inside if an `https://` proxy carries it.
+pub type Stream = Box<dyn Duplex>;
+pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 
 pub type Upstream = Client<Roads, BoxBody<Bytes, Fail>>;
 
@@ -112,10 +117,13 @@ impl Roads {
         let all = Matcher::builder().https(proxy).build();
         let known = all.intercept(&Uri::from_static("https://any.example"));
         let known = known.and_then(|p| p.uri().scheme_str().map(str::to_owned));
-        if !matches!(known.as_deref(), Some("http" | "socks5" | "socks5h")) {
+        if !matches!(
+            known.as_deref(),
+            Some("http" | "https" | "socks5" | "socks5h")
+        ) {
             let text = "Hushkey cannot use the proxy in your HTTPS_PROXY, ALL_PROXY, or \
-                        HTTP_PROXY variable. Write it as http://host:port or \
-                        socks5://host:port.";
+                        HTTP_PROXY variable. Write it as http://host:port, \
+                        https://host:port, or socks5://host:port.";
             return Err(text.into());
         }
         let without = format!("127.0.0.1,localhost,{without}").replace(' ', ",");
@@ -127,7 +135,7 @@ impl Roads {
     }
 
     /// `target` always names a port.
-    pub async fn connect(&self, target: &str) -> io::Result<TcpStream> {
+    pub async fn connect(&self, target: &str) -> io::Result<Stream> {
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         tcp.set_nodelay(true);
@@ -143,25 +151,37 @@ impl Roads {
                     address(&at.to_string())?
                 }
             };
-            return self.in_time(tcp.call(to)).await.map(TokioIo::into_inner);
+            let stream = self.in_time(tcp.call(to)).await?;
+            return Ok(Box::new(stream.into_inner()));
         };
         let at = proxy.uri().clone();
         let name = at.authority().map(ToString::to_string).unwrap_or_default();
-        let stream = if at.scheme_str() == Some("http") {
-            let mut tunnel = Tunnel::new(at, tcp);
-            if let Some(login) = proxy.basic_auth() {
-                tunnel = tunnel.with_auth(login.clone());
+        let login = proxy.basic_auth().cloned();
+        let stream: io::Result<Stream> = match at.scheme_str() {
+            Some("http") => {
+                let tunnel = self.in_time(tunnel(at, tcp, login).call(to)).await;
+                tunnel.map(|stream| Box::new(stream.into_inner()) as Stream)
             }
-            self.in_time(tunnel.call(to)).await
-        } else {
-            let mut socks = SocksV5::new(at, tcp);
-            if let Some((user, password)) = proxy.raw_auth() {
-                socks = socks.with_auth(user.to_owned(), password.to_owned());
+            Some("https") => {
+                // The proxy has to prove who it is, like any other host.
+                let direct = Self {
+                    only: None,
+                    proxies: Arc::new(Matcher::builder().build()),
+                    ..self.clone()
+                };
+                let tunnel = self.in_time(tunnel(at, direct, login).call(to)).await;
+                tunnel.map(|stream| Box::new(stream.0.into_inner()) as Stream)
             }
-            self.in_time(socks.call(to)).await
+            _ => {
+                let mut socks = SocksV5::new(at, tcp);
+                if let Some((user, password)) = proxy.raw_auth() {
+                    socks = socks.with_auth(user.to_owned(), password.to_owned());
+                }
+                let socks = self.in_time(socks.call(to)).await;
+                socks.map(|stream| Box::new(stream.into_inner()) as Stream)
+            }
         };
-        let failed = |error| io::Error::other(format!("the proxy {name} did not help: {error}"));
-        stream.map(TokioIo::into_inner).map_err(failed)
+        stream.map_err(|error| io::Error::other(format!("the proxy {name} did not help: {error}")))
     }
 
     async fn in_time<T, E: std::error::Error>(
@@ -178,6 +198,14 @@ impl Roads {
             }
             io::Error::other(cause.to_string())
         })
+    }
+}
+
+fn tunnel<C>(proxy: Uri, way: C, login: Option<HeaderValue>) -> Tunnel<C> {
+    let tunnel = Tunnel::new(proxy, way);
+    match login {
+        Some(login) => tunnel.with_auth(login),
+        None => tunnel,
     }
 }
 
@@ -237,7 +265,7 @@ impl Service<Uri> for Roads {
     }
 }
 
-pub struct Far(TokioIo<TlsStream<TcpStream>>);
+pub struct Far(TokioIo<TlsStream<Stream>>);
 
 impl Connection for Far {
     fn connected(&self) -> Connected {
@@ -282,9 +310,10 @@ mod tests {
         let roads = Roads::real().unwrap();
         // Nobody can look this one up, and the proxy would be asked to.
         let roads = roads.through("http://127.0.0.1:9", "").unwrap();
-        let far = roads.connect(&format!("localhost:{port}")).await.unwrap();
-        assert_eq!(far.peer_addr().unwrap().port(), port);
-        let error = roads.connect("nowhere.invalid:443").await.unwrap_err();
+        let target = format!("localhost:{port}");
+        let (far, near) = tokio::join!(roads.connect(&target), near.accept());
+        assert!(far.is_ok() && near.is_ok());
+        let error = roads.connect("nowhere.invalid:443").await.err().unwrap();
         assert!(error.to_string().contains("127.0.0.1:9"), "{error}");
     }
 

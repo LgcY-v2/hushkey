@@ -5,11 +5,12 @@ pub mod proxy;
 pub mod real;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -215,17 +216,21 @@ impl Bench {
         let home = temp.0.join("home");
         let log: Arc<Mutex<Vec<Value>>> = Arc::default();
         let events = log.clone();
+        let own = Arc::new(OnceLock::new());
+        let itself = own.clone();
         let site = Site::start(
             &[
+                "localhost",
                 "api.openai.com",
                 "api.anthropic.com",
                 "api.github.com",
                 "github.com",
                 "evil.example",
             ],
-            move |request| site(request, events.clone()),
+            move |request| site(request, events.clone(), *itself.wait()),
         );
         let site = site.unwrap();
+        own.set(site.address).unwrap();
         let person = Arc::new(Someone {
             hello,
             export: hello,
@@ -392,7 +397,29 @@ fn kind(text: &str) -> &'static str {
     if is(plain) { "real" } else { "other" }
 }
 
-async fn site(mut request: Request<Incoming>, log: Arc<Mutex<Vec<Value>>>) -> Said {
+/// The site as an `https://` proxy. Every way through it leads back to it.
+fn carry(request: Request<Incoming>, log: &Mutex<Vec<Value>>, own: SocketAddr) -> Said {
+    let login = request.headers().get("proxy-authorization");
+    log.lock().unwrap().push(json!({
+        "through": request.uri().to_string(),
+        "login": login.map(|login| text(login.as_bytes())),
+    }));
+    tokio::spawn(async move {
+        let mut near = TokioIo::new(hyper::upgrade::on(request).await.unwrap());
+        let mut far = tokio::net::TcpStream::connect(own).await.unwrap();
+        tokio::io::copy_bidirectional(&mut near, &mut far).await
+    });
+    say(200, "")
+}
+
+async fn site(
+    mut request: Request<Incoming>,
+    log: Arc<Mutex<Vec<Value>>>,
+    own: SocketAddr,
+) -> Said {
+    if request.method() == hyper::Method::CONNECT {
+        return carry(request, &log, own);
+    }
     let path = request.uri().path().to_owned();
     let header = |name: &str| {
         let value = request.headers().get(name)?;
