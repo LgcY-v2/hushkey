@@ -1175,7 +1175,8 @@ fn an_agent_keeps_its_own_sign_in() {
             "ANTHROPIC_API_KEY",
         )
     };
-    bench.add("ANTHROPIC_API_KEY", ANTHROPIC, anthropic);
+    bench.add("ANTHROPIC_API_KEY", ANTHROPIC, anthropic.clone());
+    bench.add("NEW", ANTHROPIC, anthropic);
     let claude = bench.temp.0.join("claude.exe");
     std::fs::copy(me(), &claude).unwrap();
     let child = json!([far(
@@ -1222,15 +1223,18 @@ fn an_agent_keeps_its_own_sign_in() {
 
     // Only where the agent had a key before is there something to say.
     let empty = bench.project("empty", "PORT=1");
-    for (folder, is_told) in [(&folder, false), (&empty, true)] {
-        let mut run = bench.command(folder, &[], &[program, "agent", &steps]);
-        if is_told {
-            run.env("ANTHROPIC_API_KEY", "hushkey:ANTHROPIC_API_KEY");
-        }
+    let before = Some("hushkey:ANTHROPIC_API_KEY");
+    for (folder, with, before, is_told) in [
+        (&folder, &[][..], None, false),
+        (&empty, &[], before, true),
+        (&empty, &["NEW"], before, false),
+    ] {
+        let mut run = bench.command(folder, with, &[program, "agent", &steps]);
+        run.envs(before.map(|value| ("ANTHROPIC_API_KEY", value)));
         let out = run.output().unwrap();
-        assert_eq!(seen_first(&out), json!(false));
+        assert_eq!(seen_first(&out), json!(!with.is_empty()));
         let said = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(said.contains("--with ANTHROPIC_API_KEY"), is_told, "{said}");
+        assert_eq!(said.contains("signs in by itself"), is_told, "{said}");
     }
 }
 

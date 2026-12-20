@@ -637,21 +637,15 @@ impl Scan {
             Place::new(Group::Agents, label, source, text.clone(), reading)
         };
         let mut settings = Scan::default();
-        let texts = match slots::json(&text) {
+        let mut place = new(Reading::default());
+        match slots::json(&text) {
             Ok(reading) => {
-                let texts = reading.texts.clone();
+                place.reading.texts = reading.texts.clone();
                 settings.place(new(reading), Some("Claude Code"), &[]);
-                texts
             }
-            Err(error) => {
-                self.unread.push((path, cannot_read(error)));
-                std::iter::once(0..text.len()).collect()
-            }
-        };
-        let mut place = new(Reading {
-            texts,
-            ..Reading::default()
-        });
+            // It stays as it is, and after a move the report names the keys in it.
+            Err(error) => self.unread.push((path, cannot_read(error))),
+        }
         place.found = settings.places.into_iter().flat_map(|p| p.found).collect();
         for found in &mut place.found {
             // Nothing starts from a backup, so nothing goes in front of its servers.

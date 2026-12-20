@@ -224,6 +224,11 @@ impl ChangedFile {
         };
         let earlier = keys_missing(&self.earlier);
         let ours = keys_missing(&self.ours);
+        let is_more = |key: &str| {
+            let known = self.earlier.iter().chain(&self.ours);
+            let known = known.filter(|one| one.key == key).count();
+            all.iter().filter(|one| one.key == key).count() > known
+        };
         move |this| match count(this) {
             (before, written, now) if now == before + written => {
                 match self.earlier.contains(this) {
@@ -236,7 +241,7 @@ impl ChangedFile {
             // Lines that are the same. With one more or less, nothing says which is which.
             (1.., ..) => Whose::Unclear,
             _ if !earlier.contains(&*this.key) => Whose::Ours,
-            (_, 0, _) if !ours.contains(&*this.key) => Whose::Earlier,
+            (_, 0, _) if !ours.contains(&*this.key) && !is_more(&this.key) => Whose::Earlier,
             _ => Whose::Unclear,
         }
     }

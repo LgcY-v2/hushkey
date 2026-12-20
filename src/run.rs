@@ -58,16 +58,6 @@ pub fn run(
     plan.names.extend(with.iter().cloned());
     plan.below.retain(|name, _| !with.contains(name));
     plan.leave_sign_in(name, with);
-    for (variable, value) in &plan.remove {
-        // Without Hushkey it would have got this one, and perhaps signed in with it.
-        if std::env::var_os(variable).is_some() {
-            eprintln!(
-                "hushkey: {name} signs in by itself, so it does not get {variable}. To give it \
-                 the key: hushkey run --with {} {name}",
-                names_in(value).join(" --with ")
-            );
-        }
-    }
 
     let together = Together::new()?;
     let order = RunOrder {
@@ -121,10 +111,22 @@ pub fn run(
     // For .cmd and .bat files the standard library quotes every argument for
     // cmd.exe and refuses the ones that cannot be passed safely.
     start.args(args.iter().map(|arg| fill(arg)));
-    for variable in plan.remove.keys() {
+    let settings = settings(&opened, &plan, with, fill);
+    for (variable, value) in &plan.remove {
         start.env_remove(variable);
+        // Without Hushkey it would have got this one, and perhaps signed in with it.
+        let is_set = settings
+            .keys()
+            .any(|set| set.eq_ignore_ascii_case(variable));
+        if !is_set && std::env::var_os(variable).is_some() {
+            eprintln!(
+                "hushkey: {name} signs in by itself, so it does not get {variable}. To give it \
+                 the key: hushkey run --with {} {name}",
+                names_in(value).join(" --with ")
+            );
+        }
     }
-    start.envs(settings(&opened, &plan, with, fill));
+    start.envs(settings);
     let status = start.status();
 
     helper.get_mut().write_all(b"\n").ok();

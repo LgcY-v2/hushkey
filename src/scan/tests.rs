@@ -633,14 +633,14 @@ fn overlapping_backup_matches_never_slice_backwards() {
         "code/.env",
         &format!("OPENAI_API_KEY={key}\nOTHER_API_KEY={key}2\n"),
     );
-    let copy = fake.write(".claude.json.backup.1", &format!("{key}2"));
+    let copy = fake.write(".claude.json.backup.1", &format!("[\"{key}2\"]"));
     let before = fake.files();
     let mut safe = Memory::default();
     let moved = move_all(&fake, &mut safe);
     assert_eq!(moved.files, 2);
     assert_eq!(
         std::fs::read_to_string(copy).unwrap(),
-        "hushkey:OTHER_API_KEY"
+        "[\"hushkey:OTHER_API_KEY\"]"
     );
     undo(&mut safe, |_| ()).unwrap();
     assert_eq!(before, fake.files());
@@ -2127,6 +2127,14 @@ fn a_backup_that_was_cut_short_is_named() {
     let found = scan(&fake.pc, &fake.pc.home.join("code"));
     let unread: Vec<_> = found.unread.iter().map(|(path, _)| path).collect();
     assert_eq!(unread, [&path]);
+
+    // With a key of another file in it, also as a name, it stays and is named.
+    let broken = r#"{"env":{},"env":{},"names":{"Abcdef123":"x","hushkey:DB_PASSWORD":"y"}}"#;
+    std::fs::write(&path, broken).unwrap();
+    fake.write(ENV, "DB_PASSWORD=Abcdef123\n");
+    let moved = move_all(&fake, &mut Memory::default());
+    assert_eq!((moved.files, read(&path)), (1, broken.to_owned()));
+    assert_eq!(copies(&fake, &moved).len(), 1);
     assert!(!unread[0].to_str().unwrap()[fake.pc.home.to_str().unwrap().len()..].contains('/'));
 }
 
@@ -2217,6 +2225,13 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
     assert!(undo(&mut safe, |_| ()).unwrap().unwrap().stay.is_empty());
     let restored = format!("DB_PASSWORD=Abcdef123 # moved\nRENAMED={reference} # kept\n");
     assert_eq!(read(&path), restored);
+
+    // Two new ones cannot both be the one that is gone.
+    let left = format!("DB_PASSWORD={reference} # moved\nNEXT={reference}\nBACKUP={reference}\n");
+    let (_fake, mut safe, path, _) = moved(ENV, &old.replace("DB_PASSWORD=hushkey", "OLD=hushkey"));
+    std::fs::write(&path, &left).unwrap();
+    assert_eq!(undo(&mut safe, |_| ()).unwrap().unwrap().stay.len(), 1);
+    assert_eq!(read(&path), left.replacen(reference, "Abcdef123", 1));
 
     // A line that is gone says nothing about another key.
     let old = "OLD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\nOTHER_PASSWORD=Other12345\n";
