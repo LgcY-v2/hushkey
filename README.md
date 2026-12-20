@@ -57,7 +57,7 @@ If you would rather not pipe a script, take `hushkey.exe` from the [latest relea
 gh attestation verify hushkey.exe --repo LgcY-v2/hushkey
 ```
 
-The file is not signed yet, so Windows may warn you about it, and Smart App Control can block it. To update, run the install line again. It closes the vault, so start your agents again afterwards.
+The file is not signed yet, so Windows may warn you about it, and Smart App Control can block it. To update, run the install line again. It closes the vault, so start your agents again afterwards. A file that you placed yourself you replace yourself, after `hushkey lock`.
 
 ## Find the keys you forgot
 
@@ -118,7 +118,7 @@ The whole list, with the reasons, is in [SECURITY.md](SECURITY.md#where-trust-st
 | Started with `hushkey run` | How its requests get the key |
 |---|---|
 | Claude Code, Codex, and the tools they start | They inherit the stand-ins |
-| Node 22.21+ and 24+, Python, curl, git, `gh` | Nothing to set up |
+| Node 22.21+ and 24.5+, Python, curl, git, `gh` | Nothing to set up |
 | PowerShell, Java, older Node, most programs written in Go, and others that ignore `HTTPS_PROXY` or keep their own list of certificates | Send the request to `HUSHKEY_URL`, with the name of the key behind it |
 
 ```powershell
@@ -154,7 +154,7 @@ Read on their own pages on 20 December 2026. For a password manager that also do
 | `hushkey scan` | Finds keys in plain text and offers to move them |
 | `hushkey run COMMAND` | Starts a command with stand-ins |
 | `hushkey add NAME` | Adds a key. You type it into a window, so it is in no history |
-| `hushkey list` | Your keys, how they begin and end, where each one may go, and which ones programs get as they are |
+| `hushkey list` | Your keys, masked, with where each one may go and which ones programs get as they are |
 | `hushkey prove` | Lets a hostile program try to take a key |
 | `hushkey undo` | Puts the keys of the last scan back |
 | `hushkey log` | Who asked for which key lately, and what you said |
@@ -176,7 +176,7 @@ The vault is in that folder. Once it is gone, the recovery code cannot bring the
 
 ### From win-dpapi-agent-vault
 
-That was the Python tool in this repository, until Hushkey replaced it. The first `hushkey scan` copies the keys of the old vault over and names those that it left out or that need a site. The old file stays until you delete it, so look through both lists first. `exec`, `set`, and `delete` still work as other names for `run`, `add`, and `forget`, without the old options. What changes for your scripts is in the [notes of 1.0.0](https://github.com/LgcY-v2/hushkey/releases/tag/v1.0.0), and the Python version is under the tag [`v0`](https://github.com/LgcY-v2/hushkey/tree/v0).
+That was the Python tool in this repository, until Hushkey replaced it. The first `hushkey scan` copies the keys of the old vault over and names those that it left out or that need a site. The old file stays until you delete it, so look through both lists first and add what you still need. `exec`, `set`, and `delete` still work as other names for `run`, `add`, and `forget`, without the old options. What changes for your scripts is in the [notes of 1.0.0](https://github.com/LgcY-v2/hushkey/releases/tag/v1.0.0), and the Python version is under the tag [`v0`](https://github.com/LgcY-v2/hushkey/tree/v0).
 
 ## Build it yourself
 
