@@ -63,9 +63,11 @@ impl Real {
         // SAFETY: the handle is checked and owned.
         let process = unsafe {
             let process = threads::OpenProcess(rights, 0, id);
-            assert!(!process.is_null(), "the helper is gone already");
+            let error = std::io::Error::last_os_error();
+            assert!(!process.is_null(), "the helper cannot be found: {error}");
             OwnedHandle::from_raw_handle(process)
         };
+        std::fs::write(folder.join("found"), "").unwrap();
         Self {
             folder,
             pipe: pipe.into(),
@@ -133,6 +135,8 @@ pub fn play_helper(folder: &str, pipe: &str, how: &str) -> i32 {
         std::fs::rename(part, folder.join(name)).unwrap();
     };
     note("id", std::process::id().to_string());
+    // One that has nothing to do would be gone before the test found it.
+    until(Duration::from_secs(20), || folder.join("found").exists());
     let parts = || {
         note("administrator", is_administrator().to_string());
         note("library", load(&folder.join("unsigned.dll")).to_string());
