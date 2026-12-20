@@ -189,7 +189,6 @@ pub fn start_closed(
     like: &OwnedHandle,
     ends: Option<[HANDLE; 2]>,
 ) -> io::Result<OwnedHandle> {
-    let closed = AccessList::parse(CLOSED)?;
     let token = healthy_copy(like)?;
     let exe = std::env::current_exe()?;
     let mut line = wide(format!("\"{}\" {arguments}", exe.display()).as_ref());
@@ -247,8 +246,8 @@ pub fn start_closed(
             token.as_raw_handle(),
             null(),
             line.as_mut_ptr(),
-            &closed.attributes(),
-            &closed.attributes(),
+            null(),
+            null(),
             i32::from(ends.is_some()),
             EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
             null(),

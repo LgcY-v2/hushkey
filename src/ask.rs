@@ -305,8 +305,8 @@ impl Desk {
         // The question may have been replaced, or the run may have ended.
         if matches!(&*now, Now::Asking(current) if Arc::ptr_eq(current, &asked)) {
             *now = match &outcome {
-                Ok(real) if slot.standing != Standing::EveryTime => Now::Open(real.clone()),
-                _ => Now::Closed,
+                Ok(real) => Now::Open(real.clone()),
+                Err(_) => Now::Closed,
             };
         }
         asked.outcome.send_replace(Some(outcome));
