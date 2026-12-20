@@ -165,7 +165,9 @@ fn delete_on_close(file: &fs::File, delete: bool) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
-    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    let info = FILE_DISPOSITION_INFO {
+        DeleteFile: delete.into(),
+    };
     // SAFETY: the live handle has DELETE access, info has the given type and size.
     if unsafe {
         SetFileInformationByHandle(
