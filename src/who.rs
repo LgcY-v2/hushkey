@@ -357,18 +357,22 @@ pub fn shown_arguments(arguments: &str) -> String {
     const LONGEST: usize = 300;
     let between = |c: char| c.is_whitespace() || "\"'=:,;()[]{}<>@".contains(c);
     let (mut out, mut after_secret_name) = (String::new(), false);
+    let mut before = "";
     for piece in arguments.trim().split_inclusive(between) {
         let word = piece.trim_end_matches(between);
         if !word.is_empty() {
-            let hide = (after_secret_name && word.len() >= 6) || looks_secret(word);
+            let in_address = before.ends_with(':') && piece.ends_with('@');
+            let hide = in_address || (after_secret_name && word.len() >= 6) || looks_secret(word);
             out.push_str(if hide { "•••" } else { word });
             let names = [
-                "key", "apikey", "token", "secret", "password", "bearer", "basic",
+                "key", "apikey", "token", "secret", "password", "passwd", "pass", "pwd", "auth",
+                "cookie", "bearer", "basic",
             ];
             let last = word.rsplit(['-', '_']).next().unwrap_or(word);
             after_secret_name = names.iter().any(|n| last.eq_ignore_ascii_case(n));
         }
         out.push_str(&piece[word.len()..]);
+        before = piece;
     }
     let mut clean = String::new();
     for c in out.chars() {
@@ -502,6 +506,11 @@ mod tests {
                 "x --password=hunter22 --port=8080",
                 "--password=••• --port=8080",
             ),
+            (
+                "psql postgres://shop:hunter22@db.example.com/shop",
+                "postgres://shop:•••@db.example.com/shop",
+            ),
+            ("x --auth letmein22", "--auth •••"),
             ("x sk-proj-abcdefgh12345678", "•••"),
             ("x 8f14e45fceea167a5a36dedd4bea2543", "•••"),
             ("x hushkey:OPENAI_API_KEY", "hushkey:OPENAI_API_KEY"),

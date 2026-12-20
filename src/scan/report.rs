@@ -193,7 +193,7 @@ pub(super) fn print_moved(moved: &Moved, before: usize, after: usize) {
     println!();
     for file in &moved.skipped {
         println!(
-            "  {} {file} changed while you were reading. Run {} again.",
+            "  {} {file} changed or was in use. Run {} again.",
             careful("Not moved:"),
             strong("hushkey scan")
         );
@@ -265,6 +265,12 @@ pub fn undo_command(safe: &mut dyn Safe) -> Result<i32, Fail> {
     }
     for path in &undone.missing {
         println!("  {} {}", careful("Could not be changed:"), path.display());
+    }
+    if !undone.missing.is_empty() {
+        println!(
+            "  Close what uses it, then run {} again.",
+            strong("hushkey undo")
+        );
     }
     for name in &undone.gone {
         println!(

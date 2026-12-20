@@ -367,6 +367,10 @@ fn run(sheet: &Sheet, input: HANDLE, started: u64) -> Result<Reply> {
     }
     let win = Window::new()?;
     let hwnd = win.0;
+    if matches!(sheet, Sheet::Recovery { .. }) {
+        // An agent that takes pictures of the screen must not read the code.
+        unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)? };
+    }
     let mut dpi = unsafe { GetDpiForWindow(hwnd) };
     let mut day = light();
     let mut s = ui::render(&g, sheet, &c.frame, day, dpi)?;

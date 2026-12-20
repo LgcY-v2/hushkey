@@ -8,11 +8,13 @@ pub mod slots;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::helper::{self, Order, Reply};
+use crate::run::NotAllowed;
 use crate::vault::{self, Fail, Rule};
 pub use judge::Kind;
 use slots::{Edit, Reading, apply};
@@ -28,8 +30,10 @@ pub trait Safe {
     /// Seals the list of files before any of them is written.
     fn remember(&mut self, change: &Change) -> Result<(), Fail>;
     fn last_change(&mut self) -> Result<Option<Change>, Fail>;
-    /// Asks the person, then returns the real keys of the last change and forgets it.
+    /// Asks the person, then returns the real keys of the last change.
     fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail>;
+    /// Forgets the last change, once every file has its keys back.
+    fn put_back(&mut self) -> Result<(), Fail>;
 }
 
 /// The vault behind the helper that listens on this pipe.
@@ -77,12 +81,17 @@ impl Safe for InVault {
             _ => Err(unknown()),
         }
     }
+
+    fn put_back(&mut self) -> Result<(), Fail> {
+        self.ask(Order::PutBack).map(drop)
+    }
 }
 
 impl InVault {
     fn ask(&self, order: Order) -> Result<Reply, Fail> {
         match helper::ask(&self.0, order)? {
-            Reply::No(text) | Reply::NoAnswer(text) => Err(text.into()),
+            Reply::No(text) => Err(NotAllowed { code: 77, text }.into()),
+            Reply::NoAnswer(text) => Err(NotAllowed { code: 75, text }.into()),
             reply => Ok(reply),
         }
     }
@@ -525,7 +534,7 @@ pub fn move_keys(
 
     let mut skipped = Vec::new();
     for (place, text) in &writes {
-        if !write(&place.source, &place.text, text)? {
+        if !matches!(write(&place.source, &place.text, text), Ok(true)) {
             skipped.push(place.label.clone());
         }
     }
@@ -604,13 +613,16 @@ pub fn undo(safe: &mut dyn Safe) -> Result<Option<Undone>, Fail> {
             }
         }
         let text = apply_all(&text, unwrap);
-        if !write(&file.source, &now, &text)? {
+        if !matches!(write(&file.source, &now, &text), Ok(true)) {
             undone.missing.push(path);
         } else if fingerprint(&text) == file.before {
             undone.same += 1;
         } else {
             undone.newer.push(path);
         }
+    }
+    if undone.missing.is_empty() {
+        safe.put_back()?;
     }
     Ok(Some(undone))
 }
@@ -642,14 +654,31 @@ fn write(source: &Source, old: &str, new: &str) -> Result<bool, Fail> {
         .sync_all()?;
     let unchanged = std::fs::read_to_string(&path).is_ok_and(|now| now == old);
     let written = if unchanged {
-        account::replace_file(&path, &next).map(|()| true)
+        replace(&path, &next).map(|()| true)
     } else {
         Ok(false)
     };
-    if !matches!(written, Ok(true)) {
+    // If the file is gone, the new one is the only copy.
+    if !matches!(written, Ok(true)) && path.exists() {
         std::fs::remove_file(&next).ok();
     }
     Ok(written?)
+}
+
+/// A virus scanner or an editor may hold a file for a moment.
+fn replace(path: &Path, next: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        let done = match path.exists() {
+            true => account::replace_file(path, next),
+            // Windows removed the old file and then could not move the new one.
+            false => std::fs::rename(next, path),
+        };
+        if done.is_ok() {
+            return done;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(std::io::Error::other("The file is in use."))
 }
 
 #[cfg(test)]

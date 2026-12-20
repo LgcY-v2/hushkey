@@ -1107,6 +1107,14 @@ fn orders_for_scan_and_undo() {
         }
         _ => panic!("no keys"),
     }
+    // The change stays until every file has its keys back.
+    for still in [true, false] {
+        let Reply::Change(last) = bench.order(Order::LastChange).unwrap() else {
+            panic!("no change");
+        };
+        assert_eq!(last.is_some_and(|c| c.names.len() == 2), still);
+        bench.order(Order::PutBack).unwrap();
+    }
 
     let closed = Bench::new();
     assert!(matches!(

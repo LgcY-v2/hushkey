@@ -203,6 +203,9 @@ fn image(process: HANDLE) -> Result<Vec<u16>> {
 }
 
 fn startup() -> Result<(HANDLE, HANDLE)> {
+    if !crate::harden::is_closed() {
+        return Err(invalid());
+    }
     unsafe {
         for name in [ProcessExtensionPointDisablePolicy, ProcessSignaturePolicy] {
             let mut policy = 0u32;

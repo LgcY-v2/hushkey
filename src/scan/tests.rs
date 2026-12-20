@@ -88,12 +88,57 @@ impl Safe for Memory {
         Ok(change.transpose()?)
     }
     fn give_back(&mut self) -> Result<Vec<(String, Zeroizing<String>)>, Fail> {
-        self.change = None;
         let keys = self.keys.iter();
         Ok(keys
             .map(|(name, value, _)| (name.clone(), value.clone()))
             .collect())
     }
+    fn put_back(&mut self) -> Result<(), Fail> {
+        self.change = None;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_file_in_use_waits_for_the_next_undo() {
+    let folder = std::env::temp_dir().join(format!("hushkey-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(".env");
+    let source = Source::File {
+        path: path.clone(),
+        format: Format::Copy,
+    };
+    let held = || {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Others may read it and nothing else, as with many editors.
+        let mut open = std::fs::File::options();
+        open.read(true).share_mode(1).open(&path).unwrap()
+    };
+
+    std::fs::write(&path, "KEY=hushkey:KEY\n").unwrap();
+    let busy = held();
+    assert!(write(&source, "KEY=hushkey:KEY\n", "KEY=real\n").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=hushkey:KEY\n");
+    assert_eq!(
+        std::fs::read_dir(&folder).unwrap().count(),
+        1,
+        "nothing left behind"
+    );
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(busy);
+    });
+    assert!(write(&source, "KEY=hushkey:KEY\n", "KEY=real\n").unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=real\n");
+    release.join().unwrap();
+
+    // Windows can lose the old file halfway. The new one then takes its place.
+    let next = path.with_added_extension("hushkey-new");
+    std::fs::rename(&path, &next).unwrap();
+    replace(&path, &next).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=real\n");
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

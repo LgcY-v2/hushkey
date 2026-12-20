@@ -7,15 +7,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM};
 use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
     RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    EnumWindows, GetShellWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_SETTINGCHANGE,
 };
+use windows_sys::core::BOOL;
 
 use super::slots::{Reading, Slot};
 use crate::vault::Fail;
@@ -81,24 +83,40 @@ pub fn write(key: &str, old: &str, new: &str) -> Result<bool, Fail> {
             })?;
         }
     }
-    tell_running_programs();
+    tell_explorer();
     Ok(true)
 }
 
-fn tell_running_programs() {
-    let what = wide("Environment");
-    // SAFETY: the text outlives the call. Programs that hang are skipped.
+/// Explorer gives its variables to the programs it starts. Telling every window
+/// would wait for each one that is slow to answer.
+fn tell_explorer() {
+    unsafe extern "system" fn tell(window: HWND, explorer: LPARAM) -> BOOL {
+        let what = wide("Environment");
+        let mut process = 0;
+        // SAFETY: the text outlives the call, and a window that hangs is skipped.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut process);
+            if process == explorer as u32 {
+                SendMessageTimeoutW(
+                    window,
+                    WM_SETTINGCHANGE,
+                    0,
+                    what.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    null_mut(),
+                );
+            }
+        }
+        1
+    }
+    let mut explorer = 0;
+    // SAFETY: `tell` gets a number, which it compares.
     unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            0,
-            what.as_ptr() as isize,
-            SMTO_ABORTIFHUNG,
-            200,
-            null_mut(),
-        )
-    };
+        if GetWindowThreadProcessId(GetShellWindow(), &mut explorer) != 0 {
+            EnumWindows(Some(tell), explorer as isize);
+        }
+    }
 }
 
 fn variables(key: &str) -> Result<Vec<Variable>, Fail> {

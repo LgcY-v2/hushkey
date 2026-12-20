@@ -67,6 +67,8 @@ pub enum Order {
     LastChange,
     /// Returns the real keys of the last change after the window.
     GiveBack,
+    /// Every file of the last change has its keys back.
+    PutBack,
     /// Copies a version 1 vault.
     Import {
         old: PathBuf,
@@ -387,9 +389,12 @@ impl Office {
                 // A key that was forgotten since then cannot go back. The others can.
                 let kept = vault.file()?.keys;
                 let names = change.names.iter().filter(|name| kept.contains_key(*name));
-                let keys = names.map(open).collect::<Result<_, _>>()?;
+                Reply::Secrets(names.map(open).collect::<Result<_, _>>()?)
+            }
+            Order::PutBack => {
+                vault.unlock(person)?;
                 vault.forget_last_change()?;
-                Reply::Secrets(keys)
+                Reply::Done
             }
             Order::Import { old } => {
                 vault.create(person)?;

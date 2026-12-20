@@ -42,6 +42,8 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - A key set to `--as-it-is` goes to the program as the real value, and the program can keep it. Hushkey asks every time. `export` puts a key on the clipboard, and `undo` puts keys back into files, where other programs and backups can copy them.
 - Moving a key does not reach the copies made before. Replace it at the site it belongs to.
 - The helper has the real key in its memory while it works, and the window has the key you type and the recovery code it shows. Windows keeps other programs of yours out of both. It does not keep out an administrator, or a program that is part of Windows itself.
+- Every program you start has the same rights as you. One that takes control of a program inside a run counts as that program. One that changes `hushkey run` in memory as it starts can name another folder or program for that run. Windows gives an ordinary program no way to tell.
+- A yes for "This project" belongs to one version of a key. A program that puts the whole old `vault.json` back also brings back the old keys and the old yeses.
 - `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. Check a file you doubt with `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
 - With [Windows account protection alone](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), another program running as you can also open the vault.
 
@@ -49,7 +51,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 
 The vault and each "ask every time" key use separate Windows keys.
 An open vault serves every run until it locks. An "ask every time" key needs your PIN, face, or fingerprint for each request.
-Windows does not tie these keys to Hushkey. Another program that runs as you can ask Windows for the same approval in its own words. If you enter your PIN there, it can open the vault, and the prompt does not name the program. Without your PIN it gets nothing: on a test PC, silent requests, 1,213 tries during two real approvals, and PINs entered by code were all refused.
+Windows does not tie these keys to Hushkey. Another program that runs as you can ask Windows for the same approval in its own words. If you enter your PIN there, it can open the vault, and the prompt does not name the program. Without your PIN it gets nothing: on a test PC, silent requests and PINs entered by code were all refused, also while a real approval was open.
 Such a program can also delete the Windows key without asking. Then only the recovery code opens the vault.
 A recovery code is another way to open the vault. Keep it offline and away from the agent.
 It does not open "ask every time" keys. After a [PIN reset that deletes Windows Hello keys](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/pin-reset) or a move to a new PC, you may have to add those keys again.

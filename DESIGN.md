@@ -33,7 +33,7 @@ The vault's own key is protected by your Windows account. With Windows Hello it 
 
 ## The window
 
-The helper takes every name in the window from Windows: the program, its signer, its arguments, its folder. The program that asks supplies none of them. Arguments are cleaned of secrets and of characters that could change how the text looks.
+The helper asks Windows which program made the request, who signed it, and what its arguments are. The program that asks supplies none of them. The folder is the one `hushkey run` was started in. For a key that is handed over, the program is the one `hushkey run` is about to start, because nothing has asked yet. Arguments are cleaned of secrets and of characters that could change how the text looks.
 
 You allow by holding a button. Only input that Windows marks as coming from a real keyboard, mouse, or screen counts. A program cannot make it up.
 

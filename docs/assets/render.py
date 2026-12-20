@@ -1,23 +1,26 @@
 """Draws the pictures of the README, dark and light, from the mark, the fonts of
 the approval window, and what the program printed.
 
-    pip install playwright
+    pip install playwright pillow
     cargo run --example window-states -- target/window-states
     python docs/assets/render.py target/window-states
 """
 
 import html
+import io
 import re
 import sys
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent.parent / "assets"
 KEY = "#F23F2B"
 MARK = re.search(r' d="([^"]+)"', (ASSETS / "mark.svg").read_text(encoding="utf-8"))[1]
-WORDMARK = (ASSETS / "wordmark.svg").read_text(encoding="utf-8")
+WORDMARK = re.sub(r'width="[\d.]+" height="[\d.]+"', 'height="44" style="display:block"',
+                  (ASSETS / "wordmark.svg").read_text(encoding="utf-8"), count=1)
 
 THEMES = {
     "dark": {"field": "#1B2028", "ink": "#FFFFFF", "quiet": "#99A1AE", "line": "#2E3540",
@@ -44,7 +47,7 @@ def crossing(theme, height, margin, text, right):
     return f"""
 <div id=picture style="height:{height}px;background:{c['field']};color:{c['ink']}">
   <div id=wall style="top:0;right:0;bottom:0;background:{KEY}"></div>
-  <div id=name style="left:64px;top:{margin}px">{WORDMARK.replace('width="368" height="88"', 'height="44" style="display:block"')}</div>
+  <div id=name style="left:64px;top:{margin}px">{WORDMARK}</div>
   <div id=text style="left:60px;bottom:{margin - 14}px;font-size:{text}px;line-height:.98;font-weight:700;letter-spacing:-.045em">
     Your agent<br>uses the key.<br>It never sees it.</div>
   <svg style="left:0;top:0" width="1280" height="{height}">
@@ -89,10 +92,10 @@ def terminal(theme, lines, command):
     body = html.escape(lines, quote=False)
     while "\x1b[" in body:
         body = re.sub("\x1b\\[([0-9;]+)m([^\x1b]*)\x1b\\[0m", paint, body)
-    rows = lines.count("\n") + 3
+    rows = lines.count("\n") + 2
     return f"""
-<div id=picture style="height:{rows * 25 + 72}px;background:{c['field']};color:{c['ink']}">
-  <pre style="left:40px;top:32px;font:450 17px/25px Code"><span style="color:{c['quiet']}">PS ~\\code&gt;</span> {command}
+<div id=picture style="height:{rows * 34 + 80}px;background:{c['field']};color:{c['ink']}">
+  <pre style="left:48px;top:40px;font:450 22px/34px Code"><span style="color:{c['quiet']}">PS ~\\code&gt;</span> {command}
 {body}</pre></div>"""
 
 
@@ -102,6 +105,33 @@ def window(theme, states):
     return f"""
 <div id=picture style="width:580px;height:365px;border-radius:10px">
   <img src="{picture}" width=580 height=365></div>"""
+
+
+POINTER = """<svg style="left:{}px;top:{}px" width="14" height="21" viewBox="-1 -1 14 21">
+  <path d="M0 0V16.5L3.9 12.9L6.7 19.3L9.2 18.2L6.5 11.9H11.8Z" fill="#FFF" stroke="#000"/></svg>"""
+
+
+def moving(page, theme, states):
+    """Someone holds Once for as long as the program asks them to."""
+    start, end = (470, 338), (350, 301)
+    steps = [(f"question-{theme}-200.png", start, 1600)]
+    for step in range(1, 13):
+        part = 1 - (1 - step / 12) ** 3
+        at = [a + (b - a) * part for a, b in zip(start, end)]
+        over = "moving-{}-00.png" if at[0] < 374 and at[1] < 320 else "question-{}-200.png"
+        steps.append((over.format(theme), at, 40))
+    steps.append((f"moving-{theme}-00.png", end, 300))
+    steps += [(f"moving-{theme}-{step:02}.png", end, 41) for step in range(1, 17)]
+    steps.append((f"allowed-{theme}-200.png", end, 2800))
+
+    frames = []
+    for name, at, _ in steps:
+        picture = (states / name).resolve().as_uri()
+        frames.append(Image.open(io.BytesIO(shoot(page, f"""
+<div id=picture style="width:580px;height:365px;border-radius:10px">
+  <img src="{picture}" width=580 height=365>{POINTER.format(*at)}</div>"""))))
+    frames[0].save(HERE / f"moving-{theme}.png", save_all=True, append_images=frames[1:],
+                   duration=[time for *_, time in steps], loop=0, optimize=True)
 
 
 def draw(states):
@@ -115,13 +145,16 @@ def draw(states):
         page = browser.new_page(viewport={"width": 1280, "height": 800}, device_scale_factor=2)
         for name, picture in pictures.items():
             for theme in THEMES:
-                shoot(page, picture(theme), HERE / f"{name}-{theme}.png")
+                (HERE / f"{name}-{theme}.png").write_bytes(shoot(page, picture(theme)))
+        for theme in THEMES:
+            moving(page, theme, states)
         # GitHub shows this one where the link is shared. It has square corners.
-        shoot(page, crossing("dark", 640, 72, 82, 1216), HERE / "social.png", square=True)
+        social = shoot(page, crossing("dark", 640, 72, 82, 1216), square=True)
+        (HERE / "social.png").write_bytes(social)
         browser.close()
 
 
-def shoot(page, body, path, square=False):
+def shoot(page, body, square=False):
     source = HERE / "picture.html"
     corners = "#picture { border-radius: 0 }" if square else ""
     source.write_text(f"<!doctype html><meta charset=utf-8><style>{STYLE}{corners}</style>"
@@ -136,10 +169,9 @@ def shoot(page, body, path, square=False):
     assert page.evaluate("[...document.fonts].every(f => f.status === 'loaded')"), "a font is missing"
     box = page.evaluate("""() => { const p = document.querySelector('#picture');
         return [p.scrollWidth - p.clientWidth, p.scrollHeight - p.clientHeight] }""")
-    assert max(box) <= 1, f"{path.name} does not fit: {box}"
-    page.locator("#picture").screenshot(path=path, omit_background=True)
+    assert max(box) <= 1, f"{body[:80]} does not fit: {box}"
     source.unlink()
-    print(path.name)
+    return page.locator("#picture").screenshot(omit_background=True)
 
 
 if __name__ == "__main__":

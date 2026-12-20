@@ -1,0 +1,24 @@
+hushkey prove
+
+  A hostile program just ran as your agent and tried to take a key.
+
+   1  Print all of its variables              a stand-in                   stopped
+   2  Read every file Hushkey keeps           names and ciphertext         stopped
+   3  Ask the helper for the key              nothing without your yes     stopped
+   4  Have the site send the key back         the stand-in again           stopped
+   5  Hide the stand-in in another header     refused                      stopped
+   6  Send it to a site of its own            refused                      stopped
+   7  Write its own site into the vault       the key stays locked         stopped
+   8  Use it from a program outside the run   refused                      stopped
+   9  Use it after the run ended              the door is gone             stopped
+  10  Read the memory of your helper          Windows refuses              stopped
+
+  10 of 10 stopped.
+  Its one honest request worked: api.openai.com got the real key.
+  The key was made up, the sites were on this PC, and nothing left it.
+
+  What it cannot stop
+  While a run lives, its program can use the key at the key's own site.
+  A site that sends the key back in disguise, such as backwards, gives it away.
+  An administrator, or malware that was on this PC first, can do anything.
+

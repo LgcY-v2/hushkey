@@ -204,6 +204,22 @@ fn run(folder: &Path) -> Result<usize> {
             }
         }
     }
+    // A hold on Once, for the moving picture of the README.
+    let (sheet, mut f) = fixture("question");
+    f.hover = Some(Action::Once);
+    for step in 0..=16 {
+        f.pressed = (step > 0).then_some(Action::Once);
+        f.progress = step as f32 / 16.;
+        for (theme, light) in [("dark", false), ("light", true)] {
+            let s = ui::render(&g, &sheet, &f, light, 192)?;
+            save(
+                &wic,
+                &s,
+                &folder.join(format!("moving-{theme}-{step:02}.png")),
+            )?;
+            count += 1;
+        }
+    }
     Ok(count)
 }
 
