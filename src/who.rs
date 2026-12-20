@@ -521,12 +521,8 @@ mod tests {
         assert_eq!(signer(&std::env::current_exe().unwrap()), None);
         let notepad = system_folder().join("notepad.exe");
         assert!(signer(&notepad).unwrap().contains("Windows"));
-        let here = std::env::current_exe().unwrap();
-        let around = here.strip_prefix(r"C:\").map(|here| {
-            let up = system_folder().join(r"..\..");
-            up.join(here)
-        });
-        assert!(around.is_ok_and(|around| around.exists() && signer(&around).is_none()));
+        let around = system_folder().join(r"..\win.ini");
+        assert!(around.exists() && signer(&around).is_none());
         // The name alone makes nobody an agent.
         let folder = std::env::temp_dir().join(format!("hushkey-who-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
