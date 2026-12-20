@@ -1,4 +1,4 @@
-"""Prints the licenses of everything inside hushkey.exe: python .github/third-party.py"""
+"""Prints the licenses of what hushkey.exe is made of: python .github/third-party.py"""
 
 import json
 import subprocess
@@ -16,7 +16,7 @@ def cargo(words):
 
 
 def crates():
-    """Every crate that is built into the program, without those that only build or test it."""
+    """The crates inside the program and the macros that write parts of its code."""
     tree = cargo("tree --target x86_64-pc-windows-msvc --edges normal --prefix none --format {p}")
     inside = {tuple(line.split()[:2]) for line in tree.splitlines()}
     found = json.loads(cargo("metadata --format-version 1"))["packages"]

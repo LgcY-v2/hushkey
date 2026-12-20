@@ -1,8 +1,10 @@
 # Installs Hushkey for this Windows account. No administrator needed.
 #   irm https://github.com/LgcY-v2/hushkey/releases/latest/download/install.ps1 | iex
-# Remove it again:  hushkey lock, then delete ~\.hushkey\bin and its entry in your Path.
-# The vault stays in ~\.hushkey. Before you delete that folder too, repeat hushkey undo
-# until nothing is left to undo, and hushkey export every key you still need (hushkey list).
+# Remove it again:
+#   1. hushkey undo, until nothing is left to undo. It puts the keys back into your files.
+#   2. hushkey list, and hushkey export NAME for each key that you have nowhere else.
+#   3. hushkey lock, then delete ~\.hushkey, which also holds the vault, and the entry
+#      ~\.hushkey\bin in your Path.
 
 & {
     param([string]$From = 'https://github.com/LgcY-v2/hushkey/releases/latest/download')
@@ -25,8 +27,11 @@
     }
 
     # One that Windows blocks stops here, with the old version still in place.
-    $version = & $new --version
-    if ($LASTEXITCODE -ne 0) { throw 'The new version does not start on this PC. Nothing was changed.' }
+    $version = try { & $new --version } catch { Write-Host "  $_" }
+    if (-not $version) {
+        Remove-Item $new
+        throw 'The new version does not start on this PC. Nothing was changed.'
+    }
 
     # The old version's helper would answer the new version. A running program can
     # be renamed but not overwritten.
@@ -34,7 +39,10 @@
     if (Test-Path $exe) {
         # Behind "Locked." it names the programs that lose their connection.
         & $exe lock | Select-Object -Skip 1 | ForEach-Object { Write-Host "  $_" }
-        if ($LASTEXITCODE -ne 0) { Write-Host '  The old version still runs. Sign out of Windows once to end it.' }
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item $new
+            throw "The old version did not close, so nothing was changed. Sign out of Windows, sign in, and try again. If that does not help, delete $exe first."
+        }
         $old = Rename-Item $exe "hushkey.old$(Get-Random).exe" -PassThru
     }
     try { Rename-Item $new 'hushkey.exe' }
@@ -49,8 +57,9 @@
     if ($path.Split(';') -notcontains $bin) {
         $kind = if ($path) { $key.GetValueKind('Path') } else { 'ExpandString' }
         $key.SetValue('Path', ($path.TrimEnd(';') + ";$bin").TrimStart(';'), $kind)
-        # Any change through this call tells running programs to read the variables again.
-        [Environment]::SetEnvironmentVariable('HUSHKEY_INSTALL', $null, 'User')
+        # This call tells running programs to read the variables again, also when the
+        # variable that it deletes was never there.
+        [Environment]::SetEnvironmentVariable("HUSHKEY_$(New-Guid)", $null, 'User')
     }
     $key.Close()
     if ($env:Path.Split(';') -notcontains $bin) { $env:Path += ";$bin" }
