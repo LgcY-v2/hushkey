@@ -16,7 +16,7 @@ vars = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
 hosts = ["api.anthropic.com"]
 places = ["header:x-api-key", "bearer"]
 base = ["ANTHROPIC_BASE_URL", ""]
-keys = "https://console.anthropic.com/settings/keys"
+keys = "https://platform.claude.com/keys/api-keys"
 source = "https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_client.py"
 
 [[provider]]
