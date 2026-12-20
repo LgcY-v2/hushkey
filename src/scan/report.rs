@@ -347,12 +347,21 @@ pub(super) fn print_moved(moved: &Moved, before: &Scan, after: &Scan) {
         }
         println!();
     }
-    if !moved.skipped.is_empty() && !after.keys().is_empty() {
+    let stay = after.keys().len();
+    if !moved.skipped.is_empty() && stay > 0 {
         println!(
             "  To move the rest, run {} again.\n",
             strong("hushkey scan")
         );
     } else if moved.unfinished.is_empty() {
+        if stay > 0 {
+            println!(
+                "  {} {}. {} says where, and why.\n",
+                careful("Still in plain text:"),
+                count(stay, "key", "keys"),
+                strong("hushkey scan")
+            );
+        }
         println!(
             "  From now on, put hushkey run in front of your agent and of anything else that\n  \
              needs a key, such as:  {}\n",

@@ -2186,6 +2186,9 @@ fn undo_writes_a_key_only_where_the_move_took_one() {
                         >= then
                 };
                 let is_back = undone.contains("Abcdef123");
+                if are_all_there && now.len() == last && !stay.is_empty() {
+                    wrong.push(format!("doubt without a reason, in\n{text}"));
+                }
                 for ((at, line), undone) in now.iter().zip(undone.lines()) {
                     let is_earlier = looks_like(line, &after[..last]);
                     let is_ours = looks_like(line, &after[last..])
