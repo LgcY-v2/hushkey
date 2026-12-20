@@ -27,7 +27,7 @@ The helper loads only libraries that Microsoft signed, writes no crash dumps, an
 
 ## The vault
 
-`~\.hushkey\vault.json` holds names, sites, and rules in plain text, and each key encrypted with AES-256-GCM. A key is bound to its name, its sites, and its rules. Change any of them in the file and the key no longer opens.
+`~\.hushkey\vault.json` holds names, sites, and rules in plain text, and each key encrypted with ChaCha20-Poly1305. A key is bound to its name, its sites, and its rules. Change any of them in the file and the key no longer opens.
 
 The vault's own key is protected by your Windows account. With Windows Hello it is also wrapped by a key that Windows opens only after your PIN, face, or fingerprint. Without Hello, a program that runs as you can open the vault file itself, and `hushkey prove` says so.
 

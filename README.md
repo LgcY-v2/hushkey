@@ -95,7 +95,7 @@ Anything you can start from a terminal. Your `.env` files and settings keep nami
 | PowerShell | Through the address in `OPENAI_BASE_URL` and its like. It trusts no certificate that only one program knows |
 | Programs that bring their own certificates | Through that address too, if they let you set one |
 
-`cargo test` runs each of these tools against a made-up site. 28 services are known by name, so their keys need no setup. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`.
+`cargo test` runs each of these tools against a made-up site. 28 services are known by name, so their keys need no setup. For any other, name the site once: `hushkey add MY_KEY --site api.example.com`. To teach it one for everybody, add [a block to `providers.toml`](CONTRIBUTING.md).
 
 ## Which one should you use?
 
