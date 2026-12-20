@@ -1929,6 +1929,13 @@ fn undo_of_a_changed_file_gives_each_field_its_own() {
                 .to_owned(),
             "DB_PASSWORD=Abcdef123 # new\nDB_PASSWORD=hushkey:DB_PASSWORD # kept\n".to_owned(),
         ),
+        // One earlier line is gone and another one has a note. The new one stands.
+        (
+            ENV,
+            "OLD=hushkey:DB_PASSWORD\nALIAS=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\n",
+            "OLD=hushkey:DB_PASSWORD # new\nDB_PASSWORD=hushkey:DB_PASSWORD\n".to_owned(),
+            "OLD=hushkey:DB_PASSWORD # new\nDB_PASSWORD=Abcdef123\n".to_owned(),
+        ),
         // A user with our name.
         (
             ENV,
@@ -2079,8 +2086,17 @@ fn a_backup_keeps_its_names_and_says_what_stays() {
     ];
     for fields in [fields.join(","), [&*fields[1], &*fields[0]].join(",")] {
         let (found, now) = run(&env(&fields));
-        assert_eq!((found.places[0].found.len(), now), (2, env(&fields)));
+        assert_eq!((found.places[0].rows().len(), now), (2, env(&fields)));
     }
+
+    // The name of a project stays, and its history does not.
+    let project = |value: &str| {
+        let history = format!(r#""Abcdef123":{{"history":["{value}"]}}"#);
+        let projects = format!(r#""C:/Abcdef123":{{{history}}}"#);
+        format!(r#"{{"env":{{"DB_PASSWORD":"{value}"}},"projects":{{{projects}}}}}"#)
+    };
+    let (_, now) = run(&project("Abcdef123"));
+    assert_eq!(now, project("hushkey:DB_PASSWORD"));
 
     // Short, all digits, or the same word in another place.
     for password in ["Abc123", "12345678"] {
@@ -2198,10 +2214,46 @@ fn undo_names_a_reference_that_it_cannot_tell_apart() {
     let (_fake, mut safe, path, _) = moved(ENV, old);
     let left = format!("DB_PASSWORD={reference} # moved\nRENAMED={reference} # kept\n");
     std::fs::write(&path, &left).unwrap();
-    let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
-    assert_eq!(undone.stay.len(), 1);
+    assert!(undo(&mut safe, |_| ()).unwrap().unwrap().stay.is_empty());
     let restored = format!("DB_PASSWORD=Abcdef123 # moved\nRENAMED={reference} # kept\n");
     assert_eq!(read(&path), restored);
+
+    // A line that is gone says nothing about another key.
+    let old = "OLD=hushkey:DB_PASSWORD\nDB_PASSWORD=Abcdef123\nOTHER_PASSWORD=Other12345\n";
+    let (_fake, mut safe, path, now) = moved(ENV, old);
+    let edited = |text: &str| {
+        text.replace("OTHER_PASSWORD=", "RENAMED=")
+            .split_off(now.find('\n').unwrap())
+    };
+    std::fs::write(&path, edited(&now)).unwrap();
+    assert!(undo(&mut safe, |_| ()).unwrap().unwrap().stay.is_empty());
+    assert_eq!(read(&path), edited(old));
+}
+
+/// Two that have each other's names now, and one that has the name of a third.
+#[test]
+fn undo_does_not_go_by_names() {
+    let json = r#"{"projects":{"old":{"mcpServers":{"x":{"env":{"DB_PASSWORD":"old=hushkey:DB_PASSWORD"}}}},"active":{"mcpServers":{"x":{"env":{"DB_PASSWORD":"Abcdef123"}}}}}}"#;
+    let toml = "[mcp_servers.old.env]\nDB_PASSWORD=\"hushkey:DB_PASSWORD\" # kept\n\
+                [mcp_servers.active.env]\nDB_PASSWORD=\"Abcdef123\" # moved\n";
+    let env = "OLD=hushkey:DB_PASSWORD # kept\nDB_PASSWORD=Abcdef123 # moved\n";
+    for (file, text, old, new, other) in [
+        (ENV, env, "OLD=", "DB_PASSWORD=", "NEW="),
+        (JSON, json, "\"old\":", "\"active\":", "\"archive\":"),
+        (".codex/config.toml", toml, ".old.", ".active.", ".archive."),
+    ] {
+        for is_swapped in [false, true] {
+            let (_fake, mut safe, path, now) = moved(file, text);
+            let edited = now.replace(old, other).replace(new, old);
+            let edited = match is_swapped {
+                true => edited.replace(other, new),
+                false => edited,
+            };
+            std::fs::write(&path, &edited).unwrap();
+            let undone = undo(&mut safe, |_| ()).unwrap().unwrap();
+            assert_eq!((read(&path), undone.stay.len()), (edited, 1));
+        }
+    }
 }
 
 /// Every way to drop, comment out, rename, annotate, and turn around the lines of some
@@ -2261,27 +2313,21 @@ fn undo_writes_a_key_only_where_the_move_took_one() {
                     (1..=then).contains(&count(line))
                 };
                 let are_all_there = after[..last].iter().all(|line| looks_like(line, &after));
-                let name = |line: &str| line.split('=').next().unwrap().to_owned();
-                // Two that have each other's names cannot be told from two new notes.
-                let mut names = after.iter().map(|old| {
-                    let then = after.iter().filter(|line| name(line) == name(old));
-                    let now = now.iter().filter(|(_, line)| name(line) == name(old));
-                    (then.count(), now.count())
-                });
-                let has_names = names.all(|(then, now)| then <= now);
-                let is_back = undone.contains("Abcdef123");
+                // A line that stands as the move wrote it got the key, so none is missing.
+                let is_back = now.iter().any(|(_, line)| looks_like(line, &after[last..]));
                 if are_all_there && now.len() == last && !stay.is_empty() {
                     wrong.push(format!("doubt without a reason, in\n{text}"));
                 }
                 for ((at, line), undone) in now.iter().zip(undone.lines()) {
                     let is_earlier = looks_like(line, &after[..last]);
-                    let is_ours = looks_like(line, &after[last..])
-                        || are_all_there && !is_earlier
-                        || has_names;
+                    let is_ours = looks_like(line, &after[last..]) || are_all_there && !is_earlier;
                     if *at != last && !is_ours && line != undone {
                         wrong.push(format!("a key in {line}, in\n{text}"));
                     }
-                    let is_told = line != undone || !stay.is_empty() || is_back || is_earlier;
+                    if looks_like(line, &after[last..]) && !is_earlier {
+                        assert_eq!(undone, line.replace("hushkey:DB_PASSWORD", "Abcdef123"));
+                    }
+                    let is_told = line != undone || !stay.is_empty() || is_earlier || is_back;
                     if *at == last && !is_told {
                         wrong.push(format!("not a word about {line}, in\n{text}"));
                     }

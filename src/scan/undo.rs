@@ -43,19 +43,16 @@ pub struct ChangedFile {
 struct Reference {
     key: String,
     field: String,
-    /// The fingerprint of the line.
+    /// The fingerprint of the line. In JSON, where a program can write the file anew in
+    /// another layout, it is the one of the value.
     line: String,
     /// Which one of those that are the same up to here.
     n: usize,
 }
 
 impl Reference {
-    fn is_in_field_of(&self, other: &Self) -> bool {
-        self.key == other.key && self.field == other.field
-    }
-
     fn is_in_line_of(&self, other: &Self) -> bool {
-        self.is_in_field_of(other) && self.line == other.line
+        self.key == other.key && self.field == other.field && self.line == other.line
     }
 }
 
@@ -178,7 +175,13 @@ impl ChangedFile {
             let mut all = references(&slot.value);
             all.retain(|(name, _)| self.names.contains_key(*name));
             let number = |(name, at): (&str, Range<usize>)| {
-                let line = line(text, &slot.place(text, &at).unwrap_or(slot.at.clone()));
+                let line = match self.source {
+                    Source::File {
+                        format: Format::Json,
+                        ..
+                    } => slot.at.clone(),
+                    _ => line(text, &slot.place(text, &at).unwrap_or(slot.at.clone())),
+                };
                 let known = lines.entry((line.start, line.end));
                 let line = known.or_insert_with(|| fingerprint(&text[line]));
                 let mut reference = Reference {
@@ -199,27 +202,29 @@ impl ChangedFile {
 
     /// Who wrote each reference that stands in the file now. `all` are all of them.
     ///
-    /// Lines that stand as the move left them come first. A name says whose a changed
-    /// line is only while no name is missing, because a missing one can be any of them.
+    /// Lines that stand as the move left them come first. What is missing says whose a
+    /// changed line is. Its name does not, because two lines can have changed names.
     fn whose<'a>(&'a self, all: &'a [&Reference]) -> impl Fn(&Reference) -> Whose + 'a {
-        type Same = fn(&Reference, &Reference) -> bool;
-        let count = move |one: &Reference, is_same: Same| {
-            let before = self.earlier.iter().filter(|other| is_same(other, one));
-            let written = self.ours.iter().filter(|other| is_same(other, one));
-            let now = all.iter().filter(|other| is_same(other, one));
-            (before.count(), written.count(), now.count())
+        let count = move |one: &Reference| {
+            let is_same = |other: &&Reference| other.is_in_line_of(one);
+            let now = all.iter().filter(|other| other.is_in_line_of(one));
+            (
+                self.earlier.iter().filter(is_same).count(),
+                self.ours.iter().filter(is_same).count(),
+                now.count(),
+            )
         };
-        let has_all = |known: &BTreeSet<Reference>, is_same| {
-            known.iter().all(|one| {
-                let (before, written, now) = count(one, is_same);
-                before + written <= now
-            })
+        let keys_missing = |known: &'a BTreeSet<Reference>| -> BTreeSet<&'a str> {
+            let is_missing = |one: &&Reference| {
+                let (before, written, now) = count(one);
+                now < before + written
+            };
+            let missing = known.iter().filter(is_missing);
+            missing.map(|one| one.key.as_str()).collect()
         };
-        let has_earlier = has_all(&self.earlier, Reference::is_in_line_of);
-        let has_ours = has_all(&self.ours, Reference::is_in_line_of);
-        let has_names = has_all(&self.earlier, Reference::is_in_field_of)
-            && has_all(&self.ours, Reference::is_in_field_of);
-        move |this| match count(this, Reference::is_in_line_of) {
+        let earlier = keys_missing(&self.earlier);
+        let ours = keys_missing(&self.ours);
+        move |this| match count(this) {
             (before, written, now) if now == before + written => {
                 match self.earlier.contains(this) {
                     true => Whose::Earlier,
@@ -230,12 +235,9 @@ impl ChangedFile {
             (0, written, now) if now < written => Whose::Ours,
             // Lines that are the same. With one more or less, nothing says which is which.
             (1.., ..) => Whose::Unclear,
-            _ if has_earlier => Whose::Ours,
-            _ => match count(this, Reference::is_in_field_of) {
-                (0, ..) if has_names => Whose::Ours,
-                (1.., 0, _) if has_names || has_ours => Whose::Earlier,
-                _ => Whose::Unclear,
-            },
+            _ if !earlier.contains(&*this.key) => Whose::Ours,
+            (_, 0, _) if !ours.contains(&*this.key) => Whose::Earlier,
+            _ => Whose::Unclear,
         }
     }
 

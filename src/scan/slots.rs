@@ -124,6 +124,8 @@ pub struct Reading {
     /// Assignments that are commented out. No program reads them, an agent can.
     pub notes: Vec<Slot>,
     pub servers: Vec<Server>,
+    /// Where each text of a JSON file stands, and no name of a field.
+    pub texts: Vec<Range<usize>>,
 }
 
 impl Reading {
@@ -359,6 +361,9 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
     let text = spaces.as_str();
     let parsed = jsonc_parser::parse_to_ast(text, &Default::default(), &Default::default())?;
     let mut reading = Reading::default();
+    if let Some(value) = &parsed.value {
+        json_texts(value, &mut reading.texts);
+    }
     if let Some(Json::Object(root)) = &parsed.value {
         only_once(root, &["env"])?;
         if let Some(env) = root.get_object("env") {
@@ -370,6 +375,23 @@ pub fn json(text: &str) -> Result<Reading, Fail> {
         json_servers(text, root, &mut Vec::new(), &mut reading)?;
     }
     Ok(reading)
+}
+
+fn json_texts(value: &Json, texts: &mut Vec<Range<usize>>) {
+    match value {
+        Json::Object(object) => {
+            for property in &object.properties {
+                json_texts(&property.value, texts);
+            }
+        }
+        Json::Array(array) => {
+            for element in &array.elements {
+                json_texts(element, texts);
+            }
+        }
+        Json::StringLit(text) => texts.push(text.range.start + 1..text.range.end - 1),
+        _ => {}
+    }
 }
 
 /// Programs take the last of two fields with one name, and a key in the first would

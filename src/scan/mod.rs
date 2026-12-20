@@ -133,15 +133,16 @@ impl Place {
         let found = self.found.iter().map(|found| found.at.clone());
         let references = references(text).into_iter().map(|(_, at)| at);
         let taken: Vec<_> = found.chain(references).collect();
-        // A password can be the same word as the name of a field.
-        let is_name = |at: &Range<usize>| {
-            let rest = text[at.end..].strip_prefix('"').map(str::trim_start);
-            text[..at.start].ends_with('"') && rest.is_some_and(|rest| rest.starts_with(':'))
+        // A password can be a word in the name of a field, such as the path of a project.
+        let texts = &self.reading.texts;
+        let is_in_text = |at: &Range<usize>| {
+            let next = texts.partition_point(|text| text.end < at.end);
+            texts.get(next).is_some_and(|text| text.start <= at.start)
         };
         let mut copies = Vec::new();
         for (secret, first) in known {
             let secret = Spelling::WholeFile.spell(secret);
-            let all = whole(text, &secret).filter(|at| !is_name(at) && is_free(at, &taken));
+            let all = whole(text, &secret).filter(|at| is_in_text(at) && is_free(at, &taken));
             copies.extend(all.map(|at| Found {
                 shown: first.name.clone(),
                 name: first.name.clone(),
@@ -183,7 +184,7 @@ pub struct Found {
     pub name: String,
     pub secret: Zeroizing<String>,
     pub kind: Kind,
-    /// Where the value begins that it was found in. A backup counts as one value.
+    /// Where the value begins that it was found in. Copies in a backup count as one.
     row: usize,
     at: Range<usize>,
     spelling: Spelling,
@@ -636,15 +637,25 @@ impl Scan {
             Place::new(Group::Agents, label, source, text.clone(), reading)
         };
         let mut settings = Scan::default();
-        match slots::json(&text) {
-            Ok(reading) => settings.place(new(reading), Some("Claude Code"), &[]),
-            Err(error) => self.unread.push((path, cannot_read(error))),
-        }
-        let mut place = new(Reading::default());
+        let texts = match slots::json(&text) {
+            Ok(reading) => {
+                let texts = reading.texts.clone();
+                settings.place(new(reading), Some("Claude Code"), &[]);
+                texts
+            }
+            Err(error) => {
+                self.unread.push((path, cannot_read(error)));
+                std::iter::once(0..text.len()).collect()
+            }
+        };
+        let mut place = new(Reading {
+            texts,
+            ..Reading::default()
+        });
         place.found = settings.places.into_iter().flat_map(|p| p.found).collect();
         for found in &mut place.found {
             // Nothing starts from a backup, so nothing goes in front of its servers.
-            (found.row, found.server) = (0, None);
+            found.server = None;
         }
         self.places.push(place);
     }
