@@ -80,6 +80,7 @@ It ends with code 1 if anything gets through. It runs on every change to this re
 - **Use at the right site.** While a run lives, the agent can do with a key what the key allows, at that key's site. `--read-only` limits a key to GET and HEAD.
 - **Passwords that programs need themselves.** A database password cannot be swapped on the way. Hushkey keeps it out of your files, and the program gets the real one after you approve the run. `hushkey list` marks these.
 - **A site that sends your key back in disguise,** such as written backwards. As it is, Hushkey hides it in replies.
+- **A fake Hushkey.** An agent can write to your user folder, so it could put another program in the place of `hushkey.exe` and wait for you to start it. Let your agent ask before it writes outside the project.
 - **Administrators,** and malware that was on your PC first.
 - **Copies from before.** Old chats, backups, and Git history keep what they have. After a move, `scan` links to the page where you can replace each key.
 

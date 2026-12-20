@@ -10,9 +10,9 @@ One program, `hushkey.exe`, plays three parts. Each runs as its own process.
 
 ## Why the helper is started by Windows
 
-Windows gives the program that starts another one full rights over it. If your terminal started the helper, anything in your terminal could read the keys out of its memory. So the command asks Windows Management (WMI) to start it, and it is born with an access list that lets Windows do everything and you only see it, wait for it, and end it. No other program of your account can read its memory, copy its handles, start a thread in it, or change that list.
+Windows gives the program that starts another one full rights over it. If your terminal started the helper, anything in your terminal could read the keys out of its memory. So the command asks Windows Management (WMI) to start it, in two steps: a first process that nobody can open starts the helper, suspended, gives it a token it can work with, and only then lets it run. The helper is born with an access list that lets Windows do everything and you only see it, wait for it, and end it. No other program of your account can read its memory, copy its handles, start a thread in it, or change that list.
 
-Closing a process after it has started leaves a gap. A watcher that looked for new processes got in every time. The helper is closed before its first instruction.
+Closing a process after it has started leaves a gap. A watcher that looked for new processes got in every time. The helper is closed before its first instruction, and so is the window it opens. `cargo test` starts both while a hostile program tries to open every new process.
 
 The helper loads only libraries that Microsoft signed, writes no crash dumps, and ends if it panics.
 

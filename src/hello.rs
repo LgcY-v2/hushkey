@@ -8,12 +8,13 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::io::{self, Write};
-use std::ptr::{from_ref, null, null_mut};
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, LocalFree, NTE_BAD_KEYSET, NTE_SILENT_CONTEXT, NTE_USER_CANCELLED,
+            CloseHandle, LocalFree, NTE_BAD_KEYSET, NTE_NO_KEY, NTE_SILENT_CONTEXT,
+            NTE_USER_CANCELLED,
         },
         Networking::WindowsWebServices::WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable,
         Security::{
@@ -172,8 +173,8 @@ impl Handle {
 
     fn open(&self, name: &[u16]) -> std::result::Result<Self, i32> {
         let mut key = Self(0);
-        let code =
-            unsafe { NCryptOpenKey(self.0, &mut key.0, name.as_ptr(), 0, NCRYPT_SILENT_FLAG) };
+        // A handle opened silently can never ask, so silence is chosen per call.
+        let code = unsafe { NCryptOpenKey(self.0, &mut key.0, name.as_ptr(), 0, 0) };
         if code == 0 { Ok(key) } else { Err(code) }
     }
 
@@ -249,7 +250,7 @@ impl Handle {
     fn delete(mut self, provider: &Handle, name: &[u16]) -> Result<()> {
         if unsafe { NCryptDeleteKey(self.0, 0) } == 0 {
             self.0 = 0; // A successful delete consumes the handle.
-            if matches!(provider.open(name), Err(NTE_BAD_KEYSET)) {
+            if matches!(provider.open(name), Err(NTE_NO_KEY | NTE_BAD_KEYSET)) {
                 return Ok(());
             }
         }
@@ -298,11 +299,11 @@ impl Handle {
                 self.0,
                 data.as_ptr(),
                 BYTES as u32,
-                from_ref(&oaep()).cast(),
+                null(),
                 out.as_mut_ptr(),
                 BYTES as u32,
                 &mut len,
-                NCRYPT_PAD_OAEP_FLAG | flags,
+                NCRYPT_PAD_PKCS1_FLAG | flags,
             )
         };
         if code == 0 { Ok((out, len)) } else { Err(code) }
@@ -356,14 +357,8 @@ impl Drop for PublicKey {
     }
 }
 
-fn oaep() -> BCRYPT_OAEP_PADDING_INFO {
-    BCRYPT_OAEP_PADDING_INFO {
-        pszAlgId: BCRYPT_SHA256_ALGORITHM,
-        pbLabel: null_mut(),
-        cbLabel: 0,
-    }
-}
-
+// Windows Hello refuses OAEP. A padding oracle needs thousands of openings, and each
+// one here needs the person's approval.
 pub fn wrap(key: &PublicKey, secret: &[u8; 32]) -> Result<Vec<u8>> {
     let mut wrapped = vec![0; BYTES];
     let mut len = 0;
@@ -372,13 +367,13 @@ pub fn wrap(key: &PublicKey, secret: &[u8; 32]) -> Result<Vec<u8>> {
             key.0,
             secret.as_ptr(),
             secret.len() as u32,
-            from_ref(&oaep()).cast(),
+            null(),
             null_mut(),
             0,
             wrapped.as_mut_ptr(),
             BYTES as u32,
             &mut len,
-            BCRYPT_PAD_OAEP,
+            BCRYPT_PAD_PKCS1,
         )
     })?;
     if len as usize != BYTES {
@@ -507,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_oaep_round_trip() -> Result<()> {
+    fn windows_round_trip() -> Result<()> {
         let key = disposable()?;
         let public = key.public()?;
         let sample = random()?;
@@ -520,7 +515,10 @@ mod tests {
             .map_err(|code| failure("decrypt the test value", code))?;
         assert_eq!(len, 32);
         assert!(plain[..32] == sample[..]);
-        assert!(disposable()?.decrypt(data, NCRYPT_SILENT_FLAG).is_err());
+        // Another key may fail or return noise, but never the value.
+        assert!(
+            !matches!(disposable()?.decrypt(data, NCRYPT_SILENT_FLAG), Ok((plain, 32)) if plain[..32] == sample[..])
+        );
         Ok(())
     }
 

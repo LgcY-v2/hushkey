@@ -351,7 +351,8 @@ mod tests {
 
     #[test]
     fn wraps_and_unwraps_a_server_without_a_trace() {
-        let files: [(&str, fn(&str) -> Result<Reading, Fail>); 5] = [
+        type Read = fn(&str) -> Result<Reading, Fail>;
+        let files: [(&str, Read); 5] = [
             (
                 r#"{ "mcpServers": { "a": { "command": "npx", "args": ["-y", "x"] } } }"#,
                 json,

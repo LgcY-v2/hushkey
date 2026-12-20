@@ -20,7 +20,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 | `swaps_only_for_its_host_and_place` | The Helper swaps a bearer token in the allowed header at the allowed host. |
 | `basic_password_is_swapped_and_both_forms_are_hidden` | The Helper also tracks the encoded Basic credential for replacement. |
 | `hides_the_key_at_every_split` | A literal key split across reply chunks becomes a stand-in. |
-| `windows_oaep_round_trip` | Windows can wrap a test value and open it with the matching RSA key. |
+| `windows_round_trip` | Windows can wrap a test value and open it with the matching RSA key. |
 | `software_is_not_passport` | The Microsoft software key provider fails the Passport identity check. |
 | `every_policy_is_required` | A missing or changed key policy stops the check. |
 | `silent_unlock_disqualifies_provider` | A Windows key that opens silently fails the presence check. |
@@ -36,6 +36,7 @@ Run `cargo test` on Windows. The following checks use fake keys.
 - Handover gives the program the real value for it to keep. This always requires a new decision. Export puts it on the clipboard. Undo may restore it to a file. Other programs, history, and backups may retain copies.
 - Moving an old key cannot recall copies. Rotate it at the provider.
 - The Helper uses plaintext in memory. The window handles keys you enter and can show a recovery code. An administrator or a program that can read or control the Helper, approval window, or Windows session is outside this protection.
+- `hushkey.exe` is in your user folder, where every program that runs as you can write. One that replaces the file, or puts another `hushkey` earlier in your `PATH`, controls what you start next. Hushkey cannot tell that its own file was swapped. Check a file you doubt with `gh attestation verify hushkey.exe --repo LgcY-v2/hushkey`.
 - With [Windows account protection alone](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), another program running as you can also open the vault.
 
 ## Windows Hello, by design
