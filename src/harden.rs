@@ -297,11 +297,10 @@ pub struct Together(HANDLE);
 
 impl Together {
     /// Puts this process in a job, so children join it before they can run.
-    /// The helper opens the job by its name to see who belongs to the run.
-    pub fn new(name: &str) -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         // SAFETY: the handle is ours until the process ends.
         unsafe {
-            let job = CreateJobObjectW(null(), wide(name.as_ref()).as_ptr());
+            let job = CreateJobObjectW(null(), null());
             if job.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -310,6 +309,12 @@ impl Together {
             check(AssignProcessToJobObject(job, GetCurrentProcess()))?;
             Ok(this)
         }
+    }
+
+    /// The number of the job's handle. The helper copies the handle to see who
+    /// belongs to the run.
+    pub fn number(&self) -> u64 {
+        self.0 as usize as u64
     }
 
     /// The command ended normally: background programs may stay, without a key.

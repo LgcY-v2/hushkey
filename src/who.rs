@@ -14,7 +14,8 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+    DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
@@ -32,10 +33,10 @@ use windows_sys::Win32::Security::WinTrust::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW};
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 use crate::ask::file_name;
@@ -114,12 +115,26 @@ impl Process {
 pub struct Job(OwnedHandle);
 
 impl Job {
-    pub fn open(name: &str) -> Option<Self> {
+    /// Copies the handle that `owner` holds under this number. The helper is so
+    /// closed that Windows lets it open no job by name.
+    pub fn of(owner: u32, number: u64) -> Option<Self> {
         const JOB_OBJECT_QUERY: u32 = 4;
-        // SAFETY: the name ends with a zero, and the handle is checked and owned.
+        let mut copy = null_mut();
+        // SAFETY: both handles are checked and then owned. A number that is no
+        // job gives a handle that `has` finds nobody in.
         unsafe {
-            let handle = OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name.as_ref()).as_ptr());
-            (!handle.is_null()).then(|| Self(OwnedHandle::from_raw_handle(handle)))
+            let owner = OpenProcess(PROCESS_DUP_HANDLE, 0, owner);
+            let owner = (!owner.is_null()).then(|| OwnedHandle::from_raw_handle(owner))?;
+            let copied = DuplicateHandle(
+                owner.as_raw_handle(),
+                number as usize as HANDLE,
+                GetCurrentProcess(),
+                &mut copy,
+                JOB_OBJECT_QUERY,
+                0,
+                0,
+            );
+            (copied != 0).then(|| Self(OwnedHandle::from_raw_handle(copy)))
         }
     }
 

@@ -10,7 +10,7 @@ use crate::harden::{Together, leave_ctrl_c_to_command};
 use crate::helper::{Order, Reply, send};
 use crate::session::{Opened, RunOrder};
 use crate::swap::{names_in, replace_names};
-use crate::vault::{Fail, random_text};
+use crate::vault::Fail;
 
 /// What was left after the command.
 pub struct Ended {
@@ -63,15 +63,14 @@ pub fn run(
     let mut plan = Plan::new(&folder, args, std::env::vars());
     plan.leave_sign_in(name, with);
 
-    let job = format!("Local\\hushkey-{}", random_text(26)?);
-    let together = Together::new(&job)?;
+    let together = Together::new()?;
     let order = RunOrder {
         names: plan.names.iter().chain(with).cloned().collect(),
         signs_in: plan.signs_in.iter().cloned().collect(),
         program: program.clone(),
         arguments: args.join(" "),
         folder: project(&folder).display().to_string(),
-        job,
+        job: together.number(),
     };
     let (reply, mut helper) = send(pipe, Order::Run(order))?;
     let opened = match reply {
@@ -339,6 +338,7 @@ pub fn find(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::random_text;
 
     struct Project(PathBuf);
 
