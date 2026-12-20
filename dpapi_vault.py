@@ -17,10 +17,13 @@ import getpass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from typing import BinaryIO
 
 UTC = timezone.utc
 KEY_RE_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-.")
@@ -28,6 +31,8 @@ DEFAULT_ENTROPY = b"win-dpapi-agent-vault-v1"
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 LOCK_TIMEOUT_SECONDS = 5.0
 MAX_SECRET_LENGTH = 4096
+MIN_MASKED_LENGTH = 8
+MASK = b"[hidden by dpapi-vault]"
 
 _WIN32_DLLS: tuple[ctypes.WinDLL, ctypes.WinDLL] | None = None
 
@@ -330,10 +335,102 @@ class AgentVault:
         }
 
 
+def _find_program(name: str, env: dict[str, str]) -> str:
+    """Resolve a command the way a shell does, so `npx` finds `npx.cmd`.
+
+    A bare name is looked up on PATH only. Searching the working directory too
+    would let a cloned repository plant its own `npx.cmd` and receive the secret.
+    """
+    if os.name != "nt":
+        return name
+    extensions = [ext for ext in env.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+    has_extension = name.lower().endswith(tuple(ext.lower() for ext in extensions))
+    candidates = [name] if has_extension else [name + ext for ext in extensions]
+    if os.path.dirname(name):
+        folders = [""]
+    else:
+        folders = [folder for folder in env.get("PATH", "").split(os.pathsep) if os.path.isabs(folder)]
+    for folder in folders:
+        for candidate in candidates:
+            path = os.path.abspath(os.path.join(folder, candidate))
+            if os.path.isfile(path):
+                return path
+    raise VaultError(f"command not found: '{name}'")
+
+
+def _quote_batch_arg(arg: str) -> str:
+    """Quote one argument for a .cmd or .bat file so cmd.exe cannot run any part of it."""
+    if any(ch in arg for ch in "\r\n\0"):
+        raise VaultError("arguments for a .cmd or .bat command cannot contain line breaks")
+    quoted = []
+    backslashes = 0
+    for ch in arg:
+        if ch == '"':
+            quoted.append("\\" * backslashes + '"')
+        elif ch == "%":
+            # %cd:~,% expands to nothing, which keeps cmd.exe from expanding %NAME%.
+            quoted.append("%%cd:~,")
+        quoted.append(ch)
+        backslashes = backslashes + 1 if ch == "\\" else 0
+    return '"' + "".join(quoted) + "\\" * backslashes + '"'
+
+
+def _launch_line(command: list[str], env: dict[str, str]) -> list[str] | str:
+    program = _find_program(command[0], env)
+    if os.name != "nt" or not program.lower().endswith((".cmd", ".bat")):
+        return [program, *command[1:]]
+    cmd_exe = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    line = " ".join(_quote_batch_arg(part) for part in [program, *command[1:]])
+    return f'"{cmd_exe}" /d /e:ON /v:OFF /c "{line}"'
+
+
+def _relay_masked(source: BinaryIO, target: BinaryIO, secrets: list[bytes]) -> None:
+    """Copy a stream as it arrives, replacing each secret even when it spans two reads."""
+    pattern = re.compile(b"|".join(re.escape(secret) for secret in secrets))
+    pending = b""
+    # A reader that closed early raises OSError, EINVAL on Windows. Closing the source then tells
+    # the child, as a direct pipe would.
+    with source, contextlib.suppress(OSError):
+        while chunk := os.read(source.fileno(), 65536):
+            pending += chunk
+            partial = (size for secret in secrets for size in range(1, len(secret)) if pending.endswith(secret[:size]))
+            ready = len(pending) - max(partial, default=0)
+            for match in pattern.finditer(pending):
+                if match.end() > ready:
+                    ready = min(ready, match.start())
+                    break
+            target.write(pattern.sub(MASK, pending[:ready]))
+            target.flush()
+            pending = pending[ready:]
+        target.write(pattern.sub(MASK, pending))
+        target.flush()
+
+
+def _run_masked(launch: list[str] | str, env: dict[str, str], secrets: list[bytes]) -> int:
+    """Run the child. Output that something captures is masked, and a person's own terminal stays untouched."""
+    captured = {
+        name: stream.buffer
+        for name, stream in (("stdout", sys.stdout), ("stderr", sys.stderr))
+        if secrets and hasattr(stream, "buffer") and not stream.isatty()
+    }
+    proc = subprocess.Popen(launch, env=env, **{name: subprocess.PIPE for name in captured})
+    relays = [
+        threading.Thread(target=_relay_masked, args=(getattr(proc, name), target, secrets))
+        for name, target in captured.items()
+    ]
+    for relay in relays:
+        relay.start()
+    for relay in relays:
+        relay.join()
+    return proc.wait()
+
+
 def _cmd_exec(vault: AgentVault, mappings: list[str], command: list[str]) -> int:
     if not command:
         raise VaultError("provide a command after '--'")
     env = os.environ.copy()
+    launch = _launch_line(command, env)
+    secrets = []
     for pair in mappings:
         if "=" not in pair:
             raise VaultError(f"invalid --env mapping '{pair}', expected ENV_VAR=key_id")
@@ -345,11 +442,12 @@ def _cmd_exec(vault: AgentVault, mappings: list[str], command: list[str]) -> int
         if val is None:
             raise VaultError(f"secret '{key_id}' is not configured in vault")
         env[clean_var] = val
+        if len(val) >= MIN_MASKED_LENGTH:
+            secrets.append(val.encode("utf-8"))
     try:
-        proc = subprocess.run(command, env=env)
+        return _run_masked(launch, env, sorted(secrets, key=len, reverse=True))
     except FileNotFoundError as exc:
         raise VaultError(f"command not found: '{command[0]}'") from exc
-    return int(proc.returncode)
 
 
 def _build_parser() -> argparse.ArgumentParser:

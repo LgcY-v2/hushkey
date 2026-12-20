@@ -36,13 +36,13 @@
 | --- | --- | --- |
 | On-disk storage | Raw ASCII keys readable by any tool or backup | Opaque base64 DPAPI ciphertext in `vault.dpapi.json` bound to your Windows user SID |
 | Agent file reads and `grep` | Full secret pulled straight into LLM context | Agents see opaque ciphertext or run `dpapi-vault list` for `****abcd` hints only |
-| Terminal history and chat logs | `set KEY=...` or `echo` leaks into history and transcripts | `dpapi-vault set` reads via `getpass` (no echo) or `--stdin`; `exec` injects into child RAM |
+| Terminal history and chat logs | `set KEY=...` or `echo` leaks into history and transcripts | `dpapi-vault set` reads via `getpass` (no echo) or `--stdin`; `exec` injects into child RAM and masks the key in output that an agent captures |
 | Accidental `git add .` | Live credentials pushed to remote repositories | Ciphertext cannot decrypt on another machine or Windows user account |
 | Headless agent / MCP execution | Keychain wrappers can trigger modal OS prompts | `CRYPTPROTECT_UI_FORBIDDEN` (`0x1`) guarantees zero modal dialogs or focus steal |
 | Mid-write crash, corruption, or concurrent writers | Truncated config file or silent overwrite | Lockfile-serialized read-modify-write, `os.fsync` + atomic `os.replace`, and fail-closed JSON/schema checks (never wipes a corrupt vault) |
 | Runtime supply chain | External keyring or crypto wheels | 0 third-party packages; single-file auditable Python 3.10+ stdlib (`ctypes`) |
 
-> **Scope note:** DPAPI prevents *accidental* secret exposure (`.env` files, agent `grep`/file reads, git commits, shell history, cross-user access). Because DPAPI binds to your Windows user SID, any process or agent with shell access under the same Windows user can still invoke `dpapi-vault exec` or `AgentVault().resolve()`. Restrict untrusted agents to `dpapi-vault list` or narrow wrappers rather than treating DPAPI as a same-user sandbox.
+> **What it does not stop:** DPAPI ties the vault to your Windows account, so any program running as you, an agent with a shell included, can ask `dpapi-vault exec` or `AgentVault().resolve()` for a key. `exec` replaces a key of 8 characters or more with `[hidden by dpapi-vault]` when its output is captured, which stops accidental leaks into a transcript. A command that encodes the key first, writes it to a file or sends it somewhere still gets through. Use `dpapi-vault list` for agents you do not trust.
 
 ## Architecture
 
@@ -116,7 +116,7 @@ Every boundary in `dpapi_vault.py` maps directly to Win32 and Python standard li
 | Reliable Win32 error reporting | `crypt32.dll` and `kernel32.dll` load with `WinDLL(..., use_last_error=True)` and read `ctypes.get_last_error()` so failed DPAPI calls report the true Win32 error code. |
 | Input validation and masking | Key IDs must match 1 to 64 lowercase characters from `[a-z0-9_.-]` (blocking path traversal such as `../bad key!`). Secrets are capped at 4,096 characters. Masked hints show only the final 4 characters (`****abcd`) at length 10 or above, and `****` otherwise. |
 
-Scope boundary: DPAPI protects secrets at rest, in version control, in agent tool outputs, and across Windows user accounts. Any process running under the same Windows user account with permission to execute Python can still invoke `vault.resolve()` or `dpapi-vault exec` by design; keep untrusted agent sandboxes restricted to `dpapi-vault list` and narrow wrapper commands.
+`exec` looks a bare program name up in the folders on `PATH` and does not add the working directory, then starts `.cmd` files such as `npx` and `npm` with every argument quoted for `cmd.exe`.
 
 ## Verification
 
@@ -126,22 +126,7 @@ Run the built-in `unittest` suite on Windows:
 python -m unittest test_dpapi_vault.py -v
 ```
 
-Expected output (verified on Windows 11):
-
-```text
-test_cli_returns_clean_error_without_traceback (test_dpapi_vault.AgentVaultTest.test_cli_returns_clean_error_without_traceback) ... ok
-test_concurrent_sets_preserve_all_keys (test_dpapi_vault.AgentVaultTest.test_concurrent_sets_preserve_all_keys) ... ok
-test_corrupt_vault_fails_closed_without_overwriting (test_dpapi_vault.AgentVaultTest.test_corrupt_vault_fails_closed_without_overwriting) ... ok
-test_exec_injects_secret_into_child_process (test_dpapi_vault.AgentVaultTest.test_exec_injects_secret_into_child_process) ... ok
-test_invalid_key_id_rejected (test_dpapi_vault.AgentVaultTest.test_invalid_key_id_rejected) ... ok
-test_invalid_schema_fails_closed (test_dpapi_vault.AgentVaultTest.test_invalid_schema_fails_closed) ... ok
-test_roundtrip_and_zero_plaintext_in_listing (test_dpapi_vault.AgentVaultTest.test_roundtrip_and_zero_plaintext_in_listing) ... ok
-test_wrong_entropy_reports_nonzero_win32_error (test_dpapi_vault.AgentVaultTest.test_wrong_entropy_reports_nonzero_win32_error) ... ok
-
-Ran 8 tests in 0.275s
-
-OK
-```
+The 12 tests cover the encrypted round trip, corrupt vaults, 16 parallel writes, output masking, and `.cmd` launches with hostile arguments.
 
 ## Ecosystem
 
