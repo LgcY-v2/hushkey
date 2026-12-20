@@ -54,12 +54,12 @@ pub(super) fn scan_at(
             )?);
     let real_too = match real[..] {
         [first, ref others @ ..] if person => {
-            let more = match others.len() {
-                0 => String::new(),
-                more => format!(" and {}", count(more, "other", "others")),
+            let (more, them) = match others.len() {
+                0 => (String::new(), "it"),
+                more => (format!(" and {}", count(more, "other", "others")), "them"),
             };
-            let note = "still seen by programs you approve";
-            ask(&format!("Also move {first}{more}?"), note, false)?
+            let note = format!("programs you approve still see {them}");
+            ask(&format!("Also move {first}{more}?"), &note, false)?
         }
         _ => false,
     };
@@ -232,10 +232,11 @@ pub(super) fn print_moved(
         println!("  {} {place}", careful("Stopped halfway:"));
         println!("  Run {} to finish it.", strong("hushkey undo"));
     }
+    let paint = if after == 0 { good } else { key };
     println!(
         "  plain text keys  {} -> {}",
         strong(before),
-        key(strong(after))
+        paint(strong(after))
     );
     let files = moved.files - moved.variables.len();
     println!("  files cleaned    {}", strong(files));
